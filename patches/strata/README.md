@@ -80,3 +80,41 @@ except the DP fix and the VMM placement check.
 
 Production also runs the picture encoder with one hardware queue (`GPU_MAX_HW_QUEUES=1` in a wrapper around `strata-vision`): see
 [docs/linux-history.md](../../docs/linux-history.md) (11-12). Upstream draft [#5897](https://github.com/Niko1221/Strata/pull/5897).
+
+## `0005-0217-2x6900xt.patch` - the local stack on v0.2.17 (production since 11-21 21:2x)
+
+A plain diff against upstream `v0.2.17` (`12d491da4`), applied with `git apply`; built as `strata-0217-8f96cfb1`. It is `0001`–`0004`
+ported to 0.2.17 (0.2.16 dropped MMQ, so the expert path is upstream's int8 one) plus three local additions. The same tree, with its
+19 commits, is the branch [`Vop3p/Strata:prod/0217i8`](https://github.com/Vop3p/Strata/tree/prod/0217i8) up to the commit before the last.
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| everything in `0001`–`0004` | as above; `STRATA_SWIGLU_Q8` is gone (it only fed MMQ) | - |
+| `STRATA_I8_DEFER=1` | the int8 expert path waits for its tile records only where it reads them (upstream draft [#6532](https://github.com/Niko1221/Strata/pull/6532), since folded into main) | part of E897 below |
+| `STRATA_I8B_VAR=5` | a variant of the int8 tile-8 expert kernel with the activation read through the scalar unit (E891) | part of E897 below |
+| `--no-warmup` for the own picture tower | actually skips the GPU warm-up encode | first picture after load no longer pays it |
+
+Production also sets `STRATA_NORM_ROPE=1` (upstream switch) and, since 11-22, a re-tuned rocBLAS table for the FP16 prompt GEMMs
+(E907b, 176 rows; prompt reading at 32K / 98K / 128K −3.5~4.4% time). The table is a data file next to the engine, not in this patch.
+Against `0004` (E897): prompt 1K +3~5%, 8K +1.5%, 32K equal, decode per step not slower, 128K 2,742 tok/s, picture OCR 18/21,
+12/12 on the sanity gate.
+
+## `0006-0217i8-2x6900xt.patch` - dense prompt GEMMs as W8A8 int8 (production since 11-29 12:3x)
+
+A plain diff against the tree after `0005`; built as `strata-0217i8-e9d69da0`; the tip of
+[`prod/0217i8`](https://github.com/Vop3p/Strata/tree/prod/0217i8). The int8 product kernel is adapted from
+[unixyo/rdna2-diffusion-sage-hip](https://github.com/unixyo/rdna2-diffusion-sage-hip) (MIT; its licence travels with the patch as
+`engine/src/prefill/LICENSE.unixyo-int8-gemm`). All of it is opt-in and only runs on the FP16 prompt path (`STRATA_HIP_PROMPT_F16=1`).
+The same change on upstream main is draft [#7519](https://github.com/Niko1221/Strata/pull/7519).
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_DENSE_I8=1` | the dense prompt projections (attention, GDN, shared experts, hc down/up) as W8A8 int8 on `v_dot4`: per-row weight and per-token activation scales, the weight quantized in place in the FP16 dequant scratch, a 128x128 tile with 8x8 register blocks | the GEMM itself 1.6-1.9x the tuned rocBLAS FP16 table (63-80 TOPS) |
+| `STRATA_DENSE_I8_ROT=1`, `STRATA_DENSE_I8_ROT64=1` | both operands rotated by normalized Hadamard blocks of 128 (64 for K = 320) along K before quantizing | plain W8A8 roughly doubled KL; rotated, KL is within the protocol's ±0.01 of FP16 |
+| `STRATA_DENSE_I8_QV2=1` | the rotated quantizer with one row per wave, the Hadamard block in registers | 2.3x the block version, byte-identical |
+| `STRATA_DENSE_I8_F32O=1` | a product that would be widened writes the FP16-rounded value as FP32 itself (no `widen_rows_f16`) | byte-identical logprobs (E956) |
+| `STRATA_DENSE_I8_UPMIX=1` | the hc up projection maps its tile columns to 32 dims x 4 streams and runs `gr_mix_r` in the epilogue, so `gated` is never written | byte-identical logprobs (E957) |
+
+Against `0005`, production 256k config, same binary, two pairs (E958): prompt 4K +7.3/+7.5%, 16K +11.6/+12.3%, 32K +14.7/+14.5%,
+128K +18.0/+18.1% (2,743 → 3,236 tok/s); decode within noise; 12/12; 0 stalls. KL 0.0330 vs 0.0382 for the FP16 path (fixed slots,
+8 chats, 4,067 positions; the protocol cannot tell them apart). The UD-Q4_K_XL slot passed the same gate on this build.
