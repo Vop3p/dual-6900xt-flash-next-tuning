@@ -13,7 +13,7 @@
 
 | | |
 |---|---|
-| Engine | `strata-0211fz-72bb0be6`: Strata upstream **0.2.11** + our patches ([`patches/strata/`](../patches/strata/README.md): 0001 on-demand DP read, 0002 the 11-06 kernel batch, 0003 slots / hc int8-only / VRAM calibration / elastic pictures, 0004 six decode fusions) + llama.cpp ggml with [`patches/llama.cpp/`](../patches/llama.cpp/README.md) |
+| Engine | `strata-0217i8-e9d69da0` (since 11-29): Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217i8` |
 | Model | GSQ-RCO IQ3_S, 262,144 context, KV int8 |
 | Cards | layer split 27 / 21 with dense-weight trim; prompts of **9,216 tokens and more** are read by both cards together (on-demand DP); the picture encoder borrows VRAM only while it reads a picture and runs with one hardware queue |
 | Decode | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2`, two slots (`--parallel 2 --batch-mtp`), greedy sampling |

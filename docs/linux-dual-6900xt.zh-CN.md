@@ -13,7 +13,7 @@
 
 | | |
 |---|---|
-| 引擎 | `strata-0211fz-72bb0be6`：Strata 上游 **0.2.11** + 我们的补丁（[`patches/strata/`](../patches/strata/README.md)：0001 按需 DP 读，0002 11-06 内核批，0003 槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图，0004 六个解码融合）+ 打了 [`patches/llama.cpp/`](../patches/llama.cpp/README.md) 的 llama.cpp ggml |
+| 引擎 | `strata-0217i8-e9d69da0`（11-29 起）：Strata 上游 **0.2.17** + 我们的补丁（[`patches/strata/`](../patches/strata/README.md)：0005 = 0001–0004 移植到 0.2.17（按需 DP 读、11-06 内核批、槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图、解码融合）加两个 int8 专家开关，0006 稠密读 prompt W8A8 int8）；不再用 llama.cpp ggml（上游 0.2.16 起去掉 MMQ）；分支 `Vop3p/Strata:prod/0217i8` |
 | 模型 | GSQ-RCO IQ3_S，上下文 262,144，KV int8 |
 | 两张卡 | 分层 27 / 21，稠密权重裁剪；**9,216 token 及以上**的 prompt 两张卡一起读（按需 DP）；看图编码器只在读图时借显存，并且只用一个硬件队列 |
 | 解码 | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2`，两个槽（`--parallel 2 --batch-mtp`），贪心采样 |
