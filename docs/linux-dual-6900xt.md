@@ -42,7 +42,31 @@ Arguments, environment and build steps are in [`AGENTS.md`](../AGENTS.md) ("Repr
 - **VRAM is tight.** With `STRATA_VRAM_CALIB=1` each card keeps what it measured after its cache plus 192 MiB free (~300–380 MiB after loading). Anything that allocates VRAM the calibration did not see (an extra feature, a changed config) eats that margin; delete the calibration files after a change. On one 16 GB card, leave `STRATA_HC_PERSIST_Q8` off (its copies take 641 MiB, E706).
 - **Run the picture encoder with one hardware queue** (`GPU_MAX_HW_QUEUES=1` for `strata-vision` only). Engine plus encoder otherwise oversubscribe card 0's hardware queues and a request with pictures can stall for good (#267, E795/E796).
 
-## One card (2026-11-13, E821)
+## One card (2026-11-29, E961 / E962)
+
+The production build `strata-0217i8` (v0.2.17 + patches 0005 / 0006) on **one** RX 6900 XT (GPU 0, the other card idle), the production json with vision off and `parallel 1`, 262,144 context. Expert cache 5,028 slots (9.57 GiB).
+
+| | 4K | 16K | 32K | decode 4K / 16K / 32K |
+|---|---|---|---|---|
+| `bench/benchmark.py`, two runs each (E961) | 1,052 | 1,732 | 1,752 | 57.2 / 58.6 / 56.9 |
+| Strata standard benchmark (E962, run `cc92b433`) | 1,079 | 1,726 | not in the protocol | 51.1 / 55.4 at 4K / 16K |
+
+One card saturates around 16K (16K and 32K read at the same speed). Two cards read 1.26× / 1.39× / 1.59× faster at 4K / 16K / 32K (E958: 1,330 / 2,403 / 2,778) and decode 1.73× (4K) / 1.88× (32K) faster.
+
+**Standard benchmark, six runs on one evening (E962, upstream [#7543](https://github.com/Niko1221/Strata/pull/7543), files in [`bench/results/e962/`](../bench/results/e962/)):** upstream main 8db8753d5 as it is, main with draft #7519 (dense prompt GEMMs as int8 instead of FP16), and this build. All 12/12, 0 stalls; the patch-stack runs are "nonconforming" only because a local build has no upstream commit.
+
+| Configuration | prompt 4K / 16K | decode short / 4K / 16K |
+|---|---|---|
+| two cards, main (FP16) | 1,161 / 1,703 | 91.8 / 80.2 / 76.0 |
+| two cards, main + #7519 (int8) | 1,318 / 1,896 | 87.7 / 85.3 / 85.3 |
+| two cards, this build | 1,388 / 2,403 | 88.2 / 86.6 / 94.4 |
+| one card, main (FP16) | 1,043 / 1,344 | 51.5 / 47.4 / 48.1 |
+| one card, main + #7519 (int8) | 1,055 / 1,636 | 51.5 / 48.8 / 49.9 |
+| one card, this build | 1,079 / 1,726 | 55.5 / 51.1 / 55.4 |
+
+Single runs, not interleaved pairs: a few percent between rows is session noise on this box. The main runs keep only the 36 production switches that exist on main.
+
+### One card on 11-13 (E821)
 
 The same build on **one** RX 6900 XT (the other card idle, `parallel 1`, 131,072 context, no pictures). Of the newer switches, three apply to one card: `STRATA_HC_I8ONLY=1` (the hc copies take half the VRAM; the draft head no longer misses the fit), `STRATA_VRAM_CALIB=1` (start once to write the calibration) and the six decode fusions. DP and lazy slots need two cards / two slots.
 
