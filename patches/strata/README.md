@@ -118,3 +118,15 @@ The same change on upstream main is draft [#7519](https://github.com/Niko1221/St
 Against `0005`, production 256k config, same binary, two pairs (E958): prompt 4K +7.3/+7.5%, 16K +11.6/+12.3%, 32K +14.7/+14.5%,
 128K +18.0/+18.1% (2,743 → 3,236 tok/s); decode within noise; 12/12; 0 stalls. KL 0.0330 vs 0.0382 for the FP16 path (fixed slots,
 8 chats, 4,067 positions; the protocol cannot tell them apart). The UD-Q4_K_XL slot passed the same gate on this build.
+
+## `0007-0217i8r-2x6900xt.patch` - the two-card prompt read shares each card's RoPE table (production since 11-30 10:3x)
+
+A plain diff against the tree after `0006` (two commits, `engine/src/program/generate.cpp` only); built as `strata-0217i8r-a404e076`;
+the tip of [`prod/0217i8r`](https://github.com/Vop3p/Strata/tree/prod/0217i8r). Opt-in; it only acts with `STRATA_DP_LAZY=1`.
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_DP_ROOM_ROPE_SHARE=1` | with `STRATA_DP_LAZY=1`, each two-card prompt read lays out the other card's session in borrowed slots (`session_init` → `qsa_state_init`). Without a shared table that rebuilt two 262K-position RoPE tables in float64 on the host, ~215 ms each, one card after the other, on every read; now the session takes the card's main RoPE table (`rope_from`, as the lazy slot sessions already did) | of the ~2 s fixed cost per two-card read, 0.59 s was this (E966); prompt 16K +8.5% / +9.9%, 32K +4.5% / +5.3%, 128K +1.1% / +1.6%, 4K unchanged (production 256k json, same binary off/on, two pairs, E970); generated text byte-identical with a fixed-slot recipe (E967b/c) |
+| (same switch) | frees the previous read's pinned staging buffers (`cudaFreeHost`) and QSA state array once the new session is built; they were leaked on every two-card read (12 pinned buffers per card) | the engine log prints the freed count for the first two reads |
+
+Standard benchmark on this build: two cards 4K / 16K 1,395 / 2,623 tok/s (run `cbaab89f` in [`bench/results/e970/`](../../bench/results/e970/), upstream #7543).

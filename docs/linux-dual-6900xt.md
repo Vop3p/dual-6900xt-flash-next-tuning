@@ -9,29 +9,29 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
-## Now (2026-11-29)
+## Now (2026-11-30)
 
 | | |
 |---|---|
-| Engine | `strata-0217i8-e9d69da0` (since 11-29): Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217i8` |
+| Engine | `strata-0217i8r-a404e076` (since 11-30): Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8, 0007 the DP read shares each card's RoPE table instead of rebuilding it on the host); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217i8r` |
 | Model | GSQ-RCO IQ3_S, 262,144 context, KV int8 |
 | Cards | layer split 27 / 21 with dense-weight trim; prompts of **9,216 tokens and more** are read by both cards together (on-demand DP); the picture encoder borrows VRAM only while it reads a picture and runs with one hardware queue |
 | Decode | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2`, two slots (`--parallel 2 --batch-mtp`), greedy sampling |
-| Checks | Strata's standard gate 12/12, 0 stalls (E958; before: E772); 27 pictures in a row 0 stalls, OCR unchanged (E796) |
+| Checks | Strata's standard gate 12/12, 0 stalls (E958, E970 standard run; before: E772); 27 pictures in a row 0 stalls, OCR unchanged (E796) |
 
 **Prompt speed (tok/s)**
 
 | Length | tok/s | Source |
 |---|---|---|
-| 4K | 1,330 | `bench/benchmark.py`, parallel 1, production 256k json, two runs × two cold starts (E958) |
-| 16K | 2,403 | same (E958) |
-| 32K | 2,778 | same (E958) |
-| 128K | 3,237 | same (E958) |
+| 4K | 1,332 | `bench/benchmark.py`, parallel 1, production 256k json, two runs × two cold starts (E970) |
+| 16K | 2,631 | same (E970) |
+| 32K | 2,928 | same (E970) |
+| 128K | 3,294 | same (E970) |
 | 250K | 2,645 | production config before 0006 (E772, not re-measured) |
 
-**Decode:** 97.8–101.6 tok/s at 4K and 97.8–108.9 at 32K, 94 after a 128K prompt (`bench/benchmark.py`, parallel 1, E958); 84.4 after a 250K prompt (E772). A verify window takes 22.0–22.2 ms (25.0 before the 11-06 kernel batch, 23.5 on 11-07 with pictures enabled).
+**Decode:** 98.4–102.3 tok/s at 4K, 109.2–112.9 at 16K, 102.5–105.5 at 32K, 95–98 after a 128K prompt (`bench/benchmark.py`, parallel 1, E970); 84.4 after a 250K prompt (E772). A verify window takes 22.0–22.2 ms (25.0 before the 11-06 kernel batch, 23.5 on 11-07 with pictures enabled).
 
-**From the start:** same model, decode 26 → 98–109 tok/s (llama.cpp on 09-21 → today, short prompts), 32K prompt 274 → ~2,780 tok/s.
+**From the start:** same model, decode 26 → 98–113 tok/s (llama.cpp on 09-21 → today, short prompts), 32K prompt 274 → ~2,930 tok/s.
 
 ## Reproduce
 
@@ -51,7 +51,7 @@ The production build `strata-0217i8` (v0.2.17 + patches 0005 / 0006) on **one** 
 | `bench/benchmark.py`, two runs each (E961) | 1,052 | 1,732 | 1,752 | 57.2 / 58.6 / 56.9 |
 | Strata standard benchmark (E962, run `cc92b433`) | 1,079 | 1,726 | not in the protocol | 51.1 / 55.4 at 4K / 16K |
 
-One card saturates around 16K (16K and 32K read at the same speed). Two cards read 1.26× / 1.39× / 1.59× faster at 4K / 16K / 32K (E958: 1,330 / 2,403 / 2,778) and decode 1.73× (4K) / 1.88× (32K) faster.
+One card saturates around 16K (16K and 32K read at the same speed). Two cards read 1.27× / 1.52× / 1.67× faster at 4K / 16K / 32K (E970: 1,332 / 2,631 / 2,928) and decode 1.73× (4K) / 1.88× (32K) faster.
 
 **Standard benchmark, six runs on one evening (E962, upstream [#7543](https://github.com/Niko1221/Strata/pull/7543), files in [`bench/results/e962/`](../bench/results/e962/)):** upstream main 8db8753d5 as it is, main with draft #7519 (dense prompt GEMMs as int8 instead of FP16), and this build. All 12/12, 0 stalls; the patch-stack runs are "nonconforming" only because a local build has no upstream commit.
 
@@ -59,12 +59,13 @@ One card saturates around 16K (16K and 32K read at the same speed). Two cards re
 |---|---|---|
 | two cards, main (FP16) | 1,161 / 1,703 | 91.8 / 80.2 / 76.0 |
 | two cards, main + #7519 (int8) | 1,318 / 1,896 | 87.7 / 85.3 / 85.3 |
-| two cards, this build | 1,388 / 2,403 | 88.2 / 86.6 / 94.4 |
+| two cards, this build (0217i8) | 1,388 / 2,403 | 88.2 / 86.6 / 94.4 |
+| two cards, this build + 0007 (0217i8r, later the same day, E970) | 1,395 / 2,623 | 92.7 / 83.1 / 85.4 |
 | one card, main (FP16) | 1,043 / 1,344 | 51.5 / 47.4 / 48.1 |
 | one card, main + #7519 (int8) | 1,055 / 1,636 | 51.5 / 48.8 / 49.9 |
 | one card, this build | 1,079 / 1,726 | 55.5 / 51.1 / 55.4 |
 
-Single runs, not interleaved pairs: a few percent between rows is session noise on this box. The main runs keep only the 36 production switches that exist on main.
+Single runs, not interleaved pairs: a few percent between rows is session noise on this box. The main runs keep only the 35 production switches that exist on main (plus `STRATA_HIP_DYNAMIC_QUEUES=1`, 36 in all). The seventh run is in [`bench/results/e970/`](../bench/results/e970/).
 
 ### One card on 11-13 (E821)
 

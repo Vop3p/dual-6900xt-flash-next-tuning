@@ -1,4 +1,4 @@
-# 两张 2020 年的 RX 6900 XT 跑 Qwen3.8-Flash-Next：128K 读 prompt 3,237 tok/s，解码 98–109 tok/s
+# 两张 2020 年的 RX 6900 XT 跑 Qwen3.8-Flash-Next：128K 读 prompt 3,294 tok/s，解码 98–113 tok/s
 
 [English](README.md) · [交互版时间线](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=zh)（中文 / English） · 给 AI 助手看的：[`llms.txt`](llms.txt)、[`AGENTS.md`](AGENTS.md)
 
@@ -13,7 +13,7 @@
 
 | 你的机器 | 结果 | 看这里 |
 |---|---|---|
-| **2× RX 6900 XT，Linux**（Ryzen 5 5600X、128 GB、各 PCIe 4.0 x8） | Strata 0.2.17 + 补丁：读 prompt 4K / 16K / 32K / 128K **1,330 / 2,403 / 2,778 / 3,237** tok/s，解码 **98–109**；相对 llama.cpp：解码约 4 倍、32K 读 prompt 约 10 倍 | [docs/linux-dual-6900xt.zh-CN.md](docs/linux-dual-6900xt.zh-CN.md)（现状）· [历史](docs/linux-history.zh-CN.md) |
+| **2× RX 6900 XT，Linux**（Ryzen 5 5600X、128 GB、各 PCIe 4.0 x8） | Strata 0.2.17 + 补丁：读 prompt 4K / 16K / 32K / 128K **1,332 / 2,631 / 2,928 / 3,294** tok/s，解码 **98–113**；相对 llama.cpp：解码约 4 倍、32K 读 prompt 约 10 倍 | [docs/linux-dual-6900xt.zh-CN.md](docs/linux-dual-6900xt.zh-CN.md)（现状）· [历史](docs/linux-history.zh-CN.md) |
 | **一张 RX 6000，Windows**（6800 / 6800 XT / 6900 XT / 6950 XT / 6700 XT） | 一个 PowerShell 脚本装好实测最快的配置（本机 Linux 生产源码的自编版）：16K 读 prompt **479 → 1,333**，解码 **28 → 44–46**（只用官方包：1,157） | [windows-rx6000/](windows-rx6000/README.md)（懒人包，英文）· [docs/windows-one-card.zh-CN.md](docs/windows-one-card.zh-CN.md)（怎么调出来的） |
 | **llama.cpp 跑稠密 Qwen3.8-27B**，双卡 | 32K 读 prompt 731，解码短上下文 62 / 32K 44；8 个 RDNA2 llama.cpp 补丁 | [docs/27b-llamacpp.zh-CN.md](docs/27b-llamacpp.zh-CN.md) · [patches/llama.cpp/](patches/llama.cpp/README.md) |
 

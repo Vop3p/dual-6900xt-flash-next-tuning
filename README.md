@@ -1,4 +1,4 @@
-# Two 2020 RX 6900 XT cards running Qwen3.8-Flash-Next: 3,237 tok/s prompt at 128K, 98–109 tok/s decode
+# Two 2020 RX 6900 XT cards running Qwen3.8-Flash-Next: 3,294 tok/s prompt at 128K, 98–113 tok/s decode
 
 [中文](README.zh-CN.md) · [Interactive timeline](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=en) (English / 中文) · For AI assistants: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md)
 
@@ -13,7 +13,7 @@ Measured tuning of **Qwen3.8-Flash-Next (IQ3_S)** on AMD RX 6900 XT (RDNA2, gfx1
 
 | You have | Result | Read |
 |---|---|---|
-| **2x RX 6900 XT, Linux** (Ryzen 5 5600X, 128 GB, PCIe 4.0 x8 each) | Strata 0.2.17 + patches: prompt **1,330 / 2,403 / 2,778 / 3,237** tok/s at 4K / 16K / 32K / 128K, decode **98–109**; from llama.cpp: decode ≈4×, 32K prompt ≈10× | [docs/linux-dual-6900xt.md](docs/linux-dual-6900xt.md) (now) · [history](docs/linux-history.md) |
+| **2x RX 6900 XT, Linux** (Ryzen 5 5600X, 128 GB, PCIe 4.0 x8 each) | Strata 0.2.17 + patches: prompt **1,332 / 2,631 / 2,928 / 3,294** tok/s at 4K / 16K / 32K / 128K, decode **98–113**; from llama.cpp: decode ≈4×, 32K prompt ≈10× | [docs/linux-dual-6900xt.md](docs/linux-dual-6900xt.md) (now) · [history](docs/linux-history.md) |
 | **One RX 6000 card, Windows** (6800 / 6800 XT / 6900 XT / 6950 XT / 6700 XT) | one PowerShell script installs the fastest measured setup (a local build of the Linux production source): 16K prompt **479 → 1,333** tok/s, decode **28 → 44–46** (official package only: 1,157) | [windows-rx6000/](windows-rx6000/README.md) (the lazy pack) · [docs/windows-one-card.md](docs/windows-one-card.md) (how it was found) |
 | **The dense Qwen3.8-27B on llama.cpp**, two cards | prompt 731 tok/s at 32K, decode 62 short / 44 at 32K; eight RDNA2 llama.cpp patches | [docs/27b-llamacpp.md](docs/27b-llamacpp.md) · [patches/llama.cpp/](patches/llama.cpp/README.md) |
 
