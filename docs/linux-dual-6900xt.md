@@ -9,7 +9,7 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
-## Now (2026-11-13)
+## Now (2026-11-29)
 
 | | |
 |---|---|
@@ -17,21 +17,21 @@
 | Model | GSQ-RCO IQ3_S, 262,144 context, KV int8 |
 | Cards | layer split 27 / 21 with dense-weight trim; prompts of **9,216 tokens and more** are read by both cards together (on-demand DP); the picture encoder borrows VRAM only while it reads a picture and runs with one hardware queue |
 | Decode | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2`, two slots (`--parallel 2 --batch-mtp`), greedy sampling |
-| Checks | Strata's standard gate 12/12, 0 stalls (E772); 27 pictures in a row 0 stalls, OCR unchanged (E796) |
+| Checks | Strata's standard gate 12/12, 0 stalls (E958; before: E772); 27 pictures in a row 0 stalls, OCR unchanged (E796) |
 
 **Prompt speed (tok/s)**
 
 | Length | tok/s | Source |
 |---|---|---|
-| 4K | 1,235 | gate run, production config (E772) |
-| 16K | 2,104 | same (E772) |
-| 32K | 2,393–2,398 | `bench/benchmark.py`, parallel 1, three cold starts (E799) |
-| 128K | 2,652 | production config (E772) |
-| 250K | 2,645 | same (E772) |
+| 4K | 1,330 | `bench/benchmark.py`, parallel 1, production 256k json, two runs × two cold starts (E958) |
+| 16K | 2,403 | same (E958) |
+| 32K | 2,778 | same (E958) |
+| 128K | 3,237 | same (E958) |
+| 250K | 2,645 | production config before 0006 (E772, not re-measured) |
 
-**Decode:** 93.6–98.6 tok/s at 4K and 102.7–108.3 at 32K (`bench/benchmark.py`, parallel 1, two runs each, three cold starts, E799); 82.9 / 84.4 after a 128K / 250K prompt (E772). A verify window takes 22.0–22.2 ms (25.0 before the 11-06 kernel batch, 23.5 on 11-07 with pictures enabled).
+**Decode:** 97.8–101.6 tok/s at 4K and 97.8–108.9 at 32K, 94 after a 128K prompt (`bench/benchmark.py`, parallel 1, E958); 84.4 after a 250K prompt (E772). A verify window takes 22.0–22.2 ms (25.0 before the 11-06 kernel batch, 23.5 on 11-07 with pictures enabled).
 
-**From the start:** same model, decode 26 → 94–108 tok/s (llama.cpp on 09-21 → today, short prompts), 32K prompt 274 → ~2,400 tok/s.
+**From the start:** same model, decode 26 → 98–109 tok/s (llama.cpp on 09-21 → today, short prompts), 32K prompt 274 → ~2,780 tok/s.
 
 ## Reproduce
 
