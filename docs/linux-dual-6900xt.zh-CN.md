@@ -9,15 +9,15 @@
   <img alt="每一版生产的读 prompt 与解码速度" src="speed-chart-light.png" width="100%">
 </picture>
 
-## 现在（2026-11-30）
+## 现在（2026-12-02）
 
 | | |
 |---|---|
-| 引擎 | `strata-0217i8r-a404e076`（11-30 起）：Strata 上游 **0.2.17** + 我们的补丁（[`patches/strata/`](../patches/strata/README.md)：0005 = 0001–0004 移植到 0.2.17（按需 DP 读、11-06 内核批、槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图、解码融合）加两个 int8 专家开关，0006 稠密读 prompt W8A8 int8，0007 双卡 DP 读直接共享本卡的 RoPE 表、不再每次在主机上重建）；不再用 llama.cpp ggml（上游 0.2.16 起去掉 MMQ）；分支 `Vop3p/Strata:prod/0217i8r` |
+| 引擎 | `strata-0217dec-10260374`（12-02 起）：Strata 上游 **0.2.17** + 我们的补丁（[`patches/strata/`](../patches/strata/README.md)：0005 = 0001–0004 移植到 0.2.17（按需 DP 读、11-06 内核批、槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图、解码融合）加两个 int8 专家开关，0006 稠密读 prompt W8A8 int8，0007 双卡 DP 读直接共享本卡的 RoPE 表、不再每次在主机上重建，0008 解码：mode 9 专家核与 GDN 前置步融合，都逐位不变）；不再用 llama.cpp ggml（上游 0.2.16 起去掉 MMQ）；分支 `Vop3p/Strata:prod/0217dec` |
 | 模型 | GSQ-RCO IQ3_S，上下文 262,144，KV int8 |
 | 两张卡 | 分层 27 / 21，稠密权重裁剪；**9,216 token 及以上**的 prompt 两张卡一起读（按需 DP）；看图编码器只在读图时借显存，并且只用一个硬件队列 |
-| 解码 | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2`，两个槽（`--parallel 2 --batch-mtp`），贪心采样 |
-| 检查 | Strata 标准门 12/12、0 停转（E958、E970 标准基准；之前 E772）；连续 27 张图 0 停转、OCR 不变（E796） |
+| 解码 | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2 --lookup-max-t 8` + `STRATA_PIPELINE_LOOKUP_RUN=1`，两个槽（`--parallel 2 --batch-mtp`），贪心采样 |
+| 检查 | Strata 标准门 12/12、0 停转（本版 E995b；E958、E970；之前 E772）；连续 27 张图 0 停转、OCR 不变（E796） |
 
 **读 prompt 速度（tok/s）**
 
@@ -30,6 +30,8 @@
 | 250K | 2,645 | 0006 之前的生产配置（E772，未重测） |
 
 **解码：**4K 98.4–102.3 tok/s、16K 109.2–112.9、32K 102.5–105.5，128K prompt 之后 95–98（`bench/benchmark.py`，parallel 1，E970）；250K prompt 之后 84.4（E772）。一个验证窗 22.0–22.2 ms（11-06 内核批之前 25.0，11-07 开看图时 23.5）。
+
+**改写类（12-02 起，E996）：**大段改写或照抄 prompt 的回复（改代码、改文档、重命名）对 11-30 版解码 **+31.7%**（四条编辑任务合计 142.5 → 187.7 tok/s，交替两对 +31.6 / +31.7%，文本逐字相同）：查找窗口从最长 5 token 加到 8，查找窗口整窗接受后直接提下一窗。24 条真实请求回放 +1.6%，普通生成约 +1%，读 prompt 不变。
 
 **从头算：**同一个模型，解码 26 → 98–113 tok/s（09-21 的 llama.cpp → 现在，短 prompt），32K 读 prompt 274 → 约 2,930 tok/s。
 

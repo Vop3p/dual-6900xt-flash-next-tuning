@@ -26,7 +26,7 @@ the size of RAM, the model on local NVMe. The gfx1031 code and 12 GB cards were 
 
 ## Reproduce: two cards on Linux (the production configuration)
 
-> **Current production (since 2026-11-30):** `strata-0217i8r-a404e076` = upstream 0.2.17 + `patches/strata/0005`, `0006` and `0007` (branch `Vop3p/Strata:prod/0217i8r`). The text below describes the 11-11 build; the switches added since (0005–0007, e.g. `STRATA_DENSE_I8*`, `STRATA_DP_ROOM_ROPE_SHARE=1`) are listed with their measurements in [`patches/strata/README.md`](patches/strata/README.md), and the current state is in [`docs/linux-dual-6900xt.md`](docs/linux-dual-6900xt.md).
+> **Current production (since 2026-12-02):** `strata-0217dec-10260374` = upstream 0.2.17 + `patches/strata/0005`–`0008` (branch `Vop3p/Strata:prod/0217dec`); on top of the 11-30 config: `--lookup-max-t 8`, `STRATA_PIPELINE_LOOKUP_RUN=1`, `STRATA_EXP_TABLE=4` (was 1), `STRATA_GDN_FUSE_PRE=2`. The text below describes the 11-11 build; the switches added since (0005–0008, e.g. `STRATA_DENSE_I8*`, `STRATA_DP_ROOM_ROPE_SHARE=1`, `STRATA_GDN_FUSE_PRE`) are listed with their measurements in [`patches/strata/README.md`](patches/strata/README.md), and the current state is in [`docs/linux-dual-6900xt.md`](docs/linux-dual-6900xt.md).
 
 Production since 2026-11-11 22:3x (`strata-0211fz-72bb0be6`): Strata upstream 0.2.11 + our patches + upstream PR #5002's DP prompt read + `patches/strata/0001`
 + the 11-06 kernel batch `patches/strata/0002` (one diff against `4783921b`, which already contains 0001) + `0003` (slots, hc int8-only, VRAM calibration,

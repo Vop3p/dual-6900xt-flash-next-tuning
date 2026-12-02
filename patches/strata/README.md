@@ -130,3 +130,23 @@ the tip of [`prod/0217i8r`](https://github.com/Vop3p/Strata/tree/prod/0217i8r). 
 | (same switch) | frees the previous read's pinned staging buffers (`cudaFreeHost`) and QSA state array once the new session is built; they were leaked on every two-card read (12 pinned buffers per card) | the engine log prints the freed count for the first two reads |
 
 Standard benchmark on this build: two cards 4K / 16K 1,395 / 2,623 tok/s (run `cbaab89f` in [`bench/results/e970/`](../../bench/results/e970/), upstream #7543).
+
+## `0008-0217dec-2x6900xt.patch` - decode batch: mode 9 expert kernels, fused GDN pre-step, lookup-run windows (production since 12-02 01:5x)
+
+A plain diff against the tree after `0007` (two commits); built as `strata-0217dec-10260374`; the tip of
+[`prod/0217dec`](https://github.com/Vop3p/Strata/tree/prod/0217dec). Everything is opt-in; without the switches the build behaves as 0007.
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_EXP_TABLE=4` (was `1`) | every expert format that has a mode 9 kernel uses it: the gate/up and down kernels reduce with DPP / `permlanex16` instead of LDS shuffles, in the same order as `warp_sum` (xor 16 → 1), and negate IQ signs with three ops | `native_expert_bench` layers 0 / 1 / 2 / 17, G/T 20/1, 10/2, 4/5, 64/2, 64/1: bitwise equal, 0 differing; gate/up −7~24% per kernel (IQ3_S −12~19%, IQ2_S −7~13%, IQ3_XXS −17~24%), IQ4_NL down flat (E976 / E980) |
+| `STRATA_GDN_FUSE_PRE=2` | `gdn_pre_step_norm_kernel`: the GDN pre-step (q/k conv + norm) in one launch for windows of T ≤ 8 (HIP, `SIDE_MIXER=2`, `GDN_Q81=1`) | `gdn_parity` section 5b compares T = 1..8 against the separate calls with `memcmp`: bitwise (E977) |
+| (config) `--lookup-max-t 8` | with a layer split the lookup draft windows were capped at 5 tokens; now up to 8 (sizes 1, 2, 3, 4, 5, 8, each only if its graph fits) | edit-style replies +9~10%, real requests flat (E975 / E979) |
+| (config) `STRATA_PIPELINE_LOOKUP_RUN=1` (already in the tree) | after a fully accepted lookup window the pipeline proposes the next lookup window right away instead of waiting for the MTP draft chain | edit-style replies +19% on top of lookup 8 (E983); no confirm line, the count prints with `STRATA_DECODE_TIMING` |
+| (off) `STRATA_PA_DOT4`, `STRATA_I8_RDNA2_SINGLE`, `STRATA_PL_LOOKUP_STREAK`, `STRATA_MTP_PREFILL_TAIL`, `STRATA_STAGE_STAMPS` | research switches, dormant without the env: an int8 prompt-attention variant (less accurate than production, not used), a single-variant int8 expert path, a lookup streak, the draft layer run during the prompt tail (not bitwise, not used), per-stage timestamps | not used in production |
+
+The kernel pair alone, same binary off/on, four pairs (E981): −2.0% per verify window (20.38 → 19.97 ms), edit load +1.7%, texts identical.
+The production build against the 11-30 build `0217i8r`, interleaved O N N O, parallel 1, no pictures (E996): four edit tasks summed
+142.5 → 187.7 tok/s (**+31.7%**, both pairs), 24 replayed real requests +1.6% (pairs +2.7 / +0.5%), plain generation ~+1%,
+prompt reading flat (7 long prompts 68.5 → 68.7 s). With a reproducible recipe (fixed slots, temperature 0) the new binary differs
+from production no more than production differs from itself across two runs (E995a). Standard benchmark on the production json:
+12/12, 0 stalls, prompt 4K / 16K 1,384 / 2,605, 128K 3,284 tok/s ([`bench/results/e995/`](../../bench/results/e995/)).

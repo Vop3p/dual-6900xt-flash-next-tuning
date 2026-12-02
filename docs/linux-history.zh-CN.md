@@ -1,4 +1,4 @@
-# 历史记录：Linux 双 RX 6900 XT，09-21 → 11-29
+# 历史记录：Linux 双 RX 6900 XT，09-21 → 12-02
 
 [← 当前状态](linux-dual-6900xt.zh-CN.md) · [README](../README.zh-CN.md) · [English](linux-history.md)
 
@@ -15,6 +15,7 @@
 
 ## 结论（先看这里）
 
+- **生产（12-02 01:5x 起，解码批）：**`strata-0217dec-10260374` = 下面的 0217i8r + `patches/strata/0008`（`STRATA_EXP_TABLE=4`：所有格式的专家核走 mode 9，DPP / permlanex16 归约、求和顺序不变，逐位相同，gu 单核 −7~24%；`STRATA_GDN_FUSE_PRE=2`：GDN 前置步融合，逐位相同）+ 两处配置（`--lookup-max-t 8`：查找窗口最长 8 token；`STRATA_PIPELINE_LOOKUP_RUN=1`：查找窗口整窗接受后不等草稿链、直接提下一窗）。对 0217i8r 同负载交替 O N N O、parallel 1（E996）：改写/照抄类回复 **+31.7%**（142.5 → 187.7 tok/s，两对一致，文本逐字同），24 条真实请求回放 +1.6%（两对 +2.7 / +0.5%），普通生成约 +1%，读 prompt 持平。两个内核单独在合成负载上让每个验证窗口快 2.0%（E981）；真实回放里每窗 token 多了 2%、每窗耗时持平。生产 json 标准基准 12/12、0 停转，4K / 16K 1,384 / 2,605，128K 3,284（E995b，[`bench/results/e995/`](../bench/results/e995/)）。回退仍是 0217i8r。
 - **生产（11-30 10:3x 起，DP 共享 RoPE 表）：**`strata-0217i8r-a404e076` = 下面的 0217i8 + `patches/strata/0007`（`STRATA_DP_ROOM_ROPE_SHARE=1`：双卡读 prompt 时，对卡的借用会话原先每次都在主机上重建两张 262K 位置的 RoPE 表，每张约 215 ms；现在直接共享本卡已有的表；另修一处钉页缓冲泄漏）：读 prompt 4K / 16K / 32K / 128K 1,332 / 2,631 / 2,928 / 3,294 tok/s（同一二进制开关关/开两对：16K +8.5% / +9.9%、32K +4.5% / +5.3%、128K +1.1% / +1.6%，4K 不变，E970），生成文本逐字相同（E967b/c）；标准基准 16K 2,623（run `cbaab89f`，[#7543](https://github.com/Niko1221/Strata/pull/7543)）。分支 `Vop3p/Strata:prod/0217i8r`。
 - **生产（11-29 12:3x – 11-30，稠密读 prompt int8）：**`strata-0217i8-e9d69da0` = 下面的 0217 + `patches/strata/0006`（稠密投影走 W8A8 int8：unixyo 的 v_dot4 核、Hadamard 旋转、两个逐位收尾融合）：读 prompt 4K / 16K / 32K / 128K 1,330 / 2,403 / 2,778 / 3,237 tok/s（对同一二进制关开关 +7% / +12% / +14.6% / +18.0%，两对，E958），解码在噪声内，12/12，KL 0.0330 对 0.0382。上游 draft [#7519](https://github.com/Niko1221/Strata/pull/7519)；分支 `Vop3p/Strata:prod/0217i8`。
 - **生产（11-21 21:2x – 11-29，0.2.17）：**`strata-0217-8f96cfb1` = 上游 0.2.17 + `patches/strata/0005`（0001–0004 移植，加 `STRATA_I8_DEFER`、`STRATA_I8B_VAR=5`）：对 0211fz 读 prompt 1K +3~5% / 8K +1.5% / 32K 持平，128K 2,742（E897）；11-22 的 E907b rocBLAS 表让 32K–128K 读 prompt 时间 −3.5~4.4%。

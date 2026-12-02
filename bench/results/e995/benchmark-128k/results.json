@@ -1,0 +1,90 @@
+[
+  {
+    "label": "warmup",
+    "expected_prompt_tokens": null,
+    "request_sha256": "b63e57873441a996a529b246a66cf12de70a7c671777f99329354d5c195f788f",
+    "client_ttft_s": 0.6744042719947174,
+    "client_elapsed_s": 0.7284689620137215,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 19,
+      "completion_tokens": 2,
+      "total_tokens": 21,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "engine": {
+      "id": "bed5e29cf746",
+      "projection": null,
+      "time": 1796194448.4950974,
+      "duration_s": 0.7,
+      "finish": "stop",
+      "gen": 1,
+      "prompt_tokens": 19,
+      "reused": 0,
+      "output_tokens": 2,
+      "first_engine_token_s": 0.673,
+      "prompt_total": 19,
+      "prompt_read": 19,
+      "reasoning_recoveries": 0,
+      "reasoning_repeat_coverage": 0.0,
+      "engine_generated": 2,
+      "prompt_ms": 650.0,
+      "decode_ms": 74.4,
+      "decode_tok_s": 26.9,
+      "hit_rate": 0.678,
+      "pcie_share": 0.119,
+      "ram_blobs": 0,
+      "file_blobs": 0,
+      "file_mb": 0,
+      "drafts_offered": 2,
+      "drafts_accepted": 0
+    },
+    "text": "READY"
+  },
+  {
+    "label": "tokens-131072-run-1",
+    "expected_prompt_tokens": 131072,
+    "request_sha256": "68381f18e938db13545ef6089704c59033155d52f140f19d21f3f1ec9eaeec65",
+    "client_ttft_s": 39.99441837600898,
+    "client_elapsed_s": 42.911682507023215,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 131072,
+      "completion_tokens": 256,
+      "total_tokens": 131328,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "engine": {
+      "id": "ba6d904bc1f7",
+      "projection": null,
+      "time": 1796194450.1391494,
+      "duration_s": 42.9,
+      "finish": "length",
+      "gen": 1,
+      "prompt_tokens": 131072,
+      "reused": 0,
+      "output_tokens": 256,
+      "first_engine_token_s": 39.948,
+      "prompt_total": 131072,
+      "prompt_read": 131072,
+      "reasoning_recoveries": 0,
+      "reasoning_repeat_coverage": 0.0,
+      "engine_generated": 256,
+      "prompt_ms": 39906.7,
+      "decode_ms": 2936.6,
+      "decode_tok_s": 87.2,
+      "hit_rate": 0.938,
+      "pcie_share": 0.011,
+      "ram_blobs": 0,
+      "file_blobs": 0,
+      "file_mb": 0,
+      "drafts_offered": 165,
+      "drafts_accepted": 128
+    },
+    "text": "This synthetic Python module presents a fascinating case study in code generation, algorithmic uniformity, and the tension between explicit definition and programmatic abstraction. The module consists of thousands of functions, each named `task_XXXXX`, where `XXXXX` is a zero-padded integer index. Every function accepts a single integer argument `value` and returns an integer result derived from a linear congruential transformation followed by a modulo operation. While the code appears repetitive and verbose, it serves as a rigorous benchmark for testing compiler optimizations, interpreter performance, and static analysis tools.\n\n### The Mathematical Core: Linear Congruential Transforms\n\nAt the heart of every function lies the formula:\n$$ f(x) = (a \\cdot x + c) \\pmod m $$\nwhere $m = 100003$. This is a classic **Linear Congruential Generator (LCG)** step, often used in pseudo-random number generation. Here, $a$ is the multiplier, $c$ is the increment, and $m$ is the modulus.\n\nThe modulus $100003$ is a prime number. Choosing a prime modulus is critical in number theory because it ensures that the multiplicative group of integers modulo $m$"
+  }
+]

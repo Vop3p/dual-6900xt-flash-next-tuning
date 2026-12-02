@@ -1,0 +1,2330 @@
+diff --git a/engine/include/strata/core/mtp.hpp b/engine/include/strata/core/mtp.hpp
+index e2ce6fc10..bc0012a92 100644
+--- a/engine/include/strata/core/mtp.hpp
++++ b/engine/include/strata/core/mtp.hpp
+@@ -115,15 +115,19 @@ public:
+     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
+     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
+     /// for the drafter's stream (the caller orders on it: `stream()`).
++    /// [claude] `queued` (STRATA_MTP_PREFILL_TAIL): this call takes the E-4 path (records uploaded once, every group only
++    /// queued) whatever STRATA_MTP_PREFILL_SYNC says, so `sync` false really returns before the groups run.
+     bool prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
+-                 bool sync = true);
++                 bool sync = true, bool queued = false);
+     /// --pipeline-windows: capture the prefill graphs and size its input records for windows of up to max_t rows now,
+     /// so a later prefill(sync = false) of a window neither captures nor allocates (both wait for the device).
+     bool prepare_prefill(std::string& err);
+     /// A prompt read beside running batch windows (STRATA_PIPED_CONCURRENT): the prompt pass's graphs captured and its
+     /// input records sized for chunks of up to n rows now, with nothing in flight.  On the read's thread a capture or
+     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
+-    bool reserve_prefill(int64_t n, std::string& err);
++    /// [claude] `queued`: the E-4 path's graphs, records and pinned upload slots for n rows (STRATA_MTP_PREFILL_TAIL),
++    /// whatever STRATA_MTP_PREFILL_SYNC says.
++    bool reserve_prefill(int64_t n, std::string& err, bool queued = false);
+     cudaStream_t stream() const { return cs_; }
+ 
+     /// Successful producer result, including a generated row that failed admission.
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index 9e55fb756..91d6672ed 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -727,6 +727,13 @@ private:
+     // part starts and as it waits for the CPU rows (4 words a step); the pool's ms, its experts, the PCIe ones, and
+     // whether the step had a plan
+     unsigned long long* h_bal_ = nullptr; unsigned long long* m_bal_ = nullptr;
++    // [claude] E990 STRATA_STAGE_STAMPS=1 (measurement only, opt-in): per step (layer x group, stride 2 groups) the GPU's
++    // clock after the doorbell, around the plan wait and around the CPU-rows wait (kSsWords mapped words a step), and
++    // two window words (the first layer starts, the last layer's combine ends); the host's steady clock (ns) as it saw
++    // the step's doorbell, as its pool returned and as it raised the rows flag.  Read in pl_finish (stage_stamps_report).
++    unsigned long long* h_ss_ = nullptr; unsigned long long* m_ss_ = nullptr;
++    std::vector<long long> ss_seen_, ss_pend_, ss_flag_;
++    long long ss_launch_ = 0;
+     std::vector<double> bal_p_;
+     std::vector<int32_t> bal_nc_, bal_np_;
+     std::vector<char> bal_ok_;
+@@ -793,4 +800,10 @@ private:
+     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+ };
+ 
++/// [claude] E990 STRATA_STAGE_STAMPS=1: one stderr line ("strata stage stamps: ...") over the pipelined windows the
++/// verifiers finished since the last call - per stage and window: the GPU's own time, its waits for the plan and for the
++/// CPU rows, the doorbell-to-host latency and the part of it the host spent serving another stage, the pool.  Resets.
++/// Nothing when the switch is off or no window was stamped.
++void stage_stamps_report(std::FILE* f);
++
+ }  // namespace strata::core
+diff --git a/engine/include/strata/kernels/qsa_decode_attn.hpp b/engine/include/strata/kernels/qsa_decode_attn.hpp
+index dbe290ad6..42e4c6457 100644
+--- a/engine/include/strata/kernels/qsa_decode_attn.hpp
++++ b/engine/include/strata/kernels/qsa_decode_attn.hpp
+@@ -54,6 +54,14 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
+ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                            void* q16_scratch = nullptr, size_t q16_bytes = 0);
++/// S6-A (opt-in STRATA_PA_DOT4=1, nested in STRATA_PROMPT_ATTN_RDNA2=1/2): qsa_prompt_attn_rdna2 runs the int8-KV
++/// dot4 prompt attention (v_dot4_i32_i8, q and p x V scale as 3 base-256 digits; port of the jstamagal fork's
++/// STRATA_PA_DOT4, FP32-level, not bitwise) in place of its own kernel.  qsa_prompt_attn_dot4 runs it unconditionally
++/// (false when it does not apply: no gfx103x, not int8 K/V, another geometry); qsa_prompt_attn_set_dot4 (tests)
++/// overrides the environment inside qsa_prompt_attn_rdna2: -1 the environment, 0 off, 1 on.
++bool qsa_prompt_attn_dot4(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                          int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
++void qsa_prompt_attn_set_dot4(int on);
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+ 
+diff --git a/engine/include/strata/kernels/verify_kernels.hpp b/engine/include/strata/kernels/verify_kernels.hpp
+index 8adf5183f..4e2911209 100644
+--- a/engine/include/strata/kernels/verify_kernels.hpp
++++ b/engine/include/strata/kernels/verify_kernels.hpp
+@@ -65,6 +65,19 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
+ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
++/// [claude] STRATA_GDN_FUSE_PRE (opt-in): gdn_conv_l2_multi(history, qkv, conv_w, h, conv_channels, 2 h_k, l2_eps, n_tok,
++/// t_begin 0, commit false) - and with `with_ab` gdn_ab_multi(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v,
++/// n_tok) - followed by gdn_step_norm_multi(state, h, ..., n_tok, n_keep nullptr, t_out_begin 0, xq_out), in ONE launch:
++/// each recurrence block computes the conv (and a/b) of its own head.  Bitwise the separate calls, h / gate / beta
++/// included (gdn_parity section 5b).  Returns false, launching nothing, outside that call (n_tok > kVerifyNarrowT, no q8_1
++/// destination, another geometry, STRATA_GDN_SPLIT=1): the caller then makes the separate calls.
++bool gdn_pre_step_norm(float* state, const float* history, const float* qkv, const float* conv_w, float* h,
++                       int conv_channels, float l2_eps, bool with_ab, const float* x, const uint16_t* w_alpha,
++                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
++                       const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq_out,
++                       void* stream);
++/// Whether gdn_pre_step_norm takes these shapes (its pointer checks aside): decide BEFORE skipping the separate calls.
++bool gdn_pre_step_norm_usable(int conv_channels, int h_k, int h_v, int n_tok, bool with_ab, int n_embd);
+ /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
+ /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
+ /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
+@@ -120,6 +133,10 @@ void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned
+ /// into *t_out (either may be null): the verify window's PCIe-share balance, at no extra launch.
+ void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
+                           void* stream);
++/// [claude] E990 STRATA_STAGE_STAMPS: wait_copy_i32_from_mapped, also writing the GPU's clock (gpu_stamp's ns) as the
++/// kernel starts into *t_in and as its wait ends into *t_out (either may be null)
++void wait_copy_i32_from_mapped_stamped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
++                                       unsigned long long* t_in, unsigned long long* t_out, void* stream);
+ /// the GPU's %globaltimer (ns) into buf[i] (a one-thread kernel: the verify window's stage profiler).  Inside a PDL
+ /// stretch (pdl.hpp) the stamp passes the early launch on, so a profiled window keeps the chain it measures.
+ void gpu_stamp(unsigned long long* buf, int i, void* stream);
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 6455d65e6..0213615a1 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1571,9 +1571,9 @@ static bool prefill_per_group_sync() {
+     return v;
+ }
+ 
+-bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
++bool MtpDrafter::reserve_prefill(int64_t n, std::string& err, bool queued) {
+     const OnDevice on_device(device_);
+-    if (prefill_per_group_sync()) {
++    if (prefill_per_group_sync() && !queued) {
+         for (int T = 1; T <= max_t_; ++T)
+             if (!capture_prefill(T, err)) return false;
+         return true;
+@@ -1599,9 +1599,9 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
+ }
+ 
+ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
+-                         bool sync) {
++                         bool sync, bool queued) {
+ #if defined(STRATA_GPU_METAL)
+-    (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
++    (void) R_rows; (void) sync; (void) queued;   // the rows are the decode window's own (the Metal drafter reads them in place)
+     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+ #endif
+     const OnDevice on_device(device_);
+@@ -1619,7 +1619,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
+     // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
+     // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
+     // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
+-    const bool per_group_sync = prefill_per_group_sync();
++    // [claude] `queued` (STRATA_MTP_PREFILL_TAIL): this call only takes E-4 (the same graph, record_forward(T, -1), on the
++    // same inputs: the old loop's mapped-copy kernels and E-4's device copies put the same values in tok_ / step_ / pos_)
++    const bool per_group_sync = prefill_per_group_sync() && !queued;
+     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
+     if (!per_group_sync && n > 0) {
+         if (pf_cap_ < n * per_row) {
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index e701c7a62..6b1bba736 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -86,6 +86,7 @@
+ #include <vector>
+ #include <chrono>
+ #include <cmath>
++#include <climits>   // [claude] E990 LLONG_MIN / LLONG_MAX (stage stamps)
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -338,6 +339,101 @@ const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
+ const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
+ #endif
+ const bool g_trace = env_on("STRATA_VERIFY_TRACE");
++// [claude] E990 STRATA_STAGE_STAMPS=1 (measurement only, opt-in; unset = every path as before): a pipelined window's
++// critical path split per stage - see Verifier::h_ss_ and stage_stamps_report.  Does not touch prof_on_ (the stage
++// profiler turns the side-stream forks and the fused waits off): the stamps ride on the waits the window already has
++// (the plan wait and the CPU-rows wait write the GPU clock as they start and end) plus one stamp node a step after the
++// doorbell and two a window.
++const bool g_stage_stamps = [] { const char* v = std::getenv("STRATA_STAGE_STAMPS"); return v != nullptr && std::atoi(v) != 0; }();
++constexpr int kSsWords = 6;   // per step: 0 after the doorbell, 1 / 2 the plan wait starts / ends, 3 / 4 the rows wait starts / ends
++inline long long ss_ns(Clock::time_point t) {
++    return (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
++}
++struct SsStep { long long bell_h, seen; };   // the doorbell on the host's clock (GPU clock + the window's offset), seen
++struct SsBusy { long long b, e; };           // the host served a step of this stage: bell seen .. rows flag raised
++struct SsStage {
++    int64_t lb = -1, le = -1;
++    long long windows = 0, zero_bell = 0, aligned = 0, steps = 0, steps_rows = 0, steps_plan = 0, contended = 0;
++    long long span_windows = 0, band_n = 0, inconsistent = 0, lat_neg = 0, lat_steps = 0;
++    double span = 0, plan = 0, rows = 0, pool = 0, lat = 0, band = 0;   // ns sums (span over span_windows)
++    long long last_o = 0, last_o_at = 0;
++    bool have_o = false, said = false;
++    std::vector<SsStep> st;
++    std::vector<SsBusy> busy;
++};
++struct SsState {
++    std::mutex mu;
++    SsStage s[2];
++};
++SsState& ss_state() {
++    static SsState s;
++    return s;
++}
++// one finished window of a verifier of stage `stage` (0: the first layers; 1: any later stage).  gw: its mapped words;
++// seen / pend / flag: the host's ns per step (0: not served); G groups a layer.
++void ss_window(int stage, int64_t lb, int64_t le, int64_t n_layers, int G, int64_t steps, const volatile unsigned long long* gw,
++               const long long* seen, const long long* pend, const long long* flag, long long launch) {
++    SsState& S = ss_state();
++    std::lock_guard<std::mutex> lk(S.mu);
++    SsStage& z = S.s[stage];
++    z.lb = lb; z.le = le;
++    const unsigned long long w0 = gw[(size_t) n_layers * 2 * kSsWords], w1 = gw[(size_t) n_layers * 2 * kSsWords + 1];
++    long long o_lo = (w0 != 0 && launch != 0) ? launch - (long long) w0 : LLONG_MIN, o_hi = LLONG_MAX;
++    bool tight = false;
++    long long served = 0, n_rows = 0, n_plan = 0, n_bell = 0;
++    double plan = 0, rows = 0, pool = 0;
++    for (int64_t k = 0; k < steps; ++k) {
++        if (seen[k] == 0) continue;
++        ++served;
++        const size_t i = (size_t) ((k / G) * 2 + k % G) * kSsWords;
++        const unsigned long long bell = gw[i], pin = gw[i + 1], pout = gw[i + 2], rin = gw[i + 3], rout = gw[i + 4];
++        if (pend[k] != 0) pool += (double) (pend[k] - seen[k]);
++        if (flag[k] != 0) z.busy.push_back({seen[k], flag[k]});
++        if (bell != 0) { ++n_bell; o_hi = std::min(o_hi, seen[k] - (long long) bell); }   // the host saw it after it rang
++        if (pin != 0 && pout >= pin) { ++n_plan; plan += (double) (pout - pin); }
++        if (rin != 0 && rout >= rin) {
++            ++n_rows;
++            rows += (double) (rout - rin);
++            if (flag[k] != 0) {
++                o_lo = std::max(o_lo, flag[k] - (long long) rout);   // the GPU left the wait after the host raised the flag
++                if (rout - rin > 10000ull) tight = true;              // it waited: left within the flag's PCIe latency
++            }
++        }
++    }
++    if (served == 0) { ++z.zero_bell; return; }   // a zero-doorbell (all-resident) window: no steps
++    ++z.windows;
++    z.steps += served; z.steps_rows += n_rows; z.steps_plan += n_plan;
++    z.plan += plan; z.rows += rows; z.pool += pool;
++    if (w0 != 0 && w1 > w0) { z.span += (double) (w1 - w0); ++z.span_windows; }
++    // the offset GPU clock -> host clock: the tightest lower bound when the GPU waited on a rows flag this window, else the
++    // stage's last one while it is recent (the two clocks drift apart slowly), clamped into this window's bounds
++    long long o = 0;
++    bool have = false;
++    if (tight) { o = o_lo; have = true; }
++    else if (z.have_o && launch - z.last_o_at < 100000000ll) {
++        o = z.last_o;
++        if (o_lo != LLONG_MIN) o = std::max(o, o_lo);
++        if (o_hi != LLONG_MAX) o = std::min(o, o_hi);
++        have = true;
++    }
++    if (tight && o_hi != LLONG_MAX) {
++        if (o_lo > o_hi + 20000) ++z.inconsistent;   // bounds crossed by more than 20 us: this window's stamps disagree
++        else { z.band += (double) (o_hi - o_lo); ++z.band_n; }
++    }
++    if (!have || n_bell == 0) return;
++    if (tight) { z.last_o = o; z.last_o_at = launch; z.have_o = true; }
++    ++z.aligned;
++    for (int64_t k = 0; k < steps; ++k) {
++        if (seen[k] == 0) continue;
++        const unsigned long long bell = gw[(size_t) ((k / G) * 2 + k % G) * kSsWords];
++        if (bell == 0) continue;
++        long long bh = (long long) bell + o, lat = seen[k] - bh;
++        if (lat < 0) { ++z.lat_neg; lat = 0; bh = seen[k]; }
++        z.lat += (double) lat;
++        ++z.lat_steps;
++        z.st.push_back({bh, seen[k]});
++    }
++}
+ // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
+ const Clock::time_point g_proc_t0 = Clock::now();
+ Clock::time_point probe_proc_t0() { return g_proc_t0; }
+@@ -511,6 +607,41 @@ bool fuse_convab_on() {
+ #endif
+ }
+ 
++// [claude] STRATA_GDN_FUSE_PRE (opt-in, notes/plans/gdn-fuse-2026-12-01.md): the decode window's GDN conv + L2 norm (and with
++// =1 the a/b gates, off their side-stream branch) computed inside the recurrence launch, each block for its own head
++// (gdn_pre_step_norm, bitwise the separate kernels).  =1: conv+L2 and a/b; =2: conv+L2 only, a/b stay on the side stream.
++// Built on the measured decode combination only - HIP, STRATA_SIDE_MIXER=2, STRATA_GDN_Q81=1, no STRATA_QFUSE /
++// STRATA_FUSE_CONVAB / STRATA_GDN_SPLIT; otherwise it is ignored (said once).  A window outside it (two groups, a batch
++// window, a one-token self-commit, the stage profiler, more than 8 rows) takes the separate kernels.
++int g_gdn_fuse_pre() {
++    static const int mode = [] {
++        const char* v = std::getenv("STRATA_GDN_FUSE_PRE");
++        const int m = v != nullptr ? std::max(0, std::min(2, std::atoi(v))) : 0;
++        if (m == 0) return 0;
++        const char* why = nullptr;
++#if !defined(STRATA_USE_HIP)
++        why = "HIP only (built on the HIP decode combination)";
++#endif
++        const char* q81 = std::getenv("STRATA_GDN_Q81");
++        const char* split = std::getenv("STRATA_GDN_SPLIT");
++        if (why == nullptr && g_side_mixer() != 2) why = "needs STRATA_SIDE_MIXER=2";
++        if (why == nullptr && !(q81 != nullptr && q81[0] == '1')) why = "needs STRATA_GDN_Q81=1";
++        if (why == nullptr && g_qfuse()) why = "not with STRATA_QFUSE";
++        if (why == nullptr && fuse_convab_on()) why = "not with STRATA_FUSE_CONVAB";
++        if (why == nullptr && split != nullptr && split[0] == '1') why = "not with STRATA_GDN_SPLIT=1";
++        if (why != nullptr) {
++            std::fprintf(stderr, "strata: STRATA_GDN_FUSE_PRE=%d ignored: %s; the separate GDN kernels run\n", m, why);
++            return 0;
++        }
++        if (m == 1)
++            std::fprintf(stderr, "strata: STRATA_GDN_FUSE_PRE=1: GDN conv+L2 and a/b run inside gdn_step_norm (−2 nodes per GDN layer)\n");
++        else
++            std::fprintf(stderr, "strata: STRATA_GDN_FUSE_PRE=2: GDN conv+L2 runs inside gdn_step_norm, a/b stay on the side stream (−1 node per GDN layer)\n");
++        return m;
++    }();
++    return mode;
++}
++
+ // 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
+ bool fuse_hits_on() {
+ #if defined(STRATA_USE_HIP)
+@@ -809,7 +940,7 @@ Verifier::~Verifier() {
+     if (arena_) cudaFree(arena_);
+     if (hcount_d_) cudaFree(hcount_d_);
+     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
++                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_ss_};
+     for (void* h : hosts)
+         if (h) cudaFreeHost(h);
+ }
+@@ -1285,6 +1416,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         std::fprintf(stderr, "strata verify trace (#649): on\n");
+ #endif
+     }
++    if (g_stage_stamps && h_ss_ == nullptr) {   // [claude] E990: the stage stamps (mapped: read after the window, no copy)
++        const size_t nw = (size_t) g.n_layers * 2 * kSsWords + 2;
++        if (!mapped(nw * 8, (void**) &h_ss_, (void**) &m_ss_)) {
++            (void) cudaGetLastError();
++            h_ss_ = m_ss_ = nullptr;
++            std::fprintf(stderr, "strata stage stamps: the mapped stamp words could not be allocated - off for this verifier\n");
++        } else {
++            ss_seen_.assign((size_t) g.n_layers * 2, 0);
++            ss_pend_.assign((size_t) g.n_layers * 2, 0);
++            ss_flag_.assign((size_t) g.n_layers * 2, 0);
++            static std::atomic<bool> said{false};
++            if (!said.exchange(true))
++                std::fprintf(stderr, "strata stage stamps: on (STRATA_STAGE_STAMPS=1): GPU clock after each step's doorbell and "
++                                     "around its plan and CPU-rows waits (mapped words, 1 extra node a step + 2 a window), host "
++                                     "clock at bell seen / pool end / rows flag; one 'strata stage stamps:' line per pipelined "
++                                     "request\n");
++        }
++    }
+     prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
+         const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
+@@ -1538,6 +1687,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
+         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
+     };
++    // [claude] E990 STRATA_STAGE_STAMPS: this window's stamp words (a solo window's graph only)
++    const bool ssw = m_ss_ != nullptr && !batch_rec_;
++    auto ssi = [&](int64_t l, int grp, int w) { return (int) (((l - lb_) * 2 + grp) * kSsWords + w); };
++    const int ss_win = (int) (g.n_layers * 2 * kSsWords);   // the two window words
+     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
+     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
+     auto lfuse_on = [&](int n) {
+@@ -1903,7 +2056,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 float* hb = h_L_ + (size_t) gi * MT * C;
+                 float* gate = gate_L_ + (size_t) gi * MT * HV;
+                 float* beta = beta_L_ + (size_t) gi * MT * HV;
+-                if (sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
++                // [claude] STRATA_GDN_FUSE_PRE (g_gdn_fuse_pre): the conv (fpre_ab: and the gates) inside the recurrence's
++                // launch below - one group of rows [0, T), all outputs, the q8_1 destination (gdn_q81, !self_commit)
++                const int fpre_mode = g_gdn_fuse_pre();
++                const bool fpre = fpre_mode > 0 && G == 1 && tb == 0 && te == n && !batch_rec_ && !self_commit && !br &&
++                                  !prof_on_ && side_proj && sidem &&
++                                  gdn_pre_step_norm_usable((int) C, (int) HK, (int) HV, n, fpre_mode == 1, (int) N);
++                const bool fpre_ab = fpre && fpre_mode == 1;
++                strata::dispatch::notef("gdn layer: fuse_pre=%ld fuse_pre_ab=%ld", (long) fpre, (long) fpre_ab);
++                if (sidem && !fpre_ab) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
+                     if (!branch(mfork_, cs, side_, "fork")) return false;
+                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+@@ -1954,6 +2115,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                           keep_rows);
+                     }
+                 } else
++                if (fpre) {
++                    // STRATA_GDN_FUSE_PRE: the conv runs in gdn_pre_step_norm below (self_commit is off here: no history write)
++                } else
+                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
+                 if (fuse_ab)   // 143-amdk: the conv and the a/b projections in one launch
+                     gdn_conv_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, tb, self_commit,
+@@ -1979,7 +2143,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     err = "verify: the gate projection's branch could not join";
+                     return false;
+                 }
+-                if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
++                if (sidem && !fpre_ab && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                     err = "verify: the GDN gates' branch could not join";
+                     return false;
+                 }
+@@ -2017,6 +2181,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 // out-projection's q8_1 image (gdn_q8_1_store, native_quantize_q8_1_kernel's bytes) - without the rest of it
+                 static const bool gdn_q81 = [] { const char* v = std::getenv("STRATA_GDN_Q81"); return v != nullptr && v[0] == '1'; }();
+                 void* yq = g_qfuse() || (gdn_q81 && !self_commit) ? (void*) xq_ : nullptr;   // (QFUSE turns self-commit off; E765 keeps it and quantizes then)
++                if (fpre) {   // STRATA_GDN_FUSE_PRE: gdn_conv_l2_multi (+ gdn_ab_multi) + this call, one launch
++                    if (!gdn_pre_step_norm(state, conv, qkv, (const float*) wc->data, hb, (int) C, EPS, fpre_ab, xm,
++                                           (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
++                                           (const float*) wsa->data, gate, beta, (int) N, z_, (const float*) wnm->data, EPS,
++                                           y_, (int) HK, (int) HV, te, yq, cs)) {
++                        err = "verify: STRATA_GDN_FUSE_PRE: gdn_pre_step_norm refused the window (the conv was skipped)";
++                        return false;
++                    }
++                } else
+                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, yq);
+                 gdn_wrote_q8 = yq != nullptr;
+@@ -2553,6 +2726,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             }
+         }
+         stamp(l, 17, grp);
++        if (ssw && !ar_on() && !device_plan_) gpu_stamp(m_ss_, ssi(l, grp, 0), cs);   // [claude] E990: the doorbell has rung
+         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
+         {
+             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+@@ -2678,10 +2852,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+             } else {
+                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
++                    if (ssw)   // [claude] E990: the same wait and copy, timed
++                        wait_copy_i32_from_mapped_stamped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_,
++                                                          m_ss_ + ssi(l, grp, 1), m_ss_ + ssi(l, grp, 2), cs);
++                    else
+                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                 } else {
+                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
+                     wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
++                else if (ssw)   // [claude] E990
++                    wait_flag_ge_stamped(m_flagA_, ring, m_ss_ + ssi(l, grp, 1), m_ss_ + ssi(l, grp, 2), cs);
+                 else
+                     wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
+                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+@@ -2744,6 +2924,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 if (!fuse_rows) {
+                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
+                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
++                    else if (ssw)   // [claude] E990: s22 -> s23, the GPU waiting for the CPU's rows
++                        wait_flag_ge_stamped(m_flag_, ring, m_ss_ + ssi(l, grp, 3), m_ss_ + ssi(l, grp, 4), cs);
+                     else
+                         wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
+                 }
+@@ -2823,6 +3005,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         return true;
+     };
+ 
++    if (ssw) gpu_stamp(m_ss_, ss_win, cs);   // [claude] E990: the window's first layer starts
+     for (int grp = 0; grp < G; ++grp)
+         if (!pre(lb_, grp)) return false;
+     for (int64_t l = lb_; l < le_; ++l)
+@@ -2830,6 +3013,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             if (!post(l, grp)) return false;
+             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+         }
++    if (ssw) gpu_stamp(m_ss_, ss_win + 1, cs);   // [claude] E990: its last layer's combine is done (before the hand-off / head)
+     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
+         float* hout = hand_out_ + (size_t) hrow0 * HB;
+         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
+@@ -5707,10 +5891,17 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
+     fl_total_ = (le_ - lb_) * G;
+     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
+     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
++    if (h_ss_ != nullptr) {   // [claude] E990: this window's stamps only
++        std::memset(h_ss_, 0, ((size_t) g_->n_layers * 2 * kSsWords + 2) * 8);
++        std::fill(ss_seen_.begin(), ss_seen_.end(), 0);
++        std::fill(ss_pend_.begin(), ss_pend_.end(), 0);
++        std::fill(ss_flag_.begin(), ss_flag_.end(), 0);
++    }
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
+     ms_host += ms_since(t0);
+     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
++    if (h_ss_ != nullptr) ss_launch_ = ss_ns(Clock::now());   // [claude] E990
+     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
+     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+@@ -5790,6 +5981,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
+         }
+         const Clock::time_point b = Clock::now();
+         ms_wait += now_ms() - fl_since_ms_;
++        if (h_ss_ != nullptr) ss_seen_[(size_t) fl_k_] = ss_ns(b);   // [claude] E990: the host saw this step's doorbell
+         const int grp = (int) (fl_k_ % G);
+         cur_layer_ = want - 1;
+         set_plan_slot(grp);
+@@ -5798,6 +5990,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
+         if (pool != nullptr)
+             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
++        if (h_ss_ != nullptr) ss_pend_[(size_t) fl_k_] = ss_ns(Clock::now());   // [claude] E990: the pool returned
+         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
+                               (int64_t) ms_since(b));
+         progress_tick();
+@@ -5815,6 +6008,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
+         }
+         if (fl_k_ == 0 && !gather_ple()) return -1;
+         *(volatile uint32_t*) h_flag_ = want;
++        if (h_ss_ != nullptr) ss_flag_[(size_t) fl_k_] = ss_ns(Clock::now());   // [claude] E990: the rows flag is up
+         ++fl_k_;
+         ms_pool += ms_since(b);
+         fl_since_ms_ = fl_flush_ms_ = now_ms();
+@@ -5849,6 +6043,9 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
+     fl_active_ = false;
+     if (fl_prof_) accumulate_profile(prof_pin_);
+     ++windows;
++    if (h_ss_ != nullptr)   // [claude] E990: the window's stamps into its stage's sums
++        ss_window(lb_ == 0 ? 0 : 1, lb_, le_, g.n_layers, groups_[fl_T_] > 0 ? groups_[fl_T_] : 1, fl_total_, h_ss_,
++                  ss_seen_.data(), ss_pend_.data(), ss_flag_.data(), ss_launch_);
+     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
+     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
+     const int T = fl_T_;
+@@ -5908,4 +6105,68 @@ void Verifier::absorb_stats(Verifier& o) {
+     o.prof_windows_ = 0;
+ }
+ 
++// [claude] E990 STRATA_STAGE_STAMPS=1: the per-request line (see verify.hpp).  The doorbell latency is the host's clock
++// at "seen" minus the GPU's doorbell stamp moved onto the host clock by the window's offset (ss_window); the part of it
++// spent serving the other stage is its overlap with that stage's served steps (bell seen .. rows flag raised).
++void stage_stamps_report(std::FILE* f) {
++    if (!g_stage_stamps) return;
++    SsState& S = ss_state();
++    std::lock_guard<std::mutex> lk(S.mu);
++    if (S.s[0].windows == 0 && S.s[1].windows == 0) return;
++    for (SsStage& z : S.s) std::sort(z.busy.begin(), z.busy.end(), [](const SsBusy& a, const SsBusy& b) { return a.b < b.b; });
++    std::string line = "strata stage stamps:";
++    for (int st = 0; st < 2; ++st) {
++        SsStage& z = S.s[st];
++        if (z.windows == 0) continue;
++        const SsStage& o = S.s[1 - st];
++        double other = 0;
++        long long contended = 0;
++        for (const SsStep& p : z.st) {
++            // the other stage's served steps overlapping [bell, seen) (one host thread: they do not overlap each other)
++            auto it = std::lower_bound(o.busy.begin(), o.busy.end(), p.bell_h,
++                                       [](const SsBusy& a, long long t) { return a.e <= t; });
++            // busy is sorted by start, and its intervals are disjoint, so their ends are sorted too
++            double ov = 0;
++            for (; it != o.busy.end() && it->b < p.seen; ++it) {
++                const long long a = std::max(it->b, p.bell_h), b = std::min(it->e, p.seen);
++                if (b > a) ov += (double) (b - a);
++            }
++            if (ov > 0) { other += ov; ++contended; }
++        }
++        const double w = (double) z.windows, wa = z.aligned > 0 ? (double) z.aligned : 1.0;
++        const double sw = z.span_windows > 0 ? (double) z.span_windows : 1.0;
++        const double span = z.span / sw / 1e6;
++        const double plan = z.plan / w / 1e6, rows = z.rows / w / 1e6;
++        char b[1024];
++        std::snprintf(b, sizeof b,
++                      "%s stage %d (layers %lld-%lld): %lld windows (%lld zero-doorbell skipped), %.2f steps/window "
++                      "(plan stamped %lld, rows stamped %lld); GPU per window: span %.3f ms = own %.3f + plan wait %.3f + "
++                      "CPU-rows wait %.3f; host per window: pool %.3f ms, doorbell->seen %.3f ms of which serving stage %d "
++                      "%.3f ms (%lld of %lld steps); clock: %lld windows aligned, offset band %.1f us (%lld), %lld crossed, "
++                      "%lld negative latencies",
++                      st == 0 ? "" : " |", st, (long long) z.lb, (long long) z.le - 1, (long long) z.windows,
++                      (long long) z.zero_bell, (double) z.steps / w, (long long) z.steps_plan, (long long) z.steps_rows,
++                      span, span - plan - rows, plan, rows, z.pool / w / 1e6, z.lat / wa / 1e6, 1 - st, other / wa / 1e6,
++                      contended, (long long) z.lat_steps, (long long) z.aligned,
++                      z.band_n > 0 ? z.band / (double) z.band_n / 1e3 : 0.0, (long long) z.band_n,
++                      (long long) z.inconsistent, (long long) z.lat_neg);
++        line += b;
++        if (!z.said) {   // the first report says what was measured, once per stage
++            z.said = true;
++            if (z.steps_rows == 0)
++                std::fprintf(f, "strata stage stamps: stage %d has no CPU-rows wait stamps (the rows wait is fused into the "
++                                "copy: STRATA_FUSE_WAIT=1, or a device plan) - its 'own' time includes that wait\n", st);
++        }
++    }
++    std::fprintf(f, "%s\n", line.c_str());
++    std::fflush(f);
++    for (SsStage& z : S.s) {   // the next request's sums (the clock offset and the said flag carry over)
++        const long long lo = z.last_o, la = z.last_o_at;
++        const bool ho = z.have_o, sd = z.said;
++        const int64_t lb = z.lb, le = z.le;
++        z = SsStage{};
++        z.last_o = lo; z.last_o_at = la; z.have_o = ho; z.said = sd; z.lb = lb; z.le = le;
++    }
++}
++
+ }  // namespace strata::core
+diff --git a/engine/src/kernels/cuda/i8_expert.cuh b/engine/src/kernels/cuda/i8_expert.cuh
+index 68681baef..847ad0615 100644
+--- a/engine/src/kernels/cuda/i8_expert.cuh
++++ b/engine/src/kernels/cuda/i8_expert.cuh
+@@ -855,14 +855,19 @@ constexpr int I8B_BM = 128, I8B_LD = 20, I8B_KS = 64;
+ // E891 research variants of tile 8 (STRATA_I8B_VAR bits, the default 0 is the code as it was): 1 = the activations read by each wave straight from global
+ // memory with a wave-uniform address (s_load into SGPRs, the y-scalar idea of our MMQ; no activation stage in shared memory), 2 = 64 weight rows a block
+ // instead of 128 (two rows a lane; twice the blocks), 4 = the blk loop unrolled.  Every (row, entry) sums the same terms in the same order: bit-identical.
++// S6-C (STRATA_I8_RDNA2_SINGLE=1, on top of STRATA_I8B_VAR=5 only; the idea of unixyo/strata-rdna2-gfx1030-recipe v3, MIT): V & 8 = ONE weight/record buffer in
++// shared memory instead of two.  The next stage's raw pieces are still loaded into registers before the dot loop (as in the double-buffer form, so the global
++// latency stays hidden and the register set is the same); after the dot loop a barrier (every wave has read the stage) precedes the decode + store into the one
++// buffer, and the stage's closing barrier publishes it.  The words a dot reads are the same: bit-identical.
+ constexpr bool i8b_var_type(int t) { return t == 18 || t == 21 || t == 22 || t == 23 || t == 20 || t == 42; }
+ template <int T, int V = 0>
+ struct I8BSmem {
+     static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
+     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
+     static constexpr int ROWS = (V & 2) ? 64 : 128;
++    static constexpr int NB = (V & 8) ? 1 : 2;   // stage buffers (S6-C V & 8: one)
+     static constexpr int SZ_W = ROWS * I8B_LD, SZ_A = (V & 1) ? 0 : 128 * I8B_LD, SZ_R = 2 * ROWS * 4, SZ_D = (V & 1) ? 0 : 2 * 128;
+-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_src = o_d + 2 * SZ_D,
++    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_src = o_d + NB * SZ_D,
+                          total = (o_src + I8B_BM + 3) / 4 * 4;
+     static constexpr size_t bytes = (size_t) total * 4;
+ };
+@@ -905,6 +910,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
+     using SM = I8BSmem<T, V>;
+     constexpr bool YS = (V & 1) != 0;
++    constexpr bool SB = (V & 8) != 0;   // S6-C: one stage buffer
+     constexpr int ROWS = SM::ROWS, NRW = ROWS / 32;   // weight rows of the block, rows of a lane
+     extern __shared__ uint4 i8_dyn[];
+     uint32_t* const smem = (uint32_t*) i8_dyn;
+@@ -1035,7 +1041,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+         }
+     }
+     for (int st = 0; st < ns; ++st) {
+-        const int b = st & 1;
++        const int b = SB ? 0 : st & 1;
+         if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
+         const uint32_t* const W = s_w + b * SM::SZ_W;
+         const uint32_t* const Ab = s_a + b * SM::SZ_A;
+@@ -1099,7 +1105,13 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+ #pragma unroll 1
+             for (int blk = 0; blk < 2; ++blk) blk_body(blk);
+         }
+-        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
++        if constexpr (SB) {
++            // one buffer: every wave must have finished reading stage st before it is overwritten (ns is block-uniform: the barrier is not divergent);
++            // the closing barrier below then publishes stage st + 1
++            if (st + 1 < ns) { __syncthreads(); store_w(0, st + 1, wraw); store_a(0, ar); }
++        } else {
++            if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
++        }
+         __syncthreads();
+     }
+ 
+@@ -1214,10 +1226,30 @@ void i8b_launch_v(const I8Args& a, cudaStream_t s) {
+     i8_note_launch(GU, 8, smem);
+ }
+ int i8_env_int(const char* name, int dflt);
++// S6-C: STRATA_I8_RDNA2_SINGLE=1 (read once) turns STRATA_I8B_VAR=5 into V 13 = 5 | 8 (one stage buffer); any other VAR keeps its kernel.  One line per kernel
++// instance on first use: the dynamic shared memory and the blocks per 128 KiB WGP that it alone allows (the VGPR limit is not counted: kernel_resources.sh).
++template <int T, bool GU>
++void i8b_single_note(int var, bool taken) {
++    static bool said = false;
++    if (said) return;
++    said = true;
++    if (!taken) {
++        std::fprintf(stderr, "native_expert_i8: STRATA_I8_RDNA2_SINGLE=1 ignored for type %d (%s): needs STRATA_I8B_VAR=5, have %d\n", T, GU ? "gate/up" : "down", var);
++        return;
++    }
++    constexpr size_t b1 = I8BSmem<T, 13>::bytes, b2 = I8BSmem<T, 5>::bytes;
++    std::fprintf(stderr, "native_expert_i8: int8 tile 8: single weight buffer (STRATA_I8_RDNA2_SINGLE=1) type %d (%s), V5: LDS %zu B a block (double %zu B), "
++                 "%zu blocks/WGP by LDS (double %zu)\n", T, GU ? "gate/up" : "down", b1, b2, (size_t) 131072 / b1, (size_t) 131072 / b2);
++}
+ template <int T, bool GU>
+ void i8b_launch(const I8Args& a, cudaStream_t s) {
+     if constexpr (i8b_var_type(T)) {   // E891: STRATA_I8B_VAR (research; read once)
+         static const int var = i8_env_int("STRATA_I8B_VAR", 0) & 7;
++        static const bool single = i8_env_int("STRATA_I8_RDNA2_SINGLE", 0) == 1;   // S6-C (research, opt-in)
++        if (single) {
++            i8b_single_note<T, GU>(var, var == 5);
++            if (var == 5) { i8b_launch_v<T, GU, 13>(a, s); return; }
++        }
+         switch (var) {
+             case 1: i8b_launch_v<T, GU, 1>(a, s); return;
+             case 2: i8b_launch_v<T, GU, 2>(a, s); return;
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 4624a0fec..84f578fa5 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -870,6 +870,90 @@ __device__ __forceinline__ float warp_sum(float v) {
+     return v;
+ }
+ 
++// ---- STRATA_EXP_MODE=9 / STRATA_EXP_TABLE=2,3 (opt-in): the RDNA2 exact primitives of mode 9, ported from
++// unixyo/strata-rdna2-gfx1030-recipe d63a33b (MIT, patches/v2/0001, iq_kernels.cu).  Mode 9 is mode 8's kernels
++// (native_gu_fused_kernel / native_down_lds_kernel) with these in place of the shuffles / sign masks / byte_perm:
++// - exp_dpp_sum32 / exp_dpp_max32: the same descending xor butterfly (16, 8, 4, 2, 1) as warp_sum, each step
++//   `own OP partner` with the operands in the same order - xor 16 by v_permlanex16 (identity lane select = lane ^ 16
++//   in wave32), xor 2 / xor 1 by DPP quad_perm [2,3,0,1] / [1,0,3,2]: the same bits, two ds_bpermute trips fewer.
++// - exp_iq_sign_negate: a sign nibble applied to 4 grid bytes in 3 ops ((g ^ 0xff..) + 1 per masked byte; no carry
++//   crosses a byte because no IQ2/IQ3 grid byte is 0), the same integers as the __vsub4 / nib_mask forms.
++// - exp_q2_0_unpack4: one Q2_0 byte (4 crumbs) to 4 int8 (crumb - 1) with one v_perm_b32: vec_dot_q2_0_q8_1's bytes.
++// The DPP / permlanex16 builtins are gfx10+ wave32 only: every other target (CUDA, gfx906, gfx9 wave64, the host pass)
++// gets the plain shuffle forms, which are warp_sum's code, so mode 9 still builds and stays bitwise there.
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
++#define STRATA_EXP_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
++__device__ __forceinline__ float exp_dpp_sum32(float v) {
++    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
++    v += __shfl_xor_sync(0xffffffffu, v, 8);
++    v += __shfl_xor_sync(0xffffffffu, v, 4);
++    v += STRATA_EXP_DPP(v, 0x4E);
++    v += STRATA_EXP_DPP(v, 0xB1);
++    return v;
++}
++__device__ __forceinline__ float exp_dpp_max32(float v) {
++    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
++    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
++    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
++    v = fmaxf(v, STRATA_EXP_DPP(v, 0x4E));
++    v = fmaxf(v, STRATA_EXP_DPP(v, 0xB1));
++    return v;
++}
++__device__ __forceinline__ uint32_t exp_q2_0_unpack4(uint32_t b) {
++    const uint32_t e = ((b & 0x33u) * 0x1001u) & 0x00030003u;          // crumbs 0, 2 -> bytes 0, 2
++    const uint32_t o = (((b >> 2) & 0x33u) * 0x1001u) & 0x00030003u;   // crumbs 1, 3 -> bytes 0, 2 (then << 8)
++    return __builtin_amdgcn_perm(0u, 0x020100FFu, e | (o << 8));       // byte c -> {0xff, 0, 1, 2}[c]
++}
++#else
++__device__ __forceinline__ float exp_dpp_sum32(float v) { return warp_sum(v); }
++__device__ __forceinline__ float exp_dpp_max32(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++__device__ __forceinline__ uint32_t exp_q2_0_unpack4(uint32_t b) {
++    const uint32_t b0 = (uint32_t) (uint8_t) ((int) (b & 3u) - 1);
++    const uint32_t b1 = (uint32_t) (uint8_t) ((int) ((b >> 2) & 3u) - 1);
++    const uint32_t b2 = (uint32_t) (uint8_t) ((int) ((b >> 4) & 3u) - 1);
++    const uint32_t b3 = (uint32_t) (uint8_t) ((int) ((b >> 6) & 3u) - 1);
++    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
++}
++#endif
++// 3-op exact bytewise negation of the grid bytes whose sign bit (s4 bits 0-3 -> bytes 0-3) is set; valid because no
++// byte of iq2xxs / iq2xs / iq2s / iq3xxs / iq3s_grid is 0 (the recipe checked all five codebooks: min byte >= 1).
++__device__ __forceinline__ int exp_iq_sign_negate(uint32_t grid, uint32_t s4) {
++    const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
++    return (int) ((grid ^ (t * 0xFFu)) + t);
++}
++// The 8 signs of a 7-bit ksigns field: bit 7 = parity of the 7 (unpack_ksigns' byte, not replicated).
++__device__ __forceinline__ uint32_t exp_ksign_byte(uint32_t v) {
++    const uint32_t u = v & 0x7Fu;
++    return u | ((__popc(u) & 1u) << 7);
++}
++// Mode 9's Q2_0 dot: vec_dot_q2_0_q8_1 with the crumbs unpacked by exp_q2_0_unpack4 - the same bytes, the same
++// dp4a chain in the same order, the same float expression.
++__device__ __forceinline__ float vec_dot_q2_0_q8_1_exp9(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
++                                                        const int& kbx, const int& iqs) {
++    const block_q2_0* bq2_0 = (const block_q2_0*) vbq + kbx;
++    const float d2 = bq2_0->d;
++    const int16_t* qs = (const int16_t*) bq2_0->qs + iqs * 4;
++    const block_q8_1* bq8_1_chunk = bq8_1 + iqs;
++    const uint32_t q01 = (uint32_t) get_int_b2(qs, 0), q23 = (uint32_t) get_int_b2(qs, 1);
++    int sumi = 0;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const uint32_t q = (j < 2 ? q01 : q23) >> (16 * (j & 1));   // qs[j]'s 16 bits in the low half
++        const int u = get_int_b4(bq8_1_chunk->qs, j * 2 + 0);
++        const int v = get_int_b4(bq8_1_chunk->qs, j * 2 + 1);
++        const int qx = (int) exp_q2_0_unpack4(q & 0xFFu);
++        const int qy = (int) exp_q2_0_unpack4((q >> 8) & 0xFFu);
++        sumi = ggml_cuda_dp4a(u, qx, sumi);
++        sumi = ggml_cuda_dp4a(v, qy, sumi);
++    }
++    const float d8 = __low2float(bq8_1_chunk->ds);
++    return d2 * d8 * sumi;
++}
++
+ // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
+ template<int TY>
+ __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
+@@ -5792,7 +5876,11 @@ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f
+         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+         int& acc = l0 < 4 ? sumi0 : sumi1;
+-        if constexpr (SG == 1) {
++        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
++            const uint32_t s8 = signs_packed_8[l0 / 2];
++            acc = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos[0], s8 & 0xFu), u0, acc);
++            acc = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos[1], s8 >> 4), u1, acc);
++        } else if constexpr (SG == 1) {
+             const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
+             acc = ggml_cuda_dp4a(grid_pos[0] ^ m0, u0, acc);
+             acc = ggml_cuda_dp4a(grid_pos[1] ^ m1, u1, acc);
+@@ -5823,7 +5911,11 @@ template<int SG> struct DotG<18, SG> { __device__ static __forceinline__ float f
+         const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+-        if constexpr (SG == 1) {
++        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
++            const uint32_t sb = exp_ksign_byte(aux32 >> (7 * l0 / 2));
++            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.x, sb & 0xFu), u0, sumi);
++            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.y, sb >> 4), u1, sumi);
++        } else if constexpr (SG == 1) {
+             const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
+             sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
+             sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
+@@ -5857,7 +5949,11 @@ template<int SG> struct DotG<21, SG> { __device__ static __forceinline__ float f
+                                         grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+-        if constexpr (SG == 1) {
++        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
++            const uint32_t s8 = signs_packed_8[l0 / 2];
++            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.x, s8 & 0xFu), u0, sumi);
++            sumi = ggml_cuda_dp4a(exp_iq_sign_negate((uint32_t) grid_pos.y, s8 >> 4), u1, sumi);
++        } else if constexpr (SG == 1) {
+             const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
+             sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
+             sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
+@@ -5889,7 +5985,11 @@ template<int SG> struct DotG<16, SG> { __device__ static __forceinline__ float f
+         const uint2 grid_pos = *(const uint2*) (grid + aux8[k0 / 2]);
+         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 0);
+         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 1);
+-        if constexpr (SG == 1) {
++        if constexpr (SG == 2) {   // mode 9: exp_iq_sign_negate, the same integers as SG 0 / 1
++            const uint32_t sb = exp_ksign_byte(aux32 >> (7 * k0 / 2));
++            sumi = ggml_cuda_dp4a(exp_iq_sign_negate(grid_pos.x, sb & 0xFu), u0, sumi);
++            sumi = ggml_cuda_dp4a(exp_iq_sign_negate(grid_pos.y, sb >> 4), u1, sumi);
++        } else if constexpr (SG == 1) {
+             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7F, sg = v | ((__popc(v) & 1) << 7);
+             const int m0 = nib_mask(sg), m1 = nib_mask(sg >> 4);
+             sumi = ggml_cuda_dp4a((int) grid_pos.x ^ m0, u0, sumi);
+@@ -6010,7 +6110,8 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long
+ 
+ // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
+ // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
+-template<int TD>
++// RDNA2 = true (mode 9, opt-in): the warp sums by exp_dpp_sum32 and Q2_0's crumbs by exp_q2_0_unpack4 - the same bits.
++template<int TD, bool RDNA2 = false>
+ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+@@ -6051,15 +6152,28 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
+ #pragma unroll
+                     for (int j = 0; j < NTC; ++j) {
+                         const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+-                        const float a = F::dot(w0, xk, kbx, iqs);
+-                        const float b = F::dot(w1, xk, kbx, iqs);
++                        float a, b;
++                        if constexpr (RDNA2 && TD == 42) {
++                            a = vec_dot_q2_0_q8_1_exp9(w0, xk, kbx, iqs);
++                            b = vec_dot_q2_0_q8_1_exp9(w1, xk, kbx, iqs);
++                        } else {
++                            a = F::dot(w0, xk, kbx, iqs);
++                            b = F::dot(w1, xk, kbx, iqs);
++                        }
+                         s0[j] += a;
+                         s1[j] += b;
+                     }
+                 }
+ #pragma unroll
+                 for (int j = 0; j < NTC; ++j) {
+-                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
++                    float a, b;
++                    if constexpr (RDNA2) {
++                        a = exp_dpp_sum32(s0[j]);
++                        b = exp_dpp_sum32(s1[j]);
++                    } else {
++                        a = warp_sum(s0[j]);
++                        b = warp_sum(s1[j]);
++                    }
+                     if (lane == 0) {
+                         out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
+                         if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = b;
+@@ -6080,7 +6194,9 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
+ // [r0, r0 + 32): gate rows r0.. and up rows r0.. (64 weight rows, the same per-(row, entry) sums as mode 7), so
+ // one 32-lane warp per entry holds exactly one q8_1 block of h and runs quantize_q8_1_kernel's own code on it -
+ // bitwise the separate kernels' hq, two launches fewer per call.
+-template<int TG>
++// RDNA2 = true (mode 9, opt-in): DotG<TG, 2> (exp_iq_sign_negate) and the warp reductions by exp_dpp_sum32 /
++// exp_dpp_max32 - the same integers and the same float operations in the same order: bitwise mode 8's hq.
++template<int TG, bool RDNA2 = false>
+ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+@@ -6127,15 +6243,22 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
+ #pragma unroll
+                     for (int j = 0; j < NTC; ++j) {
+                         const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+-                        const float a = DotG<TG, 1>::f(w0, xk, kbx, iqs, sgrid);
+-                        const float b = DotG<TG, 1>::f(w1, xk, kbx, iqs, sgrid);
++                        const float a = DotG<TG, RDNA2 ? 2 : 1>::f(w0, xk, kbx, iqs, sgrid);
++                        const float b = DotG<TG, RDNA2 ? 2 : 1>::f(w1, xk, kbx, iqs, sgrid);
+                         s0[j] += a;
+                         s1[j] += b;
+                     }
+                 }
+ #pragma unroll
+                 for (int j = 0; j < NTC; ++j) {
+-                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
++                    float a, b;
++                    if constexpr (RDNA2) {
++                        a = exp_dpp_sum32(s0[j]);
++                        b = exp_dpp_sum32(s1[j]);
++                    } else {
++                        a = warp_sum(s0[j]);
++                        b = warp_sum(s1[j]);
++                    }
+                     if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                 }
+             };
+@@ -6151,11 +6274,16 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
+             const float gg = res[warp][lane], uu = res[warp][32 + lane];
+             const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+             float amax = fabsf(xi), sum = xi;
++            if constexpr (RDNA2) {   // the same butterfly per value; amax and sum never mix, so the order between them is free
++                amax = exp_dpp_max32(amax);
++                sum = exp_dpp_sum32(sum);
++            } else {
+ #pragma unroll
+             for (int o = 16; o > 0; o >>= 1) {
+                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
+             }
++            }
+             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
+             const int8_t q = q8_1_quant(xi, d, amax);
+             block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+@@ -6229,6 +6357,25 @@ int exp_mode() {
+ }
+ #endif
+ int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
++#if STRATA_EXP_LAYOUTS
++// Mode 9 (the RDNA2 recipe's exact kernels): one stderr line the first time a mode-9 kernel is launched.
++static void exp9_announce() {
++    static const bool said = [] {
++        const char* t = std::getenv("STRATA_EXP_TABLE");
++        if (g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr && t != nullptr && t[0] == '3')
++            std::fprintf(stderr, "strata: STRATA_EXP_TABLE=3: mode-8 formats and the Q2_0 down projection use the RDNA2 "
++                                 "exact mode 9 (DPP / 3-op sign / v_perm)\n");
++        else if (g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr && t != nullptr && t[0] == '4')
++            std::fprintf(stderr, "strata: STRATA_EXP_TABLE=4: gate/up IQ2_S / IQ3_S / IQ3_XXS use the RDNA2 exact mode 9 (DPP / 3-op sign / v_perm)\n");
++        else if (g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr && t != nullptr && t[0] == '2')
++            std::fprintf(stderr, "strata: STRATA_EXP_TABLE=2: mode-8 formats use the RDNA2 exact mode 9 (DPP / 3-op sign / v_perm)\n");
++        else
++            std::fprintf(stderr, "strata: STRATA_EXP_MODE=9: mode 8's kernels with the RDNA2 exact primitives (DPP / 3-op sign / v_perm)\n");
++        return true;
++    }();
++    (void) said;
++}
++#endif
+ #if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+ // The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
+ // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
+@@ -6608,7 +6755,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
+ #if STRATA_EXP_LAYOUTS
+ #if defined(STRATA_HIP_GFX906)
+-    const int em0 = exp_mode();
++    const int em0_m = exp_mode();
++    const bool exp9 = em0_m == 9;   // STRATA_EXP_MODE=9: mode 8's kernels, RDNA2 = true (here the shuffle fallbacks)
++    const int em0 = exp9 ? 8 : em0_m;
+ #else
+     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
+     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
+@@ -6617,10 +6766,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     // gate/up IQ2_S / IQ3_S mode 8 (G 20 x T 1: 58.2 -> 46.5 / 55.5 -> 45.9 us; G 10 x T 2 -35.2 / 33.3 vs 38.4 / 36.4),
+     // the down projection Q2_0 mode 4 (42.3 -> 26.9 us), every other format the card's default.  All bitwise equal to
+     // mode 0 (native_expert_bench).  A strided call (above) and an explicit STRATA_EXP_MODE keep their layout.
+-    static const bool exp_table = [] { const char* v = std::getenv("STRATA_EXP_TABLE"); return v != nullptr && v[0] == '1' &&
+-                                                                     std::getenv("STRATA_EXP_MODE") == nullptr; }();
+-    const bool tabled = exp_table && g_exp_mode < 0 && em0_all == 0 && !(grid_groups > 0 && grid_groups < cap_groups);
+-    const int em0 = tabled && (L.gu_type == 22 || L.gu_type == 21) ? 8 : em0_all;
++    // STRATA_EXP_TABLE=2 (opt-in, the RDNA2 recipe's mode 9): table 1, but the formats it gives mode 8 (gate/up IQ2_S /
++    // IQ3_S) run mode 8's kernels with RDNA2 = true (DPP reductions, 3-op sign negation); =3: also the down projection
++    // Q2_0 takes mode 9 (native_down_lds_kernel<42, true>: v_perm crumbs + DPP) instead of table 1's mode 4.
++    // STRATA_EXP_MODE=9 (or native_expert_set_mode(9), the bench): mode 8 with RDNA2 = true for every format it covers.
++    static const int exp_table = [] {
++        const char* v = std::getenv("STRATA_EXP_TABLE");
++        if (v == nullptr || std::getenv("STRATA_EXP_MODE") != nullptr) return 0;
++        return v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '3' ? 3 : v[0] == '4' ? 4 : 0;
++    }();
++    // [claude] E980 STRATA_EXP_TABLE=4: table 2 plus gate/up IQ3_XXS on mode 9 (it was the card's default, mode 0): G 64 x T 2
++    // 153.7 -> 125.6 us, G 20 x T 1 51.0 -> 40.5, G 10 x T 2 34.7 -> 29.3, bitwise equal; the down projections stay as in table 1
++    // (IQ4_NL is slower on mode 9: 126 -> 146 us at G 64; Q2_0 depends on G: -16% at G 64, +12% at G 20)
++    const bool tabled = exp_table != 0 && g_exp_mode < 0 && em0_all == 0 && !(grid_groups > 0 && grid_groups < cap_groups);
++    const int em0_m = tabled && (L.gu_type == 22 || L.gu_type == 21 || (exp_table == 4 && L.gu_type == 18)) ? 8 : em0_all;
++    const bool exp9 = em0_m == 9 || (tabled && exp_table >= 2 && em0_m == 8);
++    const int em0 = em0_m == 9 ? 8 : em0_m;
+ #endif
+ #endif
+ #if STRATA_EXP_LAYOUTS
+@@ -6629,6 +6790,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     if (fused_gu && g_exp_phase != 2) {
+         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
++        if (exp9) {
++            exp9_announce();
++            switch (L.gu_type) {
++                case 16: native_gu_fused_kernel<16, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 18: native_gu_fused_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 21: native_gu_fused_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 23: native_gu_fused_kernel<23, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                default: native_gu_fused_kernel<22, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++            }
++        } else
+         switch (L.gu_type) {
+             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+             case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+@@ -6751,8 +6922,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #endif
+ #if STRATA_EXP_LAYOUTS
+ #if !defined(STRATA_HIP_GFX906)
+-    const int em0d = tabled ? (L.d_type == 42 ? 4 : 0) : sm75_down_em(em0, cap_groups);   // E698 table: the down mode per format
++    // table 3: Q2_0 down takes mode 9 (mode 8's LDS down kernel, RDNA2 = true); tables 1 / 2 keep mode 4 there
++    const bool exp9d = tabled ? (exp_table == 3 && L.d_type == 42) : exp9;
++    const int em0d = tabled ? (L.d_type == 42 ? (exp9d ? 8 : 4) : 0) : sm75_down_em(em0, cap_groups);   // E698 table: the down mode per format
+ #else
++    const bool exp9d = exp9;
+     const int em0d = sm75_down_em(em0, cap_groups);
+ #endif
+     int dev_d = 0;
+@@ -6762,6 +6936,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
++        if (exp9d) {
++            exp9_announce();
++            if (L.d_type == 20) native_down_lds_kernel<20, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++            else native_down_lds_kernel<42, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        } else
+         if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+         else native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+         check("native_expert_grouped/down");
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index 0a92a0ece..ab335ff10 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -956,6 +956,368 @@ __global__ void __launch_bounds__(THREADS) attn_prompt_rdna2_kernel(const float*
+         __syncthreads();
+     }
+ }
++
++// S6-A (opt-in STRATA_PA_DOT4=1, HIP gfx103x, INT8 K/V): the prompt attention on v_dot4_i32_i8.  Ported from the
++// jstamagal gfx1030 fork (MIT, the same license as this tree; b8c216df engine/src/kernels/cuda/qsa_prompt_attn.cu:
++// 2376-2740, prompt_attn_dot4_kernel<3, 8> and launch_dot4), kernel body unchanged apart from the dot4 helper (the
++// builtin directly; the fork's strata_dp4a_z without STRATA_RDNA2_DOT_Z is the same v_dot4_i32_i8) and the names.
++// Their notes: one block per (query, KV head) as attn_prompt_rdna2_kernel above, an online softmax over 64-cell
++// chunks; q (per block) and p times the V scale (per head and chunk) are scaled so the largest is 8,355,000, rounded
++// and cut into three balanced base-256 digits (23 bits); each digit's dot product with the stored int8 codes is exact
++// in int32 and the three are combined in FP32.  FP32-level, not bitwise: their qsa_prompt_attn_parity 2.8e-6 against
++// FP64 where the FP32 split kernel has 2.1e-6 (1.33x).  Their V620 numbers (2,048 queries x 2,051 cells at 32K):
++// 20.5 ms the FP32 split kernel (STRATA_ATTN_MERGE_V2=1) -> 13.2 ms this one - NOT measured against this file's
++// attn_prompt_rdna2_kernel (their tree has no STRATA_PROMPT_ATTN_RDNA2); hip_prompt_attn_rdna2 with STRATA_PA_DOT4=1
++// times the two side by side.  The two-digit variant (their STRATA_PA_DOT4=2, 4.9e-4, fails their own test) is not
++// ported.
++namespace pa_dot4 {
++#if (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
++     defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)) && \
++    __has_builtin(__builtin_amdgcn_sdot4) && __has_builtin(__builtin_amdgcn_mov_dpp)
++#define STRATA_PA_DOT4_DEV 1
++#else
++#define STRATA_PA_DOT4_DEV 0
++#endif
++constexpr int DTH = 256;         // threads: 8 waves
++constexpr int DCH = 64;          // cells per chunk
++struct alignas(16) SmemD {       // 42.7 KB
++    uint32_t qd[G][3][HD / 4];        // q digits: [head][digit][word of 4 dims]
++    uint32_t vt[DCH / 4][HD];         // V codes, transposed: [cell quad][dim], byte j = cell 4 * quad + j
++    uint32_t wd[4][DCH / 4][G][4];    // p * V scale digits: [scale group][cell quad][head][digit], byte j = cell j
++    float sc[G][DCH];                 // q.k
++    float vs[DCH][4];                 // V scale per (cell, group); 0 for a masked cell
++    long long row[DCH];               // pool row, or -1
++    float qmax[DTH / 32];
++    float alpha[G];
++    float lsum[G];
++    float mrow[G];
++    float vdown[G];
++};
++
++__device__ __forceinline__ int dot4_i8(uint32_t a, uint32_t b, int c) {
++#if STRATA_PA_DOT4_DEV
++    return __builtin_amdgcn_sdot4((int) a, (int) b, c, false);   // signed bytes, no clamp (= __dp4a here)
++#else
++    __builtin_trap();
++    return c;
++#endif
++}
++// the value of lane ^ M within the lane's 16-lane row (DPP row_xmask, in registers)
++template <int M> __device__ __forceinline__ float row_x(float v) {
++#if STRATA_PA_DOT4_DEV
++    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 | M, 0xF, 0xF, false));
++#else
++    __builtin_trap();
++    return v;
++#endif
++}
++// ND balanced base-256 digits of four integers, digit d of element e in byte e of out[d]
++template <int ND> __device__ __forceinline__ void digits4(const int* v4, uint32_t* out) {
++#pragma unroll
++    for (int d = 0; d < ND; ++d) out[d] = 0u;
++#pragma unroll
++    for (int e = 0; e < 4; ++e) {
++        int v = v4[e];
++#pragma unroll
++        for (int d = 0; d < ND; ++d) {
++            const int b = d == ND - 1 ? v : (int) (int8_t) v;
++            out[d] |= ((uint32_t) b & 0xffu) << (8 * e);
++            v = (v - b) >> 8;
++        }
++    }
++}
++template <int ND> __device__ __forceinline__ float undigit(const int* a) {
++    if constexpr (ND == 3) return fmaf((float) a[2], 65536.0f, fmaf((float) a[1], 256.0f, (float) a[0]));
++    else return fmaf((float) a[1], 256.0f, (float) a[0]);
++}
++
++// LW: K words (of 4 dims) a lane holds in q.k; 8 = half a scale group, one cell per 8 lanes (the fork's default; its
++// 16 and 4 were measured slower there and are not instantiated here)
++template <int ND, int LW>
++__global__ void __launch_bounds__(DTH) prompt_attn_dot4_kernel(const float* __restrict__ q, QsaAttnPools p,
++                                                               const int32_t* __restrict__ ids,
++                                                               const int32_t* __restrict__ steps, int n_kv_heads,
++                                                               int page_size, float scale_log2,
++                                                               float* __restrict__ attn, int cap) {
++#if STRATA_PA_DOT4_DEV
++    __shared__ SmemD S;
++    // |q * qup|, |p * vs * vup| <= QMAX: ND balanced digits (127 * 65536 + 127 * 256 + 127 = 8355711), less a margin
++    // for the products' rounding
++    constexpr float QMAX = ND == 3 ? 8355000.0f : 32600.0f;
++    constexpr int CPS = LW * (DTH / 32) / 8;   // cells per q.k step: 16, 8 or 4
++    const int qi = blockIdx.x, kvh = blockIdx.y;
++    const int n_head = n_kv_heads * G;
++    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
++    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
++    ids += (size_t) qi * cap;
++    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
++    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
++    const int unit = t / (64 / LW);                       // 4 * CPS units
++    const int sl_k = lane & (64 / LW - 1), ht_k = unit & 3, cis_k = unit >> 2;
++    const int g_k = sl_k * LW / 16;
++    const int w4 = t & 63, ht_v = t >> 6, g_v = w4 >> 4;                  // p.v: word of 4 dims, head triple, its group
++
++    float qm = 0.0f;
++    for (int i = t; i < G * HD; i += DTH) qm = fmaxf(qm, fabsf(q[i]));
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
++    if (lane == 0) S.qmax[wave] = qm;
++    if (t < G) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
++    __syncthreads();
++    qm = 0.0f;
++#pragma unroll
++    for (int i = 0; i < DTH / 32; ++i) qm = fmaxf(qm, S.qmax[i]);
++    const float qup = qm > 0.0f ? QMAX / qm : 0.0f, qdown = scale_log2 * (qm * (1.0f / QMAX));
++#pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const int h = (t >> 6) + 4 * j;
++        const float4 a = *reinterpret_cast<const float4*>(q + (size_t) h * HD + 4 * w4);
++        const int v4[4] = {(int) rintf(a.x * qup), (int) rintf(a.y * qup), (int) rintf(a.z * qup), (int) rintf(a.w * qup)};
++        uint32_t d[ND];
++        digits4<ND>(v4, d);
++#pragma unroll
++        for (int k = 0; k < ND; ++k) S.qd[h][k][w4] = d[k];
++    }
++
++    float acc[3][4];
++#pragma unroll
++    for (int h = 0; h < 3; ++h)
++#pragma unroll
++        for (int k = 0; k < 4; ++k) acc[h][k] = 0.0f;
++
++    const int n_chunks = (n + DCH - 1) / DCH;
++    for (int ci = 0; ci < n_chunks; ++ci) {
++        const int c0 = ci * DCH;
++        const int n_here = min(DCH, n - c0);
++        if (t < DCH) {
++            long long r = -1;
++            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            if (t < n_here) {
++                const int cell = __ldg(ids + c0 + t);
++                const long long page = (long long) __ldg(p.page_table + cell / page_size);
++                if (page >= 0) {
++                    r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++                    const uint16_t* sp = p.v_scale + r * (HD / KV_Q8_GROUP);
++                    v = make_float4(__half2float(__ushort_as_half(__ldg(sp))), __half2float(__ushort_as_half(__ldg(sp + 1))),
++                                    __half2float(__ushort_as_half(__ldg(sp + 2))), __half2float(__ushort_as_half(__ldg(sp + 3))));
++                }
++            }
++            S.row[t] = r;
++            *reinterpret_cast<float4*>(&S.vs[t][0]) = v;
++        }
++        __syncthreads();   // (1) also: the q digits are written (first chunk), the previous chunk's p.v has read vt / wd
++        // ---- q.k
++        {
++            uint32_t qd[3][ND][LW];
++#pragma unroll
++            for (int h = 0; h < 3; ++h)
++#pragma unroll
++                for (int d = 0; d < ND; ++d)
++#pragma unroll
++                    for (int j = 0; j < LW / 4; ++j) {
++                        const uint4 x = *reinterpret_cast<const uint4*>(&S.qd[3 * ht_k + h][d][LW * sl_k + 4 * j]);
++                        qd[h][d][4 * j] = x.x; qd[h][d][4 * j + 1] = x.y; qd[h][d][4 * j + 2] = x.z; qd[h][d][4 * j + 3] = x.w;
++                    }
++            const int n_steps = (n_here + CPS - 1) / CPS;
++            const auto load_k = [&](int s, uint32_t* kw, float& ksc) {
++#pragma unroll
++                for (int j = 0; j < LW; ++j) kw[j] = 0u;
++                ksc = 0.0f;
++                const long long r = S.row[s * CPS + cis_k];
++                if (r >= 0) {
++                    const uint4* src = reinterpret_cast<const uint4*>(p.k_q + r * HD + sl_k * (LW * 4));
++#pragma unroll
++                    for (int j = 0; j < LW / 4; ++j) {
++                        const uint4 x = __ldg(src + j);
++                        kw[4 * j] = x.x; kw[4 * j + 1] = x.y; kw[4 * j + 2] = x.z; kw[4 * j + 3] = x.w;
++                    }
++                    ksc = __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + g_k)));
++                }
++            };
++            for (int s = 0; s < n_steps; ++s) {
++                const int c = s * CPS + cis_k;
++                uint32_t kw[LW];
++                float ksc = 0.0f;
++                load_k(s, kw, ksc);
++#pragma unroll
++                for (int h = 0; h < 3; ++h) {
++                    int a[ND];
++#pragma unroll
++                    for (int d = 0; d < ND; ++d) a[d] = 0;
++#pragma unroll
++                    for (int j = 0; j < LW; ++j)
++#pragma unroll
++                        for (int d = 0; d < ND; ++d) a[d] = dot4_i8(qd[h][d][j], kw[j], a[d]);
++                    float f = undigit<ND>(a) * ksc;
++                    f += row_x<1>(f);
++                    f += row_x<2>(f);
++                    if constexpr (LW <= 8) f += row_x<4>(f);
++                    if constexpr (LW == 4) f += row_x<8>(f);
++                    if (sl_k == 0) S.sc[3 * ht_k + h][c] = f;
++                }
++            }
++        }
++        // ---- the chunk's V codes, transposed: 4 cells x 4 dims per (thread, quad)
++#pragma unroll
++        for (int i = 0; i < DCH / 16; ++i) {
++            const int cq = (t >> 6) + 4 * i;
++            uint32_t a[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const long long r = S.row[4 * cq + j];
++                a[j] = r >= 0 ? __ldg(reinterpret_cast<const uint32_t*>(p.v_q + r * HD + 4 * w4)) : 0u;
++            }
++            const uint32_t t0 = (a[0] & 0x00ff00ffu) | ((a[1] & 0x00ff00ffu) << 8);
++            const uint32_t t1 = ((a[0] >> 8) & 0x00ff00ffu) | (a[1] & 0xff00ff00u);
++            const uint32_t u0 = (a[2] & 0x00ff00ffu) | ((a[3] & 0x00ff00ffu) << 8);
++            const uint32_t u1 = ((a[2] >> 8) & 0x00ff00ffu) | (a[3] & 0xff00ff00u);
++            *reinterpret_cast<uint4*>(&S.vt[cq][4 * w4]) =
++                make_uint4((t0 & 0xffffu) | (u0 << 16), (t1 & 0xffffu) | (u1 << 16), (t0 >> 16) | (u0 & 0xffff0000u),
++                           (t1 >> 16) | (u1 & 0xffff0000u));
++        }
++        __syncthreads();   // (2)
++        // ---- online softmax (log2 domain), then p times the V scale as digits: row t / 16 = head, 4 cells per thread
++        if (t < G * 16) {
++            const int h = t >> 4, sub = t & 15;
++            static_assert(DCH == 64, "4 cells per thread: a cell quad's digits are one thread's");
++            float x[4], vsc[4][4], mx = -INFINITY, vm = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int c = sub * 4 + j;
++                x[j] = S.row[c] >= 0 ? S.sc[h][c] * qdown : -INFINITY;
++                mx = fmaxf(mx, x[j]);
++                const float4 v = *reinterpret_cast<const float4*>(&S.vs[c][0]);
++                vsc[j][0] = v.x; vsc[j][1] = v.y; vsc[j][2] = v.z; vsc[j][3] = v.w;
++                vm = fmaxf(vm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
++            }
++            mx = fmaxf(mx, row_x<1>(mx)); mx = fmaxf(mx, row_x<2>(mx)); mx = fmaxf(mx, row_x<4>(mx)); mx = fmaxf(mx, row_x<8>(mx));
++            vm = fmaxf(vm, row_x<1>(vm)); vm = fmaxf(vm, row_x<2>(vm)); vm = fmaxf(vm, row_x<4>(vm)); vm = fmaxf(vm, row_x<8>(vm));
++            const float m_old = S.mrow[h];
++            const float m_new = fmaxf(m_old, mx);
++            float e[4], sum = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                e[j] = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
++                sum += e[j];
++            }
++            sum += row_x<1>(sum); sum += row_x<2>(sum); sum += row_x<4>(sum); sum += row_x<8>(sum);
++            if (sub == 0) {
++                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
++                S.alpha[h] = a;
++                S.lsum[h] = fmaf(S.lsum[h], a, sum);
++                S.mrow[h] = m_new;
++            }
++            // the weights p * vs are rounded relative to this chunk's largest for this head (emax * vm bounds them);
++            // below 2^-100 of the running maximum the chunk adds nothing an FP32 accumulator would keep: dropped
++            const float emax = mx == -INFINITY ? 0.0f : exp2f(mx - m_new);
++            const float wmax = emax * vm;
++            const bool keep = emax > 7.9e-31f && wmax > 1e-30f;
++            const float vup = keep ? QMAX / wmax : 0.0f;
++            if (sub == 0) S.vdown[h] = keep ? wmax * (1.0f / QMAX) : 0.0f;
++#pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                const int v4[4] = {(int) rintf((e[0] * vsc[0][g]) * vup), (int) rintf((e[1] * vsc[1][g]) * vup),
++                                   (int) rintf((e[2] * vsc[2][g]) * vup), (int) rintf((e[3] * vsc[3][g]) * vup)};
++                uint32_t d[3] = {0u, 0u, 0u};
++                digits4<ND>(v4, d);
++                *reinterpret_cast<uint4*>(&S.wd[g][sub][h][0]) = make_uint4(d[0], d[1], d[2], 0u);
++            }
++        }
++        __syncthreads();   // (3)
++        // ---- p.v
++        {
++            int ia[3][4][ND];
++#pragma unroll
++            for (int h = 0; h < 3; ++h)
++#pragma unroll
++                for (int k = 0; k < 4; ++k)
++#pragma unroll
++                    for (int d = 0; d < ND; ++d) ia[h][k][d] = 0;
++            const int n_cq = (n_here + 3) / 4;
++            for (int cq = 0; cq < n_cq; ++cq) {
++                const uint4 vv = *reinterpret_cast<const uint4*>(&S.vt[cq][4 * w4]);
++                const uint32_t v[4] = {vv.x, vv.y, vv.z, vv.w};
++#pragma unroll
++                for (int h = 0; h < 3; ++h) {
++                    const uint4 ww = *reinterpret_cast<const uint4*>(&S.wd[g_v][cq][3 * ht_v + h][0]);
++                    const uint32_t w[3] = {ww.x, ww.y, ww.z};
++#pragma unroll
++                    for (int k = 0; k < 4; ++k)
++#pragma unroll
++                        for (int d = 0; d < ND; ++d) ia[h][k][d] = dot4_i8(w[d], v[k], ia[h][k][d]);
++                }
++            }
++#pragma unroll
++            for (int h = 0; h < 3; ++h) {
++                const float al = S.alpha[3 * ht_v + h], vdown = S.vdown[3 * ht_v + h];
++#pragma unroll
++                for (int k = 0; k < 4; ++k) acc[h][k] = fmaf(acc[h][k], al, undigit<ND>(ia[h][k]) * vdown);
++            }
++        }
++        // no barrier here: the next chunk writes row / vs (read last before barrier 3) and then waits at barrier 1
++    }
++#pragma unroll
++    for (int h = 0; h < 3; ++h) {
++        const float l = S.lsum[3 * ht_v + h];
++        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
++        *reinterpret_cast<float4*>(attn + (size_t) (3 * ht_v + h) * HD + 4 * w4) =
++            make_float4(acc[h][0] * inv, acc[h][1] * inv, acc[h][2] * inv, acc[h][3] * inv);
++    }
++#else
++    __builtin_trap();
++#endif
++}
++
++int g_force = -1;   // qsa_prompt_attn_set_dot4 (tests): -1 the environment decides, 0 off, 1 on
++
++// STRATA_PA_DOT4=1 in the environment (read once); any other value is ignored with a line (=2, the two-digit
++// variant, is not ported)
++bool env_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_PA_DOT4");
++        if (e == nullptr || (e[0] == '0' && e[1] == '\0')) return false;
++        if (e[0] == '1' && e[1] == '\0') return true;
++        std::fprintf(stderr, "strata prefill: STRATA_PA_DOT4=%s ignored: only =1 (3 digits) is ported (S6-A)\n", e);
++        return false;
++    }();
++    return on;
++}
++// the current device is gfx103x (the kernel traps on any other: its body is compiled for gfx103x only)
++bool arch_ok() {
++    static int arch[64] = {};   // 0 unknown, 1 gfx103x, 2 other
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
++    if (arch[dev] == 0) {
++        hipDeviceProp_t prop{};
++        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
++        arch[dev] = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ? 1 : 2;
++    }
++    return arch[dev] == 1;
++}
++bool applies(const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
++             int64_t n_q) {
++    // G == 12: the kernel's thread map is written for 12 query heads per KV head (4 head triples of 64 threads)
++    return G == 12 && n_q > 0 && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps &&
++           pools.page_table && pools.k_q && pools.v_q && pools.k_scale && pools.v_scale && !pools.k_q4 && !pools.v_q4 &&
++           s.n_head_kv <= 65535 && arch_ok();
++}
++void launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
++            const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
++    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
++    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
++        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
++        prompt_attn_dot4_kernel<3, 8><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), DTH, 0, st>>>(
++            q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv, (int) s.page_size,
++            scale_log2, attn + q0 * s.n_head * HD, (int) cap);
++    }
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "qsa_prompt_attn_dot4: launch failed: %s\n", cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++#undef STRATA_PA_DOT4_DEV
++}  // namespace pa_dot4
+ #endif  // __HIPCC__
+ #endif  // STRATA_ATTN_PRE75_BUILT
+ 
+@@ -1314,17 +1676,59 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
+ 
+ }  // namespace
+ 
++// S6-A: the dot4 prompt attention (pa_dot4 above), forced: false when it does not apply (no gfx103x, not int8 K/V,
++// another geometry); the environment is not read (hip_prompt_attn_rdna2 times it beside qsa_prompt_attn_rdna2).
++bool qsa_prompt_attn_dot4(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                          int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
++#if defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
++    if (!pa_dot4::applies(pools, ids, steps, cap, s, n_q)) return false;
++    pa_dot4::launch(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
++    return true;
++#else
++    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) n_q; (void) stream;
++    return false;
++#endif
++}
++void qsa_prompt_attn_set_dot4(int on) {
++#if defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
++    pa_dot4::g_force = on < 0 ? -1 : (on ? 1 : 0);
++#else
++    (void) on;
++#endif
++}
++
+ // STRATA_PROMPT_ATTN_RDNA2=1: a prompt's attention on gfx103x without the decode path's split and merge (see
+ // attn_prompt_rdna2_kernel).  True when it ran; false (the caller keeps its path) when it does not apply here.
++// S6-A: with STRATA_PA_DOT4=1 as well, the dot4 kernel (pa_dot4) runs in its place where it applies.
+ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* q16_scratch,
+                            size_t q16_bytes) {
+ #if defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
+     static const int mode = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); return v == nullptr ? 0 : std::atoi(v); }();
+-    if ((mode != 1 && mode != 2) || n_q <= 0 || !pre75_attn()) return false;
++    if ((mode != 1 && mode != 2) || n_q <= 0 || !pre75_attn()) {
++        static bool said0 = false;   // S6-A: the dot4 switch is nested in this one
++        if (!said0 && pa_dot4::g_force < 0 && pa_dot4::env_on() && mode != 1 && mode != 2) {
++            said0 = true;
++            std::fprintf(stderr, "strata prefill: STRATA_PA_DOT4=1 ignored: it replaces STRATA_PROMPT_ATTN_RDNA2=1's kernel, which is off\n");
++        }
++        return false;
++    }
+     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+         !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale || pools.k_q4 || pools.v_q4 || n_q > 65535)
+         return false;
++    // S6-A (opt-in STRATA_PA_DOT4=1): the dot4 kernel instead, where it applies (gfx103x, int8 K/V, 12 heads per KV head)
++    if (pa_dot4::g_force == 1 || (pa_dot4::g_force < 0 && pa_dot4::env_on())) {
++        if (pa_dot4::applies(pools, ids, steps, cap, s, n_q)) {
++            static bool said4 = false;
++            if (!said4) {
++                said4 = true;
++                std::fprintf(stderr, "strata prefill: STRATA_PA_DOT4: the prompt attention on v_dot4_i32_i8, 3 digits, in place of "
++                                     "STRATA_PROMPT_ATTN_RDNA2=%d's kernel (S6-A; FP32-level, not bitwise)\n", mode);
++            }
++            pa_dot4::launch(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
++            return true;
++        }
++    }
+     static bool said = false;
+     if (!said) {
+         said = true;
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 716f807f2..025a86f07 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -95,13 +95,14 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
+     hist[c * 3 + 2] = seq[2];
+ }
+ 
++// one alpha (row < h_v) or beta (row >= h_v) row by one 32-lane warp; gdn_ab_body below is its (2 rows per 64-thread
++// block) mapping, the STRATA_GDN_FUSE_PRE kernel calls it with its own head's two rows
+ template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
+-__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+-                                                          const uint16_t* __restrict__ wb,
+-                                                          const float* __restrict__ dt,
+-                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
+-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
+-    const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++__device__ __forceinline__ void gdn_ab_row(const int row, const int lane, const float* __restrict__ x,
++                                           const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
++                                           const float* __restrict__ dt, const float* __restrict__ ssm_a,
++                                           float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T,
++                                           int fast) {
+     if (row >= 2 * h_v) return;
+     const bool is_beta = row >= h_v;
+     const int r = is_beta ? row - h_v : row;
+@@ -173,6 +174,16 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
+     }
+ }
+ 
++template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
++__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
++                                                          const uint16_t* __restrict__ wb,
++                                                          const float* __restrict__ dt,
++                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
++                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
++    gdn_ab_row<MAX_T, EXACT_T>(bx * 2 + (int) (threadIdx.x >> 5), (int) (threadIdx.x & 31), x, wa, wb, dt, ssm_a, gate,
++                               beta, n, h_v, T, fast);
++}
++
+ template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
+ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                           const uint16_t* __restrict__ wb,
+@@ -415,6 +426,126 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
+     }
+ }
+ 
++// [claude] STRATA_GDN_FUSE_PRE (opt-in, notes/plans/gdn-fuse-2026-12-01.md): gdn_conv_l2_multi (and with AB_T > 0
++// gdn_ab_multi) folded into the start of gdn_step_norm_multi_kernel<ALL_OUT = true, Q = true> - the decode window's call
++// (rows [0, T), no keep, no commit, t_out_begin 0, a q8_1 destination).  Block `head` computes, per token, the conv + SiLU
++// (+ L2 norm) of the three 128-channel groups it reads - q and k of head % h_k (conv blocks qh and h_k + qh) and v of head
++// (conv block 2 h_k + head) - one row group each, with gdn_conv_l2_body's arithmetic; row group 3's first two warps run the
++// alpha row `head` and the beta row `h_v + head` with gdn_ab_row (gdn_ab_multi's instantiation for this T).  Every block
++// computes its q/k itself (a q/k head is read by h_v / h_k blocks), so no block waits for another: no grid barrier.  The
++// window's buffers are still written as the separate kernels write them (the commit replays the state from h / gate /
++// beta): h's q/k rows by the head's owner block (head < h_k), its v rows and gate / beta by each block.  The conv history
++// is not written (commit = false: no one-token self-commit here).  The recurrence and the output norm are
++// gdn_step_norm_multi_kernel<true, true>'s with q / k / v read from this block's shared copy instead of h - the same values.
++template <int AB_T, bool AB_EXACT>
++__global__ void __launch_bounds__(S * RG) gdn_pre_step_norm_kernel(float* __restrict__ state, const float* __restrict__ hist,
++                                                                   const float* __restrict__ qkv,
++                                                                   const float* __restrict__ conv_w, float* __restrict__ hbuf,
++                                                                   int C, float l2_eps, const float* __restrict__ x,
++                                                                   const uint16_t* __restrict__ wa,
++                                                                   const uint16_t* __restrict__ wb,
++                                                                   const float* __restrict__ dt,
++                                                                   const float* __restrict__ ssm_a, float* gate, float* beta,
++                                                                   int n_embd, int ab_fast, const float* __restrict__ z,
++                                                                   const float* __restrict__ gamma, float eps,
++                                                                   float* __restrict__ y, int h_k, int h_v, int T,
++                                                                   GdnQ81* __restrict__ xq) {
++    __shared__ float pre[3][kVerifyNarrowT][S];        // q, k (L2-normed) of head % h_k and v of head, per token
++    __shared__ float part[2][kVerifyNarrowT][S / 32];  // the q / k groups' per-warp sums of squares
++    __shared__ float red_kv[RG][S];
++    __shared__ float red_o[RG][S];
++    __shared__ float wsum[S / 32];
++    const int head = blockIdx.x;
++    const int col = threadIdx.x;
++    const int rg = threadIdx.y;
++    const int qh = head % h_k;
++    const int value_dim = S * h_v;
++    // the state first, as gdn_step_norm_multi_kernel (ALL_OUT: read, not written)
++    const float gam = (rg == 0) ? gamma[col] : 0.0f;
++    float s[RPG];
++    const float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
++    const size_t row_stride = (size_t) h_v * S;
++#pragma unroll
++    for (int r = 0; r < RPG; ++r) s[r] = __ldg(&base[r * row_stride]);
++    // ---- gdn_conv_l2_body for conv block bx, tokens [0, T) (t_begin 0, commit false); its block-wide sum of squares is
++    // part[rg][t][0..3], summed after the barrier below in its order
++    const int bx = rg == 0 ? qh : (rg == 1 ? h_k + qh : 2 * h_k + head);
++    if (rg < 3) {
++        const int c = bx * S + col;
++        for (int t = 0; t < T; ++t) {
++            float win[3];
++#pragma unroll
++            for (int j = 0; j < 3; ++j) {
++                const int src = t + j;          // index into [hist(3) | x...]
++                win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
++            }
++            const float v0 = win[0], v1 = win[1], v2 = win[2], xx = qkv[(size_t) t * C + c];
++            float sum = v0 * conv_w[c * 4] + v1 * conv_w[c * 4 + 1] + v2 * conv_w[c * 4 + 2] + xx * conv_w[c * 4 + 3];
++            float yc = sum / (1.0f + __expf(-sum));
++            if (rg < 2) {   // bx < qk_heads
++                float sq = yc * yc;
++                for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
++                if ((col & 31) == 0) part[rg][t][col >> 5] = sq;
++            }
++            pre[rg][t][col] = yc;
++        }
++    } else if constexpr (AB_T > 0) {
++        if (col < 64)   // warp 0: the alpha row `head`, warp 1: the beta row `h_v + head`
++            gdn_ab_row<AB_T, AB_EXACT>(col < 32 ? head : h_v + head, col & 31, x, wa, wb, dt, ssm_a, gate, beta, n_embd, h_v,
++                                       T, ab_fast);
++    }
++    __syncthreads();   // part complete; gate / beta (AB_T > 0) written
++    if (rg < 3) {
++        const int c = bx * S + col;
++        const bool own = rg == 2 || head < h_k;   // h's q/k rows: one writer per head
++        for (int t = 0; t < T; ++t) {
++            float yc = pre[rg][t][col];
++            if (rg < 2) {
++                const float ss = part[rg][t][0] + part[rg][t][1] + part[rg][t][2] + part[rg][t][3];
++                yc *= rsqrtf(ss + l2_eps);
++                pre[rg][t][col] = yc;
++            }
++            if (own) hbuf[(size_t) t * C + c] = yc;
++        }
++    }
++    // ---- gdn_step_norm_multi_kernel<true, true>, t_out_begin 0: sk = pre[1], sq = pre[0], v = pre[2]
++    for (int t = 0; t < T; ++t) {
++        __syncthreads();   // (t = 0: the normed q / k)
++        const float g = __expf(gate[(size_t) t * h_v + head]);
++        float kv = 0.0f;
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], pre[1][t][rg * RPG + r], kv);
++        red_kv[rg][col] = kv;
++        __syncthreads();
++        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
++        const float delta = (pre[2][t][col] - g * kv_col) * beta[(size_t) t * h_v + head];
++        float o = 0.0f;
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) {
++            s[r] = fmaf(g, s[r], pre[1][t][rg * RPG + r] * delta);
++            o = fmaf(s[r], pre[0][t][rg * RPG + r], o);
++        }
++        red_o[rg][col] = o;
++        __syncthreads();
++        float oc = 0.0f, sq_part = 0.0f;
++        if (rg == 0) {
++            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
++            sq_part = oc * oc;
++        }
++        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
++        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
++        __syncthreads();
++        if (rg == 0) {
++            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
++            const float scale = rsqrtf(ss / (float) S + eps);
++            const float zz = z[(size_t) t * value_dim + head * S + col];
++            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
++            y[(size_t) t * value_dim + head * S + col] = yv;
++            gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col, yv);
++        }
++    }
++}
++
+ // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
+ // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
+ // gdn_step_norm_multi_kernel - which ran one 512-thread block per head (32 blocks) and read the 2 MB state of a layer
+@@ -1350,6 +1481,46 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const
+     check("gdn_step_norm_multi");
+ }
+ 
++bool gdn_pre_step_norm_usable(int conv_channels, int h_k, int h_v, int n_tok, bool with_ab, int n_embd) {
++    // the kernels the separate calls would take: gdn_step_norm_multi's <ALL_OUT, Q> kernel only without STRATA_GDN_SPLIT
++    static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
++    return !split && h_k > 0 && h_v > 0 && h_v % h_k == 0 && conv_channels == 2 * S * h_k + S * h_v && n_tok >= 1 &&
++           n_tok <= kVerifyNarrowT && (!with_ab || n_embd % 8 == 0);
++}
++
++bool gdn_pre_step_norm(float* state, const float* history, const float* qkv, const float* conv_w, float* h,
++                       int conv_channels, float l2_eps, bool with_ab, const float* x, const uint16_t* w_alpha,
++                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
++                       const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq_out,
++                       void* stream) {
++    if (!gdn_pre_step_norm_usable(conv_channels, h_k, h_v, n_tok, with_ab, n_embd) || !state || !history || !qkv ||
++        !conv_w || !h || !gate || !beta || !z || !gamma || !y || !xq_out ||
++        (with_ab && (!x || !w_alpha || !w_beta || !dt || !ssm_a)))
++        return false;
++    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
++    const dim3 g1((unsigned) h_v), b1(S, RG);
++    cudaStream_t st = (cudaStream_t) stream;
++    float* hist = const_cast<float*>(history);
++    const int fast = with_ab ? gdn_ab_fast() : 0;
++#define STRATA_GDN_PRE_LAUNCH(ABT, EXACT)                                                                              \
++    gdn_pre_step_norm_kernel<ABT, EXACT><<<g1, b1, 0, st>>>(state, hist, qkv, conv_w, h, conv_channels, l2_eps, x, w_alpha, \
++                                                            w_beta, dt, ssm_a, gate, beta, n_embd, fast, z, gamma, eps, y,  \
++                                                            h_k, h_v, n_tok, xq)
++    if (!with_ab) STRATA_GDN_PRE_LAUNCH(0, false);
++    else switch (n_tok) {   // gdn_ab_multi's instantiation for this T
++        case 1: STRATA_GDN_PRE_LAUNCH(1, true); break;
++        case 2: STRATA_GDN_PRE_LAUNCH(2, true); break;
++        case 3: STRATA_GDN_PRE_LAUNCH(3, true); break;
++        case 4: STRATA_GDN_PRE_LAUNCH(4, true); break;
++        case 5: STRATA_GDN_PRE_LAUNCH(5, true); break;
++        case 6: STRATA_GDN_PRE_LAUNCH(6, true); break;
++        default: STRATA_GDN_PRE_LAUNCH(kVerifyNarrowT, false); break;   // 7, 8
++    }
++#undef STRATA_GDN_PRE_LAUNCH
++    check("gdn_pre_step_norm");
++    return true;
++}
++
+ namespace {
+ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+     while (*flag < value) strata_spin_pause();
+@@ -1695,6 +1866,29 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
+     check("wait_copy_i32_from_mapped");
+ }
+ 
++// [claude] E990 STRATA_STAGE_STAMPS: wait_copy_i32_from_mapped with the GPU's clock as the kernel starts (t_in) and as the
++// wait ends (t_out), both mapped words (either may be null): the plan wait timed at no extra launch.  A kernel of its own
++// so the unstamped one above stays as it is.
++namespace {
++__global__ void wait_copy_i32_stamped_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
++                                             const volatile int32_t* src, int n, volatile unsigned long long* t_in,
++                                             volatile unsigned long long* t_out) {
++    if (threadIdx.x == 0) {
++        if (t_in != nullptr) *t_in = strata_now_ns();
++        while (*flag < value) strata_spin_pause();
++        __threadfence_system();
++        if (t_out != nullptr) *t_out = strata_now_ns();
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
++}
++}  // namespace
++void wait_copy_i32_from_mapped_stamped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
++                                       unsigned long long* t_in, unsigned long long* t_out, void* stream) {
++    wait_copy_i32_stamped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n, t_in, t_out);
++    check("wait_copy_i32_from_mapped_stamped");
++}
++
+ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
+     wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+     check("wait_flag_ge");
+diff --git a/engine/src/kernels/gdn_parity.cpp b/engine/src/kernels/gdn_parity.cpp
+index b672300f1..547082a20 100644
+--- a/engine/src/kernels/gdn_parity.cpp
++++ b/engine/src/kernels/gdn_parity.cpp
+@@ -555,6 +555,135 @@ int main(int argc, char** argv) {
+         bad += ab_bad + sn_bad;
+     }
+ 
++    // ================= 5b. [claude] STRATA_GDN_FUSE_PRE: gdn_pre_step_norm, bitwise the separate calls =================
++    // The decode window's GDN chain - gdn_conv_l2_multi (t_begin 0, no commit), gdn_ab_multi, gdn_step_norm_multi (no keep,
++    // t_out_begin 0, a q8_1 destination) - against the one launch, T = 1..8, with the a/b inside it (=1) and without (=2: it
++    // reads the gates the separate gdn_ab_multi wrote).  memcmp on everything the engine reads afterwards: h (the commit's
++    // replay reads its k / v rows), gate, beta, y, the q8_1 image, the state (read only) and the conv history (not written).
++    // Under STRATA_GDN_SPLIT=1 (the gdn_parity_split test) gdn_pre_step_norm declines by design: skipped there.
++    if (const char* sp = std::getenv("STRATA_GDN_SPLIT"); sp != nullptr && sp[0] == '1') {
++        std::printf("  %-42s skipped (STRATA_GDN_SPLIT=1: the fused launch declines)\n", "gdn_pre_step_norm");
++    } else {
++        const int n_embd = 2560, qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v, NT = strata::kernels::kVerifyNarrowT;
++        const float eps = 1e-6f;
++        const size_t qb = (size_t) (vd / 32) * 36;   // one row's q8_1 blocks
++        auto bf16_of = [](float f) {
++            uint32_t u;
++            std::memcpy(&u, &f, 4);
++            return (uint16_t) (u >> 16);
++        };
++        auto dev = [&](size_t bytes) {
++            void* p = nullptr;
++            check(cudaMalloc(&p, bytes), "m5b");
++            return p;
++        };
++        auto up = [&](const void* hst, size_t bytes) {
++            void* p = dev(bytes);
++            check(cudaMemcpy(p, hst, bytes, cudaMemcpyHostToDevice), "u5b");
++            return p;
++        };
++        auto bytes_of = [&](const void* d, size_t bytes) {
++            std::vector<uint8_t> v(bytes);
++            check(cudaMemcpy(v.data(), d, bytes, cudaMemcpyDeviceToHost), "d5b");
++            return v;
++        };
++        std::vector<uint16_t> wa((size_t) h_v * n_embd), wb((size_t) h_v * n_embd);
++        for (auto& w : wa) w = bf16_of(gauss(rng) * 0.05f);
++        for (auto& w : wb) w = bf16_of(gauss(rng) * 0.05f);
++        std::vector<float> dt((size_t) h_v), ssm_a((size_t) h_v), gamma((size_t) S), cw((size_t) C * 4), hist((size_t) C * 3),
++            st0((size_t) S * h_v * S);
++        for (auto& v : dt) v = gauss(rng);
++        for (auto& v : ssm_a) v = -(0.1f + (float) (rng() % 100) / 50.0f);
++        for (auto& v : gamma) v = 1.0f + 0.1f * gauss(rng);
++        for (auto& v : cw) v = gauss(rng) * 0.5f;
++        for (auto& v : hist) v = gauss(rng);
++        for (auto& v : st0) v = gauss(rng) * 0.1f;
++        auto d_wa = (uint16_t*) up(wa.data(), wa.size() * 2);
++        auto d_wb = (uint16_t*) up(wb.data(), wb.size() * 2);
++        auto d_dt = (float*) up(dt.data(), dt.size() * 4);
++        auto d_sa = (float*) up(ssm_a.data(), ssm_a.size() * 4);
++        auto d_gm = (float*) up(gamma.data(), gamma.size() * 4);
++        auto d_cw = (float*) up(cw.data(), cw.size() * 4);
++        auto d_hist = (float*) up(hist.data(), hist.size() * 4);
++        auto d_sr = (float*) up(st0.data(), st0.size() * 4);   // the separate calls' state
++        auto d_sf = (float*) up(st0.data(), st0.size() * 4);   // the fused launch's
++        auto d_hr = (float*) dev((size_t) NT * C * 4), d_hf = (float*) dev((size_t) NT * C * 4);
++        auto d_gr = (float*) dev((size_t) NT * h_v * 4), d_gf = (float*) dev((size_t) NT * h_v * 4);
++        auto d_br = (float*) dev((size_t) NT * h_v * 4), d_bf = (float*) dev((size_t) NT * h_v * 4);
++        auto d_yr = (float*) dev((size_t) NT * vd * 4), d_yf = (float*) dev((size_t) NT * vd * 4);
++        void *d_qr = dev((size_t) NT * qb), *d_qf = dev((size_t) NT * qb);
++        int fp_bad = 0, fp_n = 0;
++        for (int T = 1; T <= NT; ++T) {
++            std::vector<float> qkv((size_t) T * C), x((size_t) T * n_embd), z((size_t) T * vd);
++            for (auto& v : qkv) v = gauss(rng);
++            for (auto& v : x) v = gauss(rng);
++            for (auto& v : z) v = gauss(rng);
++            auto d_qkv = (float*) up(qkv.data(), qkv.size() * 4);
++            auto d_x = (float*) up(x.data(), x.size() * 4);
++            auto d_z = (float*) up(z.data(), z.size() * 4);
++            for (int with_ab = 1; with_ab >= 0; --with_ab) {
++                // the same sentinel in both runs' buffers: what one of them does not write stays equal only if neither writes it
++                const size_t hB = (size_t) NT * C * 4, gB = (size_t) NT * h_v * 4, yB = (size_t) NT * vd * 4, qB = (size_t) NT * qb;
++                check(cudaMemset(d_hr, 0x5a, hB), "5b0"); check(cudaMemset(d_hf, 0x5a, hB), "5b1");
++                check(cudaMemset(d_gr, 0x5a, gB), "5b2"); check(cudaMemset(d_gf, 0x5a, gB), "5b3");
++                check(cudaMemset(d_br, 0x5a, gB), "5b4"); check(cudaMemset(d_bf, 0x5a, gB), "5b5");
++                check(cudaMemset(d_yr, 0x5a, yB), "5b6"); check(cudaMemset(d_yf, 0x5a, yB), "5b7");
++                check(cudaMemset(d_qr, 0x5a, qB), "5b8"); check(cudaMemset(d_qf, 0x5a, qB), "5b9");
++                // the separate calls, as record_window makes them (G == 1: t_begin / t_out_begin 0)
++                strata::kernels::gdn_conv_l2_multi(d_hist, d_qkv, d_cw, d_hr, C, 2 * h_k, eps, T, nullptr, 0, false);
++                strata::kernels::gdn_ab_multi(d_x, d_wa, d_wb, d_dt, d_sa, d_gr, d_br, n_embd, h_v, T, nullptr);
++                strata::kernels::gdn_step_norm_multi(d_sr, d_hr, C, d_gr, d_br, d_z, d_gm, eps, d_yr, h_k, h_v, T, nullptr,
++                                                     nullptr, 0, d_qr);
++                if (!with_ab) {   // =2: the gates come from the side stream's gdn_ab_multi
++                    check(cudaMemcpy(d_gf, d_gr, gB, cudaMemcpyDeviceToDevice), "5bg");
++                    check(cudaMemcpy(d_bf, d_br, gB, cudaMemcpyDeviceToDevice), "5bb");
++                }
++                const bool launched = strata::kernels::gdn_pre_step_norm(
++                    d_sf, d_hist, d_qkv, d_cw, d_hf, C, eps, with_ab != 0, d_x, d_wa, d_wb, d_dt, d_sa, d_gf, d_bf, n_embd, d_z,
++                    d_gm, eps, d_yf, h_k, h_v, T, d_qf, nullptr);
++                check(cudaDeviceSynchronize(), "5b sync");
++                ++fp_n;
++                if (!launched) {
++                    std::printf("    *** gdn_pre_step_norm T=%d ab=%d refused the call ***\n", T, with_ab);
++                    ++fp_bad;
++                    continue;
++                }
++                const size_t hU = (size_t) T * C * 4, gU = (size_t) T * h_v * 4, yU = (size_t) T * vd * 4;
++                const auto hr = bytes_of(d_hr, hB), hf = bytes_of(d_hf, hB), gr = bytes_of(d_gr, gB), gf = bytes_of(d_gf, gB);
++                const auto br2 = bytes_of(d_br, gB), bf = bytes_of(d_bf, gB), yr = bytes_of(d_yr, yB), yf = bytes_of(d_yf, yB);
++                const auto qr = bytes_of(d_qr, qB), qf = bytes_of(d_qf, qB);
++                const auto sr = bytes_of(d_sr, st0.size() * 4), sf = bytes_of(d_sf, st0.size() * 4);
++                const auto hs = bytes_of(d_hist, hist.size() * 4);
++                const char* what = nullptr;
++                if (hr != hf) what = "h";
++                else if (gr != gf) what = "gate";
++                else if (br2 != bf) what = "beta";
++                else if (yr != yf) what = "y";
++                else if (qr != qf) what = "q8_1 image";
++                else if (sf != sr || std::memcmp(sf.data(), st0.data(), sf.size()) != 0) what = "state (written)";
++                else if (std::memcmp(hs.data(), hist.data(), hs.size()) != 0) what = "conv history (written)";
++                // the comparison is not vacuous: the rows [0, T) were written (no sentinel word left in them)
++                auto written = [](const std::vector<uint8_t>& b, size_t n) {
++                    for (size_t i = 0; i + 4 <= n; i += 4)
++                        if (b[i] == 0x5a && b[i + 1] == 0x5a && b[i + 2] == 0x5a && b[i + 3] == 0x5a) return false;
++                    return true;
++                };
++                if (what == nullptr && !(written(hf, hU) && written(gf, gU) && written(bf, gU) && written(yf, yU)))
++                    what = "rows left unwritten";
++                if (what != nullptr) {
++                    std::printf("    *** gdn_pre_step_norm T=%d ab=%d differs from the separate calls: %s ***\n", T, with_ab, what);
++                    ++fp_bad;
++                }
++            }
++            cudaFree(d_qkv); cudaFree(d_x); cudaFree(d_z);
++        }
++        cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_gm); cudaFree(d_cw); cudaFree(d_hist);
++        cudaFree(d_sr); cudaFree(d_sf); cudaFree(d_hr); cudaFree(d_hf); cudaFree(d_gr); cudaFree(d_gf); cudaFree(d_br);
++        cudaFree(d_bf); cudaFree(d_yr); cudaFree(d_yf); cudaFree(d_qr); cudaFree(d_qf);
++        std::printf("  %-42s %s (%d cases)\n", "gdn_pre_step_norm T=1..8 == separate calls", fp_bad ? "*** NO ***" : "bitwise", fp_n);
++        bad += fp_bad;
++    }
++
+     // ================= 6. the layer-batched commit (engine-latency), bitwise against the per-layer calls =================
+     // gdn_commit_layers runs every layer's conv-history commit and state commit in one launch each; the per-layer loop
+     // (gdn_conv_commit + gdn_step_norm_multi with n_keep, no outputs) is the reference.  Several layers with their own
+diff --git a/engine/src/kernels/qsa_prompt_attn_parity.cpp b/engine/src/kernels/qsa_prompt_attn_parity.cpp
+index 1960ae65c..7c97f5958 100644
+--- a/engine/src/kernels/qsa_prompt_attn_parity.cpp
++++ b/engine/src/kernels/qsa_prompt_attn_parity.cpp
+@@ -10,7 +10,11 @@
+ // HIP builds (S6): the same checks for the RDNA4 matrix-core kernel (STRATA_HIP_WMMA), skipped (77) off gfx12.
+ // Built with STRATA_PARITY_RDNA2 (hip_prompt_attn_rdna2): the same checks for the gfx103x kernel instead
+ // (STRATA_PROMPT_ATTN_RDNA2=1, qsa_prompt_attn_rdna2), skipped (77) off gfx103x.
+-// Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
++// S6-A: hip_prompt_attn_rdna2 with STRATA_PA_DOT4=1 also runs the dot4 kernel (qsa_prompt_attn_dot4) on the same
++// int8 data: max and RMS error against FP64 beside the production kernel's (STRATA_PROMPT_ATTN_RDNA2=1) and the split
++// path's, the difference from production, and the time of production vs dot4 in 3 alternating rounds; a DOT4 line
++// with the S6-A gates (speed >= 1.15x production, error <= 1.33x production's); it fails (exit != 0) on the error gate.
++// Usage: qsa_prompt_attn_parity [context=32768 | a comma list, e.g. 4096,16384,32768] [queries=2048] [reps=5]
+ #include "strata/kernels/qsa.hpp"
+ #include "strata/kernels/qsa_decode_attn.hpp"
+ #include "strata/kernels/qsa_prompt_attn.hpp"
+@@ -222,6 +226,18 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+             std::exit(2);
+         }
+     };
++    // S6-A: the dot4 kernel beside the production one (hip_prompt_attn_rdna2 with STRATA_PA_DOT4=1); new_run is then
++    // pinned to the production kernel (qsa_prompt_attn_set_dot4(0)) and dot4_run calls the dot4 kernel directly
++    const bool dot4 = g_rdna2 && fmt == 1 && std::getenv("STRATA_PA_DOT4") && std::strcmp(std::getenv("STRATA_PA_DOT4"), "1") == 0;
++    if (dot4) k::qsa_prompt_attn_set_dot4(0);
++    float* d_d4 = nullptr;
++    if (dot4) ck(cudaMalloc(&d_d4, nq * NH * HD * 4), "malloc");
++    auto dot4_run = [&]() {
++        if (!k::qsa_prompt_attn_dot4(d_q, pl, d_ids, d_steps, cap, s, d_d4, nq, nullptr)) {
++            std::fprintf(stderr, "qsa_prompt_attn_dot4 refused (not gfx103x, or not int8 K/V)\n");
++            std::exit(2);
++        }
++    };
+     float* d_im = nullptr;
+     ck(cudaMalloc(&d_im, nq * NH * HD * 4), "malloc");
+     auto imma_run = [&]() {
+@@ -233,8 +249,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+     old_run();
+     new_run();
+     if (imma) imma_run();
++    if (dot4) dot4_run();
+     ck(cudaDeviceSynchronize(), "run");
+-    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(imma ? o.size() : 0);
++    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(imma ? o.size() : 0), d4(dot4 ? o.size() : 0);
++    if (dot4) ck(cudaMemcpy(d4.data(), d_d4, d4.size() * 4, cudaMemcpyDeviceToHost), "down");
+     if (imma) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
+     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+@@ -245,6 +263,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+     }
+     // 1. FP64 reference on a sample of queries
+     double err_old = 0, err_new = 0, err_im = 0, ref_scale = 0;
++    double err_d4 = 0, ss_old = 0, ss_new = 0, ss_d4 = 0;   // S6-A: dot4's max error, and the RMS sums of all three
++    int64_t n_ss = 0;
+     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
+         const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
+         const int32_t* sel = ids.data() + i * cap;
+@@ -279,6 +299,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+                 err_old = std::max(err_old, std::fabs(o[at] - r));
+                 err_new = std::max(err_new, std::fabs(nw[at] - r));
+                 if (imma) err_im = std::max(err_im, std::fabs(im[at] - r));
++                ss_old += (o[at] - r) * (o[at] - r);
++                ss_new += (nw[at] - r) * (nw[at] - r);
++                if (dot4) {
++                    err_d4 = std::max(err_d4, std::fabs(d4[at] - r));
++                    ss_d4 += (d4[at] - r) * (d4[at] - r);
++                }
++                ++n_ss;
+             }
+         }
+     }
+@@ -325,9 +352,48 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+                     "v2 %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", (long long) ctx, (long long) nq,
+                     err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
+     }
++    bool ok_d4 = true;
++    if (dot4) {   // S6-A: production (qsa_prompt_attn_rdna2, dot4 pinned off) vs dot4, 3 alternating rounds
++        double d_dp = 0;
++        for (size_t i = 0; i < o.size(); ++i) d_dp = std::max(d_dp, (double) std::fabs(d4[i] - nw[i]));
++        float best_p = 1e30f, best_d = 1e30f;
++        for (int round = 0; round < 3; ++round) {
++            float ms_p = 0, ms_d = 0;
++            cudaEventRecord(e0);
++            for (int r = 0; r < reps; ++r) new_run();
++            cudaEventRecord(e1);
++            ck(cudaEventSynchronize(e1), "time");
++            cudaEventElapsedTime(&ms_p, e0, e1);
++            cudaEventRecord(e0);
++            for (int r = 0; r < reps; ++r) dot4_run();
++            cudaEventRecord(e1);
++            ck(cudaEventSynchronize(e1), "time");
++            cudaEventElapsedTime(&ms_d, e0, e1);
++            std::printf("  DOT4 round %d ctx %lld: prod %.3f ms, dot4 %.3f ms per chunk (%.3fx)\n", round, (long long) ctx,
++                        ms_p / reps, ms_d / reps, ms_p / ms_d);
++            best_p = std::min(best_p, ms_p);
++            best_d = std::min(best_d, ms_d);
++        }
++        const double rms_old = std::sqrt(ss_old / (double) std::max<int64_t>(1, n_ss));
++        const double rms_new = std::sqrt(ss_new / (double) std::max<int64_t>(1, n_ss));
++        const double rms_d4 = std::sqrt(ss_d4 / (double) std::max<int64_t>(1, n_ss));
++        const double r_max = err_new > 0 ? err_d4 / err_new : 0, r_rms = rms_new > 0 ? rms_d4 / rms_new : 0;
++        const double speed = best_d > 0 ? (double) best_p / best_d : 0;
++        // the S6-A error gate: dot4 no worse than 1.33x production (max and RMS against FP64), and FP32-level against
++        // the split path (the bar the production kernel passes above)
++        ok_d4 = r_max <= 1.33 && r_rms <= 1.33 && err_d4 <= std::max(4.0 * err_old, 1e-6 * ref_scale);
++        std::printf("%s DOT4 ctx %lld, %lld queries: vs FP64 max dot4 %.3g / prod %.3g / split %.3g, RMS dot4 %.3g / prod %.3g / "
++                    "split %.3g -> dot4/prod max %.2fx RMS %.2fx%s; dot4 vs prod %.3g (%.2g of scale); prod %.3f -> dot4 %.3f "
++                    "ms per chunk (best of 3) = %.3fx (speed gate 1.15x: %s)\n",
++                    ok_d4 ? "PASS" : "FAIL", (long long) ctx, (long long) nq, err_d4, err_new, err_old, rms_d4, rms_new, rms_old,
++                    r_max, r_rms, (r_max > 1.0 || r_rms > 1.0) ? " (LOSSIER than production)" : " (not lossier than production)",
++                    d_dp, d_dp / scale, best_p / reps, best_d / reps, speed, speed >= 1.15 ? "met" : "NOT met");
++        k::qsa_prompt_attn_set_dot4(-1);
++        cudaFree(d_d4);
++    }
+     k::qsa_prompt_attn_set_imma(-1);
+     cudaFree(d_im);
+-    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im;
++    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im && ok_d4;
+     const bool ok2 = diff <= 1e-4 * scale;
+     uint64_t sum = 1469598103934665603ull;   // the new kernel's output bits: two builds of it compare by this
+     for (float f : nw) {
+@@ -376,11 +442,19 @@ int main(int argc, char** argv) {
+ #endif
+     }
+ #endif
+-    const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
++    std::vector<int64_t> ctxs;   // one context, or a comma list (S6-A: 4096,16384,32768 in one run)
++    for (const char* c = argc > 1 ? argv[1] : "32768"; *c != '\0';) {
++        ctxs.push_back(std::atoll(c));
++        const char* comma = std::strchr(c, ',');
++        if (comma == nullptr) break;
++        c = comma + 1;
++    }
++    if (ctxs.empty()) ctxs.push_back(32768);
++    [[maybe_unused]] const int64_t ctx = ctxs.front();   // the FP16 / Q4_0 runs (CUDA builds) take the first
+     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
+     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
+     int fails = 0;
+-    fails += run(1, ctx, nq, reps);
++    for (const int64_t c : ctxs) fails += run(1, c, nq, reps);
+ #if !defined(__HIP_PLATFORM_AMD__)
+     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
+     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 1d715ba51..121f2ad15 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -10233,8 +10233,44 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
+     if (step > C) { err = "prefill DP: the plan does not fit the chunk"; return false; }
+     if (step_out != nullptr) *step_out = step;
+     std::vector<DpChunk> plan;
+-    for (int64_t c0 = 0; c0 < n; c0 += step) plan.push_back({c0, std::min(step, n - c0), (int64_t) plan.size(), 0});
+-    for (size_t i = 0; i < plan.size(); ++i) plan[i].who = ((plan.size() - 1 - i) % 2 == 0) ? 1 : 0;
++    // [claude] E968 STRATA_DP_B_SHARE=x (opt-in, 0.30 <= x < 0.50): b's chunks take x of each a+b pair.  b is the drafter's
++    // GPU, and with STRATA_DP_MTP_ALL it also runs the draft layer of a's chunks, so with balanced chunks b finishes last and
++    // a waits (E966: b's GPU time +335 / +776 / +2,086 ms at 16K / 32K / 128K).  The plan: kk chunks a, b, a, b, ..., a, last
++    // (b), the pair a+b in multiples of 256, a <= C, the last chunk (what is left) in [min_last, C]; kk = the balanced count,
++    // else +2 or +4 when a would not fit C.  Not taken (the balanced plan below) for a read going on (force_step) or when no
++    // kk fits.  The chunk boundaries move, so the bits do too (the same as any other chunking).
++    int64_t fc = step;   // run_impl's C for this run: the largest chunk of the plan
++    static const double b_share = [] {
++        const char* v = std::getenv("STRATA_DP_B_SHARE");
++        const double x = v != nullptr ? std::atof(v) : 0.0;
++        const double r = x >= 0.30 && x < 0.50 ? x : 0.0;
++        if (r > 0) std::fprintf(stderr, "strata prefill DP: STRATA_DP_B_SHARE=%.3f: b's chunks take %.1f%% of each pair\n", r, 100.0 * r);
++        return r;
++    }();
++    if (b_share > 0 && !(force_step > 0)) {
++        for (int64_t kk = k; kk <= k && plan.empty(); kk += 2) {   // the balanced count only: more, smaller chunks cost more than they save (E899: 8192 -6% at 64K)
++            const int64_t pair = ((2 * n + kk - 1) / kk + 255) / 256 * 256;
++            const int64_t B = std::max<int64_t>(256, (int64_t) std::llround((double) pair * b_share / 256.0) * 256);
++            const int64_t A = pair - B;
++            const int64_t last = n - (kk / 2) * A - (kk / 2 - 1) * B;
++            if (A > C || A <= B || last < min_last || last > C) continue;
++            int64_t c0 = 0;
++            for (int64_t i = 0; i < kk; ++i) {
++                const int64_t T = i == kk - 1 ? last : (i % 2 == 0 ? A : B);
++                plan.push_back({c0, T, i, (int) (i % 2)});
++                c0 += T;
++            }
++            fc = std::max(A, last);
++            static std::atomic<int> said{4};
++            if (said.fetch_sub(1) > 0)
++                std::fprintf(stderr, "strata prefill DP: %lld tokens in %lld chunks of %lld (a) / %lld (b), the last %lld (balanced: %lld)\n",
++                             (long long) n, (long long) kk, (long long) A, (long long) B, (long long) last, (long long) step);
++        }
++    }
++    if (plan.empty()) {
++        for (int64_t c0 = 0; c0 < n; c0 += step) plan.push_back({c0, std::min(step, n - c0), (int64_t) plan.size(), 0});
++        for (size_t i = 0; i < plan.size(); ++i) plan[i].who = ((plan.size() - 1 - i) % 2 == 0) ? 1 : 0;
++    }
+     if (plan.size() < 2 || plan.back().T < min_last) { err = "prefill DP: the prompt is too short for the plan"; return false; }
+     // per prompt: the plan, each path's residency view (the experts of the layers it does not own are streamed), the
+     // layer range, no stage chaining or per-stage checkpoint parts
+@@ -10266,7 +10302,7 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
+         X.hand_in_ = nullptr;   // a pipeline run leaves the previous stage's hand-off buffer here: DP embeds its tokens
+         X.on_stage_chunk = nullptr;
+         X.stop_at_chunk = nullptr;
+-        X.force_chunk_ = step;   // run_impl's C for this run = the plan's step (its last chunk is shorter: step_at)
++        X.force_chunk_ = fc;   // run_impl's C for this run = the plan's largest chunk (step, or E968's a / last; each chunk: step_at)
+         X.force_single_ = false;
+         X.force_planned_ = false;
+         X.dp_plan_ = plan;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index bedc74c07..db83c31dc 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -3707,7 +3707,7 @@ namespace vcal {
+ inline bool measure_only(const char* kv) {
+     static const char* const names[] = {"STRATA_TRACE=", "STRATA_DECODE_TIMING=", "STRATA_PREFILL_TIMING=", "STRATA_DISPATCH_REPORT=",
+                                         "STRATA_VERIFY_NODES=", "STRATA_DP_TRACE=", "STRATA_DUMMY_AT=", "STRATA_DUMMY_AT_N=",
+-                                        "STRATA_DUMMY_NODES="};
++                                        "STRATA_DUMMY_NODES=", "STRATA_STAGE_STAMPS="};   // [claude] E990
+     for (const char* n : names)
+         if (std::strncmp(kv, n, std::strlen(n)) == 0) return true;
+     return false;
+@@ -14963,6 +14963,27 @@ int main(int argc, char** argv) {
+         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
+         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
+         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
++        // [claude] STRATA_MTP_PREFILL_TAIL=1 (opt-in, E988): in a DP read that ends the prompt, each GPU's last chunk has its
++        // draft layer K/V pass only queued on the drafter's stream (E-4, sync false), so it runs during the refill after the
++        // read instead of before it.  The rows it reads (each path's m.R) are in the lent cache slots: the refill copies the
++        // slots outside those rows first, then waits for the drafter's stream (mtp_tail_fence), then the rest.  Every other
++        // way out of the read (a lend, a stop at a boundary, the pipeline taking over, a refill with nothing lent) waits too.
++        // The same graph on the same rows in the same order: the K/V bits do not change, only when they are built.
++        static const bool mtp_tail_on = [] {
++            const char* v = std::getenv("STRATA_MTP_PREFILL_TAIL");
++            return v != nullptr && v[0] == '1';
++        }();
++        bool mtp_tail_dp = false;        // set around run_dp_ex for a read that ends at the prompt's last read token
++        int64_t mtp_tail_end = -1;       // that read's end
++        int64_t mtp_tail_part_end = -1;  // [claude] E988b: the end of the part read_part reads (a run ending there queues)
++        bool mtp_tail_pending = false;   // a queued pass may still be reading mtp_tail_rows
++        std::vector<std::pair<uintptr_t, uintptr_t>> mtp_tail_rows;   // [begin, end) of the rows the queued passes read
++        auto mtp_tail_fence = [&](std::string& e) -> bool {
++            if (!mtp_tail_pending) return true;
++            mtp_tail_pending = false;
++            mtp_tail_rows.clear();
++            return mtp.idle(e);
++        };
+         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
+             // nor read (the floor rises before the cells are built, so they are skipped)
+@@ -14994,7 +15015,26 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
+-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
++            // [claude] STRATA_MTP_PREFILL_TAIL: a path's last chunk of the read (b's ends it; a's leaves less than its own
++            // size, which only the last chunk - the other path's - can be: either plan alternates a, b and ends on b)
++            bool tail_q = false;
++            if (mtp_tail_on && mtp_tail_dp && use_mtp && !batched && e.empty()) {
++                const int64_t after = mtp_tail_end - (p0 + T);
++                tail_q = after >= 0 && after <= T;
++            }
++            if (tail_q) {
++                static bool said = false;
++                if (!said) {
++                    said = true;
++                    std::fprintf(stderr, "strata serve: STRATA_MTP_PREFILL_TAIL=1: the draft layer's prompt K/V of a DP read's last "
++                                         "chunk on each GPU is queued, not waited for; the refill copies the slots outside those "
++                                         "rows first, then waits for the drafter's stream\n");
++                }
++                const uintptr_t r0 = (uintptr_t) R_rows;
++                mtp_tail_rows.emplace_back(r0, r0 + (uintptr_t) T * (uintptr_t) (g.hc * g.n_embd) * sizeof(float));
++                mtp_tail_pending = true;   // (before the call: a failure part way leaves groups queued)
++            }
++            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e, !tail_q, tail_q))) return false;
+ #if defined(STRATA_HAVE_DFLASH2)
+             if (use_df2) {
+                 std::vector<int32_t> tk((size_t) T);
+@@ -20737,6 +20777,21 @@ int main(int argc, char** argv) {
+                 const char* v = std::getenv("STRATA_PIPELINE_LOOKUP_RUN");
+                 return v != nullptr && std::atoi(v) != 0;
+             }();
++            // [claude] STRATA_PL_LOOKUP_STREAK=N (opt-in, default 0 = off; ported from jstamagal/Strata-gfx1030, MIT): a
++            // copied stretch stays on lookup windows.  N >= 1: STRATA_PIPELINE_LOOKUP_RUN's window behind a lookup's B, and
++            // where the lookup has no continuation the forced chain's disagreement with a lookup window (A.lk) no longer
++            // vetoes the chain's B (its estimate is STRATA_PIPELINE_LOOKUP_PON).  N >= 2: also behind a window of the
++            // drafter's when the lookup's match is at least N tokens and the draft policy favours a lookup window.  The
++            // windows only choose which drafts are verified: the text is the same.
++            static const int pl_streak = [] {
++                const char* v = std::getenv("STRATA_PL_LOOKUP_STREAK");
++                const int n = v != nullptr ? std::max(0, std::atoi(v)) : 0;
++                if (n > 0)
++                    std::fprintf(stderr, "strata pipeline: STRATA_PL_LOOKUP_STREAK=%d: lookup runs on (behind a lookup window%s; "
++                                         "no chain veto behind a lookup window)\n", n,
++                                 n >= 2 ? ", and behind a drafter's window at a match >= N" : "");
++                return n;
++            }();
+             int pl_force_miss = [] {   // exactness test: every k-th speculative window gets a wrong first token
+                 const char* v = pipe_dbg_env("STRATA_PIPELINE_FORCE_MISS");
+                 return v ? std::max(0, std::atoi(v)) : 0;
+@@ -20956,10 +21011,21 @@ int main(int argc, char** argv) {
+             // STRATA_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
+             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
+             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
+-            auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
++            // [claude] STRATA_MTP_PREFILL_TAIL: a slot whose bytes may hold rows a queued draft layer pass still reads
++            // (conservative: the largest blob from the slot's start)
++            auto tail_slot = [&](PfPart& p, int32_t slot) -> bool {
++                const uintptr_t s0 = (uintptr_t) p.cache->device_slot(slot);
++                const uintptr_t s1 = s0 + (uintptr_t) strata::kernels::cpu::expert_layout().max_blob;
++                for (const auto& [r0, r1] : mtp_tail_rows)
++                    if (s0 < r1 && s1 > r0) return true;
++                return false;
++            };
++            // which: 0 every lent slot (the default); [claude] STRATA_MTP_PREFILL_TAIL: 1 the slots tail_slot leaves out, 2 its own
++            auto refill_issue = [&](PfPart& p, std::string& e, int which = 0) -> bool {
+                 tr("refill start", (long long) p.lent.size());
+                 const strata::core::OnDevice on(p.dev);
+                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
++                    if (which != 0 && tail_slot(p, slot) != (which == 2)) continue;
+                     strata::core::BlobPart parts[3];
+                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
+@@ -21044,6 +21110,7 @@ int main(int argc, char** argv) {
+             auto refill = [&](std::string& e, bool may_async = false) -> bool {
+                 const auto t_rf = Clock::now();
+                 if (may_async && refill_async && !refill_parts && !refill_blocking()) {
++                    if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: no split with the background refill
+                     rf_t0 = Clock::now();
+                     rf_polls = rf_polls_idle = rf_topups = rf_issued = 0;
+                     rf_first_poll_ms = -1.0;
+@@ -21066,7 +21133,29 @@ int main(int argc, char** argv) {
+                 int64_t n_lent = 0, n_parts = 0;
+                 for (PfPart& p : pf_parts)
+                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+-                if (n_parts > 1 && !refill_serial) {
++                if (mtp_tail_pending) {
++                    // [claude] STRATA_MTP_PREFILL_TAIL: every stage's slots outside the queued pass's rows first (the copies run
++                    // while the drafter's stream does), then the wait for it, then the slots under those rows.  The same
++                    // copies into the same slots as below, so the same cache; only their order differs.
++                    const auto t_tf = Clock::now();
++                    int64_t n_tail = 0;
++                    for (PfPart& p : pf_parts)
++                        if (!p.lent.empty()) {
++                            for (const auto& ls : p.lent) n_tail += tail_slot(p, ls.second) ? 1 : 0;
++                            if (!refill_issue(p, e, 1)) return false;
++                        }
++                    const auto t_tw = Clock::now();
++                    if (!mtp_tail_fence(e)) return false;
++                    const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_tw).count();
++                    for (PfPart& p : pf_parts)
++                        if (!p.lent.empty() && !refill_issue(p, e, 2)) return false;
++                    for (PfPart& p : pf_parts)
++                        if (!p.lent.empty() && !refill_wait(p, e)) return false;
++                    if (trace)
++                        std::fprintf(stderr, "strata trace: STRATA_MTP_PREFILL_TAIL: %lld of %lld slots under the queued rows; "
++                                             "the drafter's wait %.1f ms (%.1f ms after the issue began)\n", (long long) n_tail,
++                                     (long long) n_lent, wait_ms, std::chrono::duration<double, std::milli>(t_tw - t_tf).count());
++                } else if (n_parts > 1 && !refill_serial) {
+                     for (PfPart& p : pf_parts)
+                         if (!p.lent.empty() && !refill_issue(p, e)) return false;
+                     for (PfPart& p : pf_parts)
+@@ -21075,6 +21164,7 @@ int main(int argc, char** argv) {
+                     for (PfPart& p : pf_parts)
+                         if (!p.lent.empty() && !refill_one(p, e)) return false;
+                 }
++                if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: nothing was lent (no-op otherwise)
+                 if (n_parts > 0) res_upload();
+                 if (trace && n_parts > 0) {
+                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
+@@ -21089,6 +21179,7 @@ int main(int argc, char** argv) {
+             // participant's own cache, and marking only that participant's own layers
+             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
+             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
++                if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: a new loan re-lays the rows out
+                 refill_async_poll(true);   // [claude] E751: the previous prompt's background refill lands before slots are lent again
+                 seg_lend = 0;
+                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+@@ -21300,6 +21391,7 @@ int main(int argc, char** argv) {
+                 }
+             };
+             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
++                mtp_tail_part_end = b0;   // [claude] E988b: STRATA_MTP_PREFILL_TAIL queues a DP run that ends the part
+                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
+                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
+                 // the same chunks whether it is read in one run, in pieces beside decoding slots, or goes on after a
+@@ -21453,10 +21545,24 @@ int main(int argc, char** argv) {
+                         dp_force_step = 0;
+                         dp_force_cap = 0;
+                         int64_t st = -1;
+-                        if (strata::prefill::Prefill::run_dp_ex(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
++                        // [claude] STRATA_MTP_PREFILL_TAIL: only a run that ends its part (E988b: a part ends at a cut - the
++                        // last user turn's start, a message boundary - not only at the prompt's end; the next lend or the
++                        // refill, moved before the cut's checkpoint, fences it); the E-4 graphs, records and pinned slots
++                        // are made here, with nothing queued, not on a path's thread
++                        mtp_tail_dp = false;
++                        if (mtp_tail_on && use_mtp && r == mtp_tail_part_end) {
++                            if (!mtp.reserve_prefill(o.prefill_chunk, e, true)) return false;
++                            mtp_tail_dp = true;
++                        }
++                        mtp_tail_end = r;
++                        const bool dp_ok = strata::prefill::Prefill::run_dp_ex(sp, stages[0]->sp, ids.data() + q + head, r - q - head, q + head,
+                                                                 o.prefill_chunk, kDpMinLast, fstep, dp_want,
+                                                                 dp_min_rest > 0 ? dp_min_rest : std::max<int64_t>(sp.chunk(), o.short_read),
+-                                                                &st, &dp_step_used, de)) {
++                                                                &st, &dp_step_used, de);
++                        mtp_tail_dp = false;
++                        // a read stopped at a boundary (BYIELD) or not taken (the pipeline reads it): nothing queued outlives it
++                        if (mtp_tail_pending && (!dp_ok || st > 0) && !mtp_tail_fence(e)) return false;
++                        if (dp_ok) {
+                             dp_stopped = st > 0 ? q + head + st : -1;
+                             if (fstep > 0)
+                                 std::fprintf(stderr, "strata serve: DP read goes on at %lld with the step it stopped with (%lld)\n",
+@@ -22267,6 +22373,19 @@ int main(int argc, char** argv) {
+                     break;
+                 }
+                 at = to;
++                // [claude] E988b STRATA_MTP_PREFILL_TAIL: a queued draft layer pass is still running: the refill (which waits
++                // for it part way) comes before the cut's checkpoint, whose device synchronize would otherwise wait for it
++                // with nothing to overlap.  Only where a refill comes next anyway (the next part goes through the windows,
++                // or this was the last part); the checkpoint saves the sessions, which a refill does not touch.
++                if (mtp_tail_pending) {
++                    int64_t nx = -1;
++                    for (const int64_t c2 : cuts)
++                        if (c2 > to) { nx = c2; break; }
++                    if ((nx < 0 || windows_ok(to, nx)) && !refill(err, false)) {
++                        std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
++                        return 1;
++                    }
++                }
+                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
+                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
+@@ -22508,7 +22627,7 @@ int main(int argc, char** argv) {
+                 auto V1 = [&](const PW& w) -> strata::core::Verifier& { return *PV[1][w.seq & 1]; };
+                 auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
+                 const float theta = pl_theta, hit_min = pl_hit_min;
+-                const bool lazy = pl_lazy, lookup_run = pl_run;
++                const bool lazy = pl_lazy, lookup_run = pl_run || pl_streak > 0;   // [claude] STRATA_PL_LOOKUP_STREAK implies it
+                 const int force_miss = pl_force_miss;
+                 // The gate's table: how often a speculative window was on the path, by the decile of the chain's own
+                 // estimate p_on (row 10: a lookup's continuation).  Every window made from a chain is scored at its
+@@ -22556,6 +22675,7 @@ int main(int argc, char** argv) {
+                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
+                 int64_t pl_chains = 0, pl_steps = 0;   // the drafter's chains and the outputs they were asked for
+                 int64_t pl_runs = 0;                   // windows taken from a lookup behind its continuation (no chain)
++                int64_t pl_streak_n = 0;   // [claude] STRATA_PL_LOOKUP_STREAK >= 2: of those, behind a drafter's window
+                 std::vector<int32_t> outp(8, 0);
+                 bool ending = false;
+                 A.T = 1;
+@@ -22911,7 +23031,8 @@ int main(int argc, char** argv) {
+                                         if (oc[i] != A.tok[i + 1]) agree = false;
+                                         pa *= pl_agree ? op[i] : A.prob[i];
+                                     }
+-                                    if (pl_agree && !agree) pa = -1.0f;
++                                    if (pl_streak > 0 && A.lk) pa = pl_lookup_pon;   // [claude] STRATA_PL_LOOKUP_STREAK: the lookup's tokens, not the drafter's
++                                    else if (pl_agree && !agree) pa = -1.0f;
+                                 } else {
+                                     for (int i = 0; i + 1 < A.T; ++i) pa *= A.prob[i];
+                                 }
+@@ -23132,12 +23253,24 @@ int main(int argc, char** argv) {
+                         // 0.1.59.1 the window behind a lookup's B is the chain's: S_mtp rows, a forced chain late.)
+                         // STRATA_PIPELINE_LOOKUP_RUN=0: the chain's again.
+                         PW nB;
+-                        if (lookup_run && B.lk && o.suffix_draft > 0 && pl_lookup_pon > 0.0f) {
++                        // [claude] STRATA_PL_LOOKUP_STREAK >= 2: behind a drafter's B too, where the lookup's match is
++                        // at least N tokens and the policy's rates favour a lookup window (rows 0..t-1: B's bonus guess
++                        // and t-1 drafts, all the lookup's)
++                        if (lookup_run && (B.lk || pl_streak >= 2) && o.suffix_draft > 0 && pl_lookup_pon > 0.0f) {
+                             const int k = sfx.propose_after(B.tok + 1, B.T - 1, S, pl_sbuf.data());
+-                            if (k >= 1) {
++                            int nt = 0;
++                            if (B.lk) {
++                                nt = k >= 1 ? std::min(S, k) : 0;
++                            } else if (k >= 2 && sfx.last_match() >= pl_streak) {
++                                const strata::spec::DraftPolicy::Pick pk =
++                                    policy.choose(S_mtp, std::min(k - 1, S - 1), sfx.last_match());
++                                if (pk.lookup) nt = std::min(std::min(pk.t, k), S);
++                                if (nt >= 1) ++pl_streak_n;
++                            }
++                            if (nt >= 1) {
+                                 nB.seq = B.seq + 1;
+                                 nB.p = B.p + B.T;
+-                                nB.T = std::min(S, k);
++                                nB.T = nt;
+                                 for (int i = 0; i < nB.T; ++i) nB.tok[i] = pl_sbuf[(size_t) i];
+                                 for (int i = 1; i < nB.T; ++i) nB.prob[i - 1] = 1.0f;
+                                 nB.p_on = pl_lookup_pon;
+@@ -23234,6 +23367,7 @@ int main(int argc, char** argv) {
+                 }
+                 // the odd windows' counters and GPU profiles into the verifiers that report them
+                 for (int st = 0; st < n_stages; ++st) stage_ver_p(st, 0).absorb_stats(stage_ver_p(st, 1));
++                strata::core::stage_stamps_report(stderr);   // [claude] E990 STRATA_STAGE_STAMPS=1 (nothing when off)
+                 if (!pl_adapt_ok) {
+                     std::printf("ERR an adaptive refill failed\n");
+                     return 1;
+@@ -23258,6 +23392,10 @@ int main(int argc, char** argv) {
+                                  cls_n[0], avg(cls_ms[0], cls_n[0]), avg(cls_tok[0], cls_n[0]), cls_n[1],
+                                  avg(cls_ms[1], cls_n[1]), avg(cls_tok[1], cls_n[1]), (long long) pl_disagree,
+                                  (long long) pl_late);
++                    if (pl_streak > 0)   // [claude]
++                        std::fprintf(stderr, "strata pipeline lookup streak: %lld lookup-run windows, %lld of them behind a "
++                                             "drafter's window (STRATA_PL_LOOKUP_STREAK=%d)\n",
++                                     (long long) pl_runs, (long long) pl_streak_n, pl_streak);
+                     std::fprintf(stderr, "strata pipeline: drafter on CUDA%d: %.3f ms of host time per chain launch (%.3f ms of it "
+                                          "staging the source rows, %lld times so far)\n", mtp.device(),
+                                  avg(mtp.ms_draft, (double) mtp.rounds), avg(mtp.ms_src, (double) mtp.n_src), (long long) mtp.n_src);
