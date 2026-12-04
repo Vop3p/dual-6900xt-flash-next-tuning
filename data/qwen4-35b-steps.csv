@@ -1,0 +1,12 @@
+step,experiment,prompt_4k_tok_s,prompt_32k_tok_s,decode_4k_tok_s,decode_32k_tok_s,sanity
+PR #7774 defaults (upstream switches only),E1001 S0,1289,2341,72.7,71.1,10/12
++ 22 scheduling switches,E1001 S2,1306,2327,84.1,83.5,11/12
++ 11 kernel switches,E1001 S3,1339,2453,84.0,84.4,10/12
++ MTP drafter + spec 3 + pipeline windows 2,E1002 M1,1288,2289,121.4,113.0,10/12
++ STRATA_HC_PERSIST=1 (fixed for hc_lr 256),E1002 M2,1288,2289,125.9,117.0,10/12
++ draft_vocab.bin in the MTP runtime,E1002 M3,1290,2290,141.0,131.9,10/12
+ported onto the production tree (same config),E1004 Q0,1292,2294,140.8,131.7,10/12
++ data-parallel prompt read (11 DP switches),E1004 Q1,1289,3232,140.6,131.7,10/12
++ dense prompt GEMMs as W8A8 int8,E1004 Q2,1364,3656,140.1,133.2,11/12
++ the remaining 13 local kernel switches,E1004 Q3,1387,3720,149.4,142.5,11/12
++ STRATA_I8_Q4K_DOWN=1 (Q4_K down on the int8 expert kernels),E1007 K,2405,4206,148.9,136.9,11/12

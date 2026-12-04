@@ -1,0 +1,10 @@
+load,strata_prompt_tok_s,strata_decode_tok_s,llamacpp_prompt_tok_s,llamacpp_decode_tok_s,strata_wall_s,llamacpp_wall_s,note
+4096 run 1,2384,150.1,2400,89.1,,,benchmark.py synthetic prompt, 256 generated, temperature 0
+4096 run 2,2413,148.1,2416,93.5,,,
+32768 run 1,4220,140.9,2086,79.4,,,
+32768 run 2,4224,131.0,2091,76.0,,,
+131072 run 1,4779,131.3,1164,45.9,,,
+131072 run 2,4764,124.9,1162,48.8,,,
+real request 107K (24 tools),4563,191.5,1256,56.2,24.6,89.7,both answered with the same tool call (terminal)
+real request 67K (21 tools),4323,164.8,1580,67.4,17.1,46.7,both answered with the same tool call (exec)
+real request 49K (16384 generated),4464,168.3,1776,73.7,108.4,250.2,max_completion_tokens 16384 in the request

@@ -150,3 +150,22 @@ The production build against the 11-30 build `0217i8r`, interleaved O N N O, par
 prompt reading flat (7 long prompts 68.5 → 68.7 s). With a reproducible recipe (fixed slots, temperature 0) the new binary differs
 from production no more than production differs from itself across two runs (E995a). Standard benchmark on the production json:
 12/12, 0 stalls, prompt 4K / 16K 1,384 / 2,605, 128K 3,284 tok/s ([`bench/results/e995/`](../../bench/results/e995/)).
+
+## `0009-q4dec-qwen4-2x6900xt.patch` - Qwen4-35B-A3B (q4_lite) on the production tree (the machine's Qwen4 slot since 12-04 09:45)
+
+A plain diff against the tree after `0008`; built with `-DSTRATA_GEOMETRY=q4_lite` as `strata-q4dec-b2021eac`; the tip of
+[`prod/q4dec`](https://github.com/Vop3p/Strata/tree/prod/q4dec). A `-DSTRATA_GEOMETRY=flash_next` build of this tree gives logits
+byte-identical to 0008's production build (fixed-slot KL protocol, 4,067 positions). How to convert the model and run it:
+[docs/qwen4-35b.md](../../docs/qwen4-35b.md); the engine config: [`configs/qwen4-35b.json`](configs/qwen4-35b.json).
+
+| Change | What it does | Measured here |
+|---|---|---|
+| port of upstream PR [#7774](https://github.com/Niko1221/Strata/pull/7774) (saatvik-viniak) | the q4_lite geometry (Qwen4-35B-A3B: 2048 hidden, 40 layers, 16:2 heads, hc_lr 256, 256 experts top 8), the GGUF reader's MTP-trunk subtraction, `nextn_predict_layers` for every family, the QSA group size derived, and the conversion tools `qwen4_split_gguf.py`, `iq_pack.py`, `mtp_qwen4_rt.py` | decode 72 → 149 tok/s at 4K with this machine's switches and the drafter (E1000–E1004) |
+| cherry-pick of upstream `dceb034d5` (#6582) | the MTP drafter reads native GGUF experts (the Qwen4 sidecar is Q8_0) | without it the drafter loads but proposes nothing: 0 drafts, decode 78 instead of 141 |
+| `STRATA_HC_PERSIST` up projection follows hc_lr (bf16 and both int8 copies) | hc_lr 320 was hardcoded; on q4_lite (256) the read ran past the row: `HSA_STATUS_ERROR_MEMORY_FAULT` | gfx1030 `.text` byte-identical on Flash-Next; upstream #7854 / #5475 |
+| `STRATA_PROMPT_ATTN_RDNA2` per-cell weights follow G | 12 heads per KV head was hardcoded; G = 8 did not compile | gfx1030 `.text` byte-identical on Flash-Next; upstream #3381 |
+| qwen4 tokenizer in `strata_tokenizer.py` | the qwen35 pre-split plus `ignore_merges` | 15 of 16 test strings tokenized as llama.cpp does (the 16th is `<think>`, a special token on purpose) |
+| `STRATA_I8_Q4K_DOWN=1` (opt-in) | Q4_K as a down format on the int8 expert kernels (UD-IQ4_XS: IQ4_XS gate/up + Q4_K down); without it those layers take the FP16 path. Same change as upstream [#7617](https://github.com/Niko1221/Strata/pull/7617), which turns it on by default | one expert layer 4.7–6.2x faster; prompt 4K / 8K / 32K +72 / +69 / +12%; mean NLL of 4,042 teacher-forced tokens 4.338 → 4.305 (no measurable loss) |
+
+The 0.2.17-based server in this tree does not know the `{% generation %}` tags in Qwen4's chat template; remove the two tags
+(the rendered text is identical).

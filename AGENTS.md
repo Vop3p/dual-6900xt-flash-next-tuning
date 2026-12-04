@@ -79,6 +79,17 @@ Rollback build: `strata-0211vx-006a704b` (no `0004`, no fusion switches): +1.3% 
 *and* BIOS Preferred IO = Manual. It only matters for idle copy-only loads. Never write `/sys/.../pp_features` while the driver runs
 (a full mask during GFXOFF hung the SMU and rebooted the box, E668).
 
+## Qwen4-35B-A3B (second model, since 2026-12-04)
+
+`docs/qwen4-35b.md` has the steps. In short: branch `Vop3p/Strata:prod/q4dec` (`prod/0217dec` + `patches/strata/0009`), built with
+`-DSTRATA_GEOMETRY=q4_lite`; Unsloth UD-IQ4_XS converted with PR #7774's `qwen4_split_gguf.py` / `iq_pack.py` / `mtp_qwen4_rt.py`
+plus Flash-Next's `draft_vocab.bin`; a uniform expert profile (`tools/uniform_expert_profile.py`); config
+`patches/strata/configs/qwen4-35b.json` (production switches + `STRATA_HC_PERSIST=1` + `STRATA_I8_Q4K_DOWN=1`). Measured: prompt
+2,400 / 4,222 / 4,772 tok/s at 4K / 32K / 128K, decode 149 / 136 / 128, 11/12. Pitfalls: without `STRATA_I8_Q4K_DOWN=1` (or upstream
+#7617) the Q4_K down layers take the FP16 path and 4K prompts read at ~1,390; the data-parallel read only starts at ~8,450 tokens;
+the drafter belongs on the last card (`STRATA_MTP_STAGE0=1` −11%); on Qwen4 a teacher-forced KL mean reacts to any numeric change
+(~0.2 even for a more precise one), so judge precision by the mean NLL of the real tokens.
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs
