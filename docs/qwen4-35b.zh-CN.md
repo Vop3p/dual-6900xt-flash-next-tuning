@@ -15,6 +15,26 @@
 
 这里的 llama.cpp 是支持 Qwen4 的 59b716523 版：`-sm layer`、q8_0 KV、MTP 草稿 2 个 token，n-gram 表从磁盘懒加载。数据见 [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv)，逐步提速见 [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv)。
 
+## 更新（2026-12-16）：对上游自己的 RDNA2 路径，以及一个正确性修复
+
+**结论：** 同一窗口、同一批请求，调优树读 4K / 8K / 16K / 32K 比上游 main 开 `STRATA_RDNA23=1` **快 4% / 14% / 45% / 33%**，解码快 6–22%。准确度同档，不是更准：30 题 16K 检索两边都是 0 错。16K 的差距一半来自双卡交替读，另一半不开它也在。
+
+| 读 prompt（中位数，tok/s） | 调优树 | 调优树，只用层流水 | 上游 + `STRATA_RDNA23=1` | 上游默认 |
+|---|--:|--:|--:|--:|
+| 4K | 2,544 | 2,547 | 2,440 | 1,199 |
+| 8K | 3,048 | 3,059 | 2,684 | 1,540 |
+| 16K | **3,920** | 3,271 | 2,708 | 1,771 |
+| 32K | **4,091** | 3,773 | 3,073 | 2,052 |
+| 解码，3 条 | 209 / 157 / 202 | 209 / 157 / 202 | 197 / 128 / 172 | 186 / 127 / 165 |
+| 16K 检索，30 题答错 | 0 | 未测 | 0 | 未测 |
+| 12 题门 | 10 | 未测 | 11 | 10 |
+
+UD-IQ4_XS，双卡，parallel 1，上游 main `51c71e19b`（RDNA23 的显卡判断里加了 RX 6900 XT）。12 题门差的那一题，答案的值是对的，只是包在 JSON 代码块里。每条请求：[`data/qwen4-35b-vs-upstream-e1098.csv`](../data/qwen4-35b-vs-upstream-e1098.csv)。
+
+**修复。** 双卡交替读有一个 bug，本仓库和它的来源上游 PR [#5002](https://github.com/Niko1221/Strata/pull/5002) 都有：请求只要复用了上一条的任何前缀，层的主人显存里的常驻块就还留着上一条请求的 K/V，而这些块刚由另一张卡读过。本机 30 题 16K 检索有 12–15 题答错。`STRATA_DP_KV_RESET=2` 在每次读完后只清这些块：30 题 0 错，读速不变。用交替读的话，请用下面的分支并打开它。
+
+**本节的源码：** 分支 [`Vop3p/Strata:prod/q4dec-pleq8`](https://github.com/Vop3p/Strata/tree/prod/q4dec-pleq8) = `prod/q4dec` + [`patches/strata/0010-q4dec-pleq8-qwen4-2x6900xt.patch`](../patches/strata/0010-q4dec-pleq8-qwen4-2x6900xt.patch)。本页其余数字是 12-04 在 `prod/q4dec` 上测的，没有重测。
+
 ## 需要什么
 
 - 两张 16 GB 的 RDNA2 卡。实测配置：2× RX 6900 XT（gfx1030，各 PCIe 4.0 x8），Ryzen 5 5600X，128 GB 内存，ROCm 10.0。专家约 16 GB，两张卡可以让全部专家常驻显存。

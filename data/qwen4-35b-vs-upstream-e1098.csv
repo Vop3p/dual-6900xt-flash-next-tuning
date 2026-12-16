@@ -1,0 +1,78 @@
+arm,launch,request,prompt_tokens,prompt_tok_s,generated,decode_tok_s
+"tuning tree, data-parallel read on (production)",P1,read4096,4263,2570.5,32,128.2
+"tuning tree, data-parallel read on (production)",P1,read8192,8534,3052.4,32,140.8
+"tuning tree, data-parallel read on (production)",P1,read16384,16798,3915.7,32,133.3
+"tuning tree, data-parallel read on (production)",P1,read32768,32810,4096.9,32,135.8
+"tuning tree, data-parallel read on (production)",P1,read4096,4263,2539.2,32,130.7
+"tuning tree, data-parallel read on (production)",P1,read8192,8534,3043.3,32,141.7
+"tuning tree, data-parallel read on (production)",P1,read16384,16796,3924.9,32,119.8
+"tuning tree, data-parallel read on (production)",P1,read32768,32810,4088.2,32,130.3
+"tuning tree, data-parallel read on (production)",P1,dec0,45,599.2,512,209.3
+"tuning tree, data-parallel read on (production)",P1,dec1,48,612.2,512,157.0
+"tuning tree, data-parallel read on (production)",P1,dec2,45,596.0,512,201.9
+"tuning tree, data-parallel read on (production)",P3,read4096,4263,2534.3,32,132.9
+"tuning tree, data-parallel read on (production)",P3,read8192,8533,3058.0,32,137.5
+"tuning tree, data-parallel read on (production)",P3,read16384,16796,3921.9,32,143.8
+"tuning tree, data-parallel read on (production)",P3,read32768,32810,4093.5,32,132.7
+"tuning tree, data-parallel read on (production)",P3,read4096,4263,2548.7,32,124.0
+"tuning tree, data-parallel read on (production)",P3,read8192,8534,3019.7,32,152.1
+"tuning tree, data-parallel read on (production)",P3,read16384,16797,3917.9,32,150.4
+"tuning tree, data-parallel read on (production)",P3,read32768,32810,4088.3,32,128.2
+"tuning tree, data-parallel read on (production)",P3,dec0,45,596.0,512,208.8
+"tuning tree, data-parallel read on (production)",P3,dec1,48,609.9,512,156.6
+"tuning tree, data-parallel read on (production)",P3,dec2,45,597.6,512,201.4
+"tuning tree, layer pipeline only",N6,read4096,4263,2547.7,32,123.9
+"tuning tree, layer pipeline only",N6,read8192,8534,3070.2,32,141.3
+"tuning tree, layer pipeline only",N6,read16384,16797,3272.3,32,157.6
+"tuning tree, layer pipeline only",N6,read32768,32810,3768.5,32,123.0
+"tuning tree, layer pipeline only",N6,read4096,4263,2546.4,32,130.0
+"tuning tree, layer pipeline only",N6,read8192,8535,3070.6,32,141.0
+"tuning tree, layer pipeline only",N6,read16384,16797,3280.0,32,120.7
+"tuning tree, layer pipeline only",N6,read32768,32810,3781.5,32,127.8
+"tuning tree, layer pipeline only",N6,dec0,45,594.5,512,209.0
+"tuning tree, layer pipeline only",N6,dec1,48,612.2,512,156.8
+"tuning tree, layer pipeline only",N6,dec2,45,594.5,512,201.7
+"tuning tree, layer pipeline only",N7,read4096,4263,2551.6,32,126.6
+"tuning tree, layer pipeline only",N7,read8192,8534,3048.1,32,124.3
+"tuning tree, layer pipeline only",N7,read16384,16797,3268.9,32,125.4
+"tuning tree, layer pipeline only",N7,read32768,32810,3771.4,32,137.6
+"tuning tree, layer pipeline only",N7,read4096,4264,2545.1,32,128.6
+"tuning tree, layer pipeline only",N7,read8192,8534,3048.5,32,114.1
+"tuning tree, layer pipeline only",N7,read16384,16797,3267.1,32,128.8
+"tuning tree, layer pipeline only",N7,read32768,32810,3774.8,32,121.8
+"tuning tree, layer pipeline only",N7,dec0,45,595.2,512,209.1
+"tuning tree, layer pipeline only",N7,dec1,48,614.6,512,156.8
+"tuning tree, layer pipeline only",N7,dec2,45,596.8,512,201.6
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read4096,4263,2458.9,32,107.2
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read8192,8534,2681.7,32,134.7
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read16384,16797,2703.8,32,93.2
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read32768,32810,3083.8,32,118.0
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read4096,4263,2433.9,32,110.3
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read8192,8533,2688.2,32,110.9
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read16384,16797,2709.1,32,103.0
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,read32768,32809,3070.5,32,130.6
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,dec0,45,540.2,512,197.2
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,dec1,48,574.9,512,128.5
+upstream main 51c71e19b + STRATA_RDNA23=1,R2,dec2,45,538.9,512,171.9
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read4096,4264,2440.8,32,109.9
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read8192,8534,2687.1,32,124.6
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read16384,16797,2712.1,32,120.2
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read32768,32810,3068.2,32,118.5
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read4096,4263,2438.8,32,111.5
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read8192,8534,2674.5,32,140.2
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read16384,16795,2707.3,32,133.6
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,read32768,32810,3074.9,32,119.2
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,dec0,45,539.6,512,197.1
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,dec1,48,577.6,512,128.4
+upstream main 51c71e19b + STRATA_RDNA23=1,R4,dec2,45,539.6,512,171.9
+"upstream main 51c71e19b, default",O5,read4096,4264,1196.0,32,104.7
+"upstream main 51c71e19b, default",O5,read8192,8535,1542.6,32,97.7
+"upstream main 51c71e19b, default",O5,read16384,16798,1773.2,32,102.9
+"upstream main 51c71e19b, default",O5,read32768,32811,2054.6,32,106.5
+"upstream main 51c71e19b, default",O5,read4096,4263,1201.6,32,122.1
+"upstream main 51c71e19b, default",O5,read8192,8535,1538.1,32,93.5
+"upstream main 51c71e19b, default",O5,read16384,16798,1769.1,32,97.1
+"upstream main 51c71e19b, default",O5,read32768,32811,2049.7,32,118.7
+"upstream main 51c71e19b, default",O5,dec0,45,503.4,512,185.8
+"upstream main 51c71e19b, default",O5,dec1,48,515.0,512,127.4
+"upstream main 51c71e19b, default",O5,dec2,45,501.7,512,165.4

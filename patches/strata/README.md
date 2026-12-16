@@ -169,3 +169,11 @@ byte-identical to 0008's production build (fixed-slot KL protocol, 4,067 positio
 
 The 0.2.17-based server in this tree does not know the `{% generation %}` tags in Qwen4's chat template; remove the two tags
 (the rendered text is identical).
+
+## `0010-q4dec-pleq8-qwen4-2x6900xt.patch` - Qwen4 production since 12-16: SSD conversation tier, Q8_0 PLE table upload, data-parallel K/V fix
+
+A plain diff against the tree after `0009`; the tip of [`Vop3p/Strata:prod/q4dec-pleq8`](https://github.com/Vop3p/Strata/tree/prod/q4dec-pleq8).
+It adds the persistent SSD conversation tier on a layer split (idle / stop writes), the concurrent-read chunk and WGP switches,
+slot RoPE sharing, the pipelined-window graph fix, the compact upload of a Q8_0 PLE table, and `STRATA_DP_KV_RESET`
+(after a data-parallel read each owner evicts the K/V blocks the other card read; without it 12-15 of 30 16K retrieval prompts
+answered wrong, with `=2` 0 of 30, read speed unchanged). All opt-in. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).

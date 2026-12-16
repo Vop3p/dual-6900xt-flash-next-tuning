@@ -15,6 +15,26 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-16): against upstream's own RDNA2 path, and a correctness fix
+
+**Result:** on the same window and the same requests the tuning tree reads **4% / 14% / 45% / 33% faster** at 4K / 8K / 16K / 32K than upstream main with `STRATA_RDNA23=1`, and decodes 6–22% faster. Accuracy is the same tier, not better: both give 0 wrong answers on 30 retrieval prompts of 16K tokens. Half of the 16K gap is the data-parallel prompt read; the rest is there without it.
+
+| Prompt (medians, tok/s) | tuning tree | tuning tree, layer pipeline only | upstream + `STRATA_RDNA23=1` | upstream default |
+|---|--:|--:|--:|--:|
+| 4K | 2,544 | 2,547 | 2,440 | 1,199 |
+| 8K | 3,048 | 3,059 | 2,684 | 1,540 |
+| 16K | **3,920** | 3,271 | 2,708 | 1,771 |
+| 32K | **4,091** | 3,773 | 3,073 | 2,052 |
+| Decode, 3 prompts | 209 / 157 / 202 | 209 / 157 / 202 | 197 / 128 / 172 | 186 / 127 / 165 |
+| 16K retrieval, wrong of 30 | 0 | not run | 0 | not run |
+| 12-question sanity set | 10 | not run | 11 | 10 |
+
+UD-IQ4_XS, two cards, parallel 1, upstream main `51c71e19b` with the RX 6900 XT added to the RDNA23 guard. The sanity-set difference is one answer with the right values inside a JSON code fence. Every request: [`data/qwen4-35b-vs-upstream-e1098.csv`](../data/qwen4-35b-vs-upstream-e1098.csv).
+
+**The fix.** The data-parallel prompt read had a bug, here and in upstream PR [#5002](https://github.com/Niko1221/Strata/pull/5002) it was ported from: when a request reused any prefix of the one before, the owner of a layer kept the previous request's K/V in its resident VRAM slots for the blocks the other card had just read. On this machine 12 to 15 of 30 16K retrieval prompts answered wrong. `STRATA_DP_KV_RESET=2` evicts exactly those blocks after each read: 0 of 30 wrong, read speed unchanged. If you run the data-parallel read, use the branch below and set it.
+
+**Source for this section:** branch [`Vop3p/Strata:prod/q4dec-pleq8`](https://github.com/Vop3p/Strata/tree/prod/q4dec-pleq8) = `prod/q4dec` + [`patches/strata/0010-q4dec-pleq8-qwen4-2x6900xt.patch`](../patches/strata/0010-q4dec-pleq8-qwen4-2x6900xt.patch). The numbers in the rest of this page are from 12-04 on `prod/q4dec` and were not re-measured.
+
 ## What you need
 
 - 2x 16 GB RDNA2 cards (measured: 2x RX 6900 XT, gfx1030, PCIe 4.0 x8 each, Ryzen 5 5600X, 128 GB RAM, ROCm 10.0). The experts are about 16 GB, so with two cards every expert stays in VRAM.
