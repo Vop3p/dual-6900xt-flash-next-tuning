@@ -519,7 +519,7 @@ function setLang(l,remember){
   LANG=l==='en'?'en':'zh';
   document.documentElement.setAttribute('data-lang',LANG);
   document.documentElement.lang=LANG==='en'?'en':'zh-CN';
-  document.title=LANG==='en'?'Flash-Next tuning timeline · 2x RX 6900 XT':'Flash-Next 调优时间线 · 2× RX 6900 XT';
+  document.title=LANG==='en'?'Flash-Next and Qwen4 tuning timeline · 2x RX 6900 XT':'Flash-Next 与 Qwen4 调优时间线 · 2× RX 6900 XT';
   document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
   document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
   if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
