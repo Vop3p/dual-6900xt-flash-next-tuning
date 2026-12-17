@@ -1,8 +1,8 @@
-# Two 2020 RX 6900 XT cards running Qwen3.8-Flash-Next: 3,294 tok/s prompt at 128K, 98–113 tok/s decode, ~188 on edits
+# Two 2020 RX 6900 XT cards: Qwen4-35B-A3B at 5,319 tok/s prompt (128K), Qwen3.8-Flash-Next at 3,294 tok/s prompt, 98–113 tok/s decode, ~188 on edits
 
 [中文](README.zh-CN.md) · [Interactive timeline](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=en) (English / 中文) · For AI assistants: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md)
 
-Measured tuning of **Qwen3.8-Flash-Next (IQ3_S)** on AMD RX 6900 XT (RDNA2, gfx1030) cards with the [Strata](https://github.com/Niko1221/Strata) engine, plus a dense 27B on llama.cpp. Every number was measured on the machines below; estimates are marked.
+Measured tuning of **Qwen3.8-Flash-Next (IQ3_S)** and **Qwen4-35B-A3B** on AMD RX 6900 XT (RDNA2, gfx1030) cards with the [Strata](https://github.com/Niko1221/Strata) engine, plus a dense 27B on llama.cpp. Every number was measured on the machines below; estimates are marked.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/now-en-dark.png">
@@ -15,7 +15,7 @@ Measured tuning of **Qwen3.8-Flash-Next (IQ3_S)** on AMD RX 6900 XT (RDNA2, gfx1
 |---|---|---|
 | **2x RX 6900 XT, Linux** (Ryzen 5 5600X, 128 GB, PCIe 4.0 x8 each) | Strata 0.2.17 + patches: prompt **1,332 / 2,631 / 2,928 / 3,294** tok/s at 4K / 16K / 32K / 128K, decode **98–113** (edit / copy-style replies **+32%** since 12-02, 142 → 188); from llama.cpp: decode ≈4×, 32K prompt ≈10× | [docs/linux-dual-6900xt.md](docs/linux-dual-6900xt.md) (now) · [history](docs/linux-history.md) |
 | **One RX 6000 card, Windows** (6800 / 6800 XT / 6900 XT / 6950 XT / 6700 XT) | one PowerShell script installs the fastest measured setup (a local build of the Linux production source): 16K prompt **479 → 1,333** tok/s, decode **28 → 44–46** (official package only: 1,157) | [windows-rx6000/](windows-rx6000/README.md) (the lazy pack) · [docs/windows-one-card.md](docs/windows-one-card.md) (how it was found) |
-| **Qwen4-35B-A3B (UD-IQ4_XS) on Strata**, two cards | prompt **2,400 / 4,222 / 4,772** tok/s at 4K / 32K / 128K, decode **149 / 136 / 128**; against llama.cpp on the same requests: prompt 1.0 / 2.0 / 4.1x, decode 1.65–2.7x, real agent requests 2.3–3.6x sooner | [docs/qwen4-35b.md](docs/qwen4-35b.md) · [patch 0009](patches/strata/README.md) |
+| **Qwen4-35B-A3B on Strata**, two cards | now (12-17, Q4_K_S): prompt **2,782 / 4,972 / 5,319** tok/s at 4K / 32K / 128K. Measured 12-04 on UD-IQ4_XS and not repeated since: decode 149 / 136 / 128; against llama.cpp on the same requests prompt 1.0 / 2.0 / 4.1x, decode 1.65–2.7x, real agent requests 2.3–3.6x sooner | [docs/qwen4-35b.md](docs/qwen4-35b.md) · [patches 0009–0011](patches/strata/README.md) |
 | **The dense Qwen3.8-27B on llama.cpp**, two cards | prompt 731 tok/s at 32K, decode 62 short / 44 at 32K; eight RDNA2 llama.cpp patches | [docs/27b-llamacpp.md](docs/27b-llamacpp.md) · [patches/llama.cpp/](patches/llama.cpp/README.md) |
 
 ## More

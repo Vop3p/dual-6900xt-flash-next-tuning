@@ -4,6 +4,8 @@
 
 Start with AGENTS.md for how to reproduce and what not to retry. English docs are `*.md`, Chinese `*.zh-CN.md` (same content).
 
+Since 2026-12-04 the same machine also runs Qwen4-35B-A3B on Strata (docs/qwen4-35b.md, patches/strata/0009-0011): prompt 2,782 / 4,972 / 5,319 tok/s at 4K / 32K / 128K as of 2026-12-17.
+
 ## Docs
 - [README.md](README.md): one-page overview and which document fits which hardware.
 - [docs/linux-dual-6900xt.md](docs/linux-dual-6900xt.md): the two-card Linux setup now (short): build, speed by prompt length, the steps that mattered, what is open.

@@ -90,6 +90,13 @@ plus Flash-Next's `draft_vocab.bin`; a uniform expert profile (`tools/uniform_ex
 the drafter belongs on the last card (`STRATA_MTP_STAGE0=1` −11%); on Qwen4 a teacher-forced KL mean reacts to any numeric change
 (~0.2 even for a more precise one), so judge precision by the mean NLL of the real tokens.
 
+Since 12-17 production is `Vop3p/Strata:prod/q4dec-dppeer` (= the above + `patches/strata/0010` + `0011`, built with
+`-DSTRATA_I8_FOLD=ON`), a Q4_K_S quant, plus `STRATA_DP_KV_RESET=2` (required with the data-parallel read: without it reused
+prefixes answer wrong), `STRATA_MTP_PREFILL_WIDE=128`, `STRATA_SPLIT_RING_DP=192`, `STRATA_SPLIT_MTP_BATCH=2` and
+`STRATA_DP_MTP_PEER=1`: prompt 2,782 / 4,972 / 5,319 at 4K / 32K / 128K. `patches/strata/configs/qwen4-35b.json` is still the
+12-04 config. Do not retry: `STRATA_SPLIT_MTP_BATCH=3` (no gain, those chunks are 256-512 rows), `STRATA_DP_MTP_ALL=0` (as fast,
+but fewer drafts accepted), handing the other path's chunks to the drafter's thread (-2.6% at 128K).
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs
