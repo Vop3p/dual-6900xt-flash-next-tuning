@@ -15,6 +15,28 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-17): the draft layer's prompt K/V, batched on both cards
+
+**Result:** with `STRATA_SPLIT_MTP_BATCH=2` and `STRATA_DP_MTP_PEER=1` a 32K prompt reads **8.0% faster** (4,604 -> 4,972 tok/s), a 16K or 32K prompt before a generation 6.3% faster, 128K 0.8% faster. The target model's logits are byte-identical; only the draft layer's cache is built another way, and drafts are accepted at the same rate (82.7-83.2% against 83.2-83.3%).
+
+| Read (tok/s, parallel 1, 4 reads each) | before | `SPLIT_MTP_BATCH=2` | + `DP_MTP_PEER=1` |
+|---|--:|--:|--:|
+| 32K | 4,604 | 4,684 (+1.7%) | **4,972 (+8.0%)** |
+| 128K | 5,276 | 5,307 (+0.6%) | 5,319 (+0.8%) |
+| 16K, then 400 tokens generated | 4,401 | 4,541 (+3.2%) | **4,679 (+6.3%)** |
+| 32K, then 400 tokens generated | 4,775 | 4,937 (+3.4%) | **5,075 (+6.3%)** |
+| 16K, production config (2 slots), median of 68 | 4,143 | not paired | **4,361 (+5.3%)** |
+
+**What was slow.** In a data-parallel read each card reads half of the chunks. The draft layer lives on one card, and it needs K/V for every prompt row. For the other card's chunks that work ran on the drafter's card (about 0.5 s for a 16K-row chunk), exactly while that card was reading its own chunk, and that card is the critical path of the read. Upstream's batched K/V ("E-9") alone did not help much (+1.7% at 32K), because it only covered the drafter's own card.
+
+**What changed.** The card without the drafter now builds the K/V for its own chunks itself, with the same batched products on its own idle scratch, from copies of the drafter's ten tensors (18.7 MiB). The rows go to the drafter's card in batches of 4,096 (16 MiB of staging there) and are appended on the drafter's stream. Its per-chunk host time fell from about 540 ms to 70 ms, and the drafter's card's read from 6.4-6.5 s to 6.0-6.1 s at 32K. The idea came from the machine's owner: "give both cards a draft area".
+
+**Limits.** One clean pair per slot on the two-slot config (a script error of mine spoiled the other). A read beside a slot that is generating is unchanged (3,813 against 3,812): the change covers whole reads only. Free-generation text can differ, because drafts differ.
+
+**Also in this build (12-16 evening):** the main slot moved to a Q4_K_S quant (GSQ-RCO) so that every expert layer of the prompt read runs on int8 kernels, with `STRATA_MTP_PREFILL_WIDE=128` and `STRATA_SPLIT_RING_DP=192`: reads 4K / 16K / 32K / 128K 2,782 / 4,402 / 4,657 / 5,258 against about 2,560 / 3,880 / 4,050 / 4,760. Accuracy is the same tier, not better: mean NLL 4.285 against 4.235-4.267 on 4,051 positions (noise floor 0.06), 16K retrieval 0 of 30 wrong; the sanity set went from 10 to 8 of 12, the misses being right values inside a code fence.
+
+**Source for this section:** branch [`Vop3p/Strata:prod/q4dec-dppeer`](https://github.com/Vop3p/Strata/tree/prod/q4dec-dppeer) = `prod/q4dec-pleq8` + [`patches/strata/0011-q4dec-dppeer-qwen4-2x6900xt.patch`](../patches/strata/0011-q4dec-dppeer-qwen4-2x6900xt.patch). Every request of the first four rows: [`data/qwen4-35b-dp-draft-kv-e1124.csv`](../data/qwen4-35b-dp-draft-kv-e1124.csv). During these measurements one card's power controller (SMU) had hung since the day before; after a reboot the steady reads were within 1% of the ones before it.
+
 ## Update (2026-12-16): against upstream's own RDNA2 path, and a correctness fix
 
 **Result:** on the same window and the same requests the tuning tree reads **4% / 14% / 45% / 33% faster** at 4K / 8K / 16K / 32K than upstream main with `STRATA_RDNA23=1`, and decodes 6–22% faster. Accuracy is the same tier, not better: both give 0 wrong answers on 30 retrieval prompts of 16K tokens. Half of the 16K gap is the data-parallel prompt read; the rest is there without it.
@@ -102,7 +124,12 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I read a KL of ~0.2 as "probably a kernel bug".** The more-precise control arm had the same KL; a control arm has to come before a conclusion.
 - **I offered the int8 path as a plain speedup** without saying that it changes precision. The user asked for the NLL measurement above before accepting it.
 - **I first suggested asking the #7774 author** to fix `STRATA_HC_PERSIST`. It is our own switch, so we fixed it ourselves (#7854).
+- **I blamed upstream for a fault that was mine (12-17).** Two slots crashed with the batched draft K/V on; I wrote in a draft PR that upstream's path was unsafe beside a data-parallel read. My own local change was calling the drafter's chunk callback from the other read path's thread. Main ran with 0 faults. I corrected the PR text.
+- **I reported "+5-7%" from a build that was corrupting memory**, and had to withdraw it. A number measured beside a fault is not a number.
+- **I built a variant for reads beside generating slots without first reading how large those chunks are.** They are 256-512 rows, where batching gains nothing; 45 minutes of GPU for a result the log lines already gave.
+- **One card's SMU had hung for a day before I looked at the kernel log.** Its temperature was unreadable and its fan uncontrolled through all of these runs. Check `journalctl -k` and both cards' sensors at the start of every session.
 
 ## Changelog
 
 - 2026-12-04: first version. Builds E999–E1010: llama.cpp slot, PR #7774 on gfx1030, switch ports, Q4_K down, precision check, comparison against llama.cpp, upstream fixes.
+- 2026-12-17: update section for the 12-16 evening and 12-17 builds (E1110-E1128): Q4_K_S all-int8 prompt experts, draft-layer prompt K/V batched on both cards; patch 0011; four more mistakes.

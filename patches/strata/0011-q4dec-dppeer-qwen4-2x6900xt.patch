@@ -1,0 +1,2459 @@
+diff --git a/docs/DETAILS.md b/docs/DETAILS.md
+index 04059117d..129e468c1 100644
+--- a/docs/DETAILS.md
++++ b/docs/DETAILS.md
+@@ -1268,6 +1268,17 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
+ (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
+ `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
+ 
++### Q3_K and Q2_K prompt experts on NVIDIA and AMD
++
++In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
++Q3_K gate/up or down weights at 2,048 hidden and 512 expert features, or `STRATA_EXPERT_I8_KQUANTS=2` to enable
++both Q3_K and Q2_K. This can change answers. Leave the variable unset or set it to `0` to keep the previous path.
++Other values also leave it off.
++
++Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
++`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K and Q2_K use tiles 2 to 4 as
++shared memory allows, even when you request tile 5 or 8.
++
+ ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
+ 
+ A PC whose CPU lacks the AVX-512 set that setup looks for gets the native Q2_0 pack. On a CUDA card of sm_80 or newer its
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index f8833cb2f..e80c3c296 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -143,6 +143,13 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
+ if(STRATA_Q6K_EXPERTS)
+   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
+ endif()
++# E1104: the int8 expert kernels fold IQ4_XS / Q4_K's integer sub-block scale into the float base when the weights are
++# decoded (one integer multiply less per pair in the inner loop; single layer -6..-15% on gfx1030).  Same tier, not
++# bit-identical to the unfolded build (one FP32 rounding moves), so it is a build option, default OFF.
++option(STRATA_I8_FOLD "int8 expert kernels: fold the IQ4_XS / Q4_K sub-block scale into the float base (not bit-identical)" OFF)
++if(STRATA_I8_FOLD)
++  add_compile_definitions(STRATA_I8_FOLD=1)
++endif()
+ if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
+ endif()
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index b660f75ba..ecb2d1a6c 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -944,11 +944,52 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_link_libraries(native_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
+   # native_expert_i8 (our own int8 dot-product tile kernels, research, off by default) against native_expert_grouped (GPU, synthetic, no model)
++  add_executable(mmvq_cols_probe src/kernels/mmvq_cols_probe.cpp)   # E1106 4b: 16 columns a pass against 2 x 8 (bits, time)
++  target_include_directories(mmvq_cols_probe PRIVATE ${_strata_gpu_include_directories})
++  target_link_libraries(mmvq_cols_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++  add_executable(mmvq_q50_probe src/kernels/mmvq_q50_probe.cpp)   # E1109: Q5_0 mmvq, bandwidth- or issue-bound
++  target_include_directories(mmvq_q50_probe PRIVATE ${_strata_gpu_include_directories})
++  target_link_libraries(mmvq_q50_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   add_executable(native_i8_parity src/kernels/native_i8_parity.cpp)
+   target_include_directories(native_i8_parity PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(native_i8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   add_test(NAME native_i8_parity COMMAND native_i8_parity)
+   set_tests_properties(native_i8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++  add_test(NAME native_i8_q3k_default COMMAND native_i8_parity --q3k-off)
++  set_tests_properties(native_i8_q3k_default PROPERTIES SKIP_RETURN_CODE 77
++    ENVIRONMENT "STRATA_EXPERT_I8=1" ENVIRONMENT_MODIFICATION "STRATA_EXPERT_I8_KQUANTS=unset:")
++  add_test(NAME native_i8_q3k_off COMMAND native_i8_parity --q3k-off)
++  set_tests_properties(native_i8_q3k_off PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=0")
++  add_test(NAME native_i8_q2k_default COMMAND native_i8_parity --q2k-off)
++  set_tests_properties(native_i8_q2k_default PROPERTIES SKIP_RETURN_CODE 77
++    ENVIRONMENT "STRATA_EXPERT_I8=1" ENVIRONMENT_MODIFICATION "STRATA_EXPERT_I8_KQUANTS=unset:")
++  add_test(NAME native_i8_q2k_off COMMAND native_i8_parity --q2k-off)
++  set_tests_properties(native_i8_q2k_off PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=0")
++  if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
++    add_test(NAME native_i8_q3k COMMAND native_i8_parity --q3k)
++    set_tests_properties(native_i8_q3k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
++      ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1;STRATA_R9700_Q4=0")
++    add_test(NAME native_i8_q3k_prompt_off COMMAND native_i8_parity --q3k-prompt-off)
++    set_tests_properties(native_i8_q3k_prompt_off PROPERTIES SKIP_RETURN_CODE 77
++      ENVIRONMENT "STRATA_EXPERT_I8=0;STRATA_EXPERT_I8_KQUANTS=1;STRATA_R9700_Q4=0")
++    add_test(NAME native_i8_q3k_exact COMMAND native_i8_parity --q3k-off)
++    set_tests_properties(native_i8_q3k_exact PROPERTIES SKIP_RETURN_CODE 77
++      ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1;STRATA_EXACT=1")
++    add_test(NAME native_i8_q2k COMMAND native_i8_parity --q2k)
++    set_tests_properties(native_i8_q2k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
++      ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=2;STRATA_R9700_Q4=0")
++    add_test(NAME native_i8_q2k_prompt_off COMMAND native_i8_parity --q2k-prompt-off)
++    set_tests_properties(native_i8_q2k_prompt_off PROPERTIES SKIP_RETURN_CODE 77
++      ENVIRONMENT "STRATA_EXPERT_I8=0;STRATA_EXPERT_I8_KQUANTS=2;STRATA_R9700_Q4=0")
++    add_test(NAME native_i8_q2k_exact COMMAND native_i8_parity --q2k-off)
++    set_tests_properties(native_i8_q2k_exact PROPERTIES SKIP_RETURN_CODE 77
++      ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=2;STRATA_EXACT=1")
++  else()
++    add_test(NAME native_i8_q3k_other_shape COMMAND native_i8_parity --q3k-off)
++    set_tests_properties(native_i8_q3k_other_shape PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1")
++    add_test(NAME native_i8_q2k_other_shape COMMAND native_i8_parity --q2k-off)
++    set_tests_properties(native_i8_q2k_other_shape PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=2")
++  endif()
+   add_executable(mmvf_rows_parity src/kernels/mmvf_rows_parity.cpp)
+   target_include_directories(mmvf_rows_parity PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(mmvf_rows_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+diff --git a/engine/include/strata/core/mtp.hpp b/engine/include/strata/core/mtp.hpp
+index 40c6433f2..0692e74c4 100644
+--- a/engine/include/strata/core/mtp.hpp
++++ b/engine/include/strata/core/mtp.hpp
+@@ -324,6 +324,21 @@ private:
+     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
+     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
+     int64_t pf_cap_ = 0;          ///< its capacity in ints
++    // [claude] E1106 STRATA_MTP_PREFILL_WIDE=<rows> (opt-in, HIP/CUDA): the prompt pass in groups of that many rows, its four Q8_0
++    // projections on the int8 tile kernels (native_i8_dense_down); see MtpDrafter::prefill_wide
++    struct Wide {
++        int w = 0;                 ///< rows a group; 0: not set up (or declined: `off`)
++        bool off = false;
++        uint8_t* mem = nullptr;    ///< one allocation, carved below
++        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *gs_t = nullptr, *gs_th = nullptr, *ng = nullptr, *ed = nullptr, *to = nullptr;
++        unsigned long long* gp = nullptr;   ///< fc_embedding, fc_hidden, k_proj, v_proj
++        float *emb = nullptr, *en = nullptr, *e2 = nullptr, *hn = nullptr, *h2 = nullptr, *R = nullptr, *mixed = nullptr, *lo = nullptr, *rs = nullptr,
++              *inj = nullptr, *kc = nullptr, *vc = nullptr;
++        uint8_t* img = nullptr;
++        int64_t rows_done = 0, groups_done = 0;
++    } wide_;
++    bool prefill_wide(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, int64_t* done,
++                      std::string& err);
+     cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
+     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
+     cudaGraphExec_t round_exec_[9] = {};
+diff --git a/engine/include/strata/kernels/i8_expert_rule.hpp b/engine/include/strata/kernels/i8_expert_rule.hpp
+index ff8da3b05..ee7452ab3 100644
+--- a/engine/include/strata/kernels/i8_expert_rule.hpp
++++ b/engine/include/strata/kernels/i8_expert_rule.hpp
+@@ -21,6 +21,29 @@ namespace strata::kernels {
+ /// Groups (a launch of up to 16 experts) averaging fewer entries than this keep today's path.
+ inline constexpr int64_t kI8MinGroupEntries = 256;
+ 
++/// STRATA_EXPERT_I8_KQUANTS is a separate opt-in, even when int8 is the build default.
++/// Only the literals "1" (Q3_K) and "2" (Q3_K + Q2_K) enable K-quant prompt tiles.
++/// Other values keep the old path.
++inline int i8_kquants_level(const char* text) {
++    if (!text || text[1] != '\0') return 0;
++    return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
++}
++
++inline bool i8_q3k_enabled(const char* text, int64_t n_embd, int64_t n_ff) {
++    return i8_kquants_level(text) >= 1 && n_embd == 2048 && n_ff == 512;
++}
++
++inline bool i8_q2k_enabled(const char* text, int64_t n_embd, int64_t n_ff) {
++    return i8_kquants_level(text) >= 2 && n_embd == 2048 && n_ff == 512;
++}
++
++/// RDNA23 can also use tile 8 for Q4_K, Q5_K, Q6_K and Q5_1. Its separate
++/// weight loader has no Q2_K or Q3_K decoder on any device.
++inline bool i8_tile8_allowed(int gu, int down, bool rdna23) {
++    const auto regular = [](int t) { return t != 12 && t != 13 && t != 14 && t != 7; };
++    return gu != 10 && down != 10 && gu != 11 && down != 11 && (rdna23 || (regular(gu) && regular(down)));
++}
++
+ /// The RDNA2 parts that take the int8 kernels by default.  `gcn` is hipDeviceProp_t::gcnArchName (a CUDA card has none: nullptr or "").
+ inline bool gfx_arch_is_gfx103x_i8(const char* gcn) {
+     return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032");
+diff --git a/engine/include/strata/kernels/i8_q2k.hpp b/engine/include/strata/kernels/i8_q2k.hpp
+new file mode 100644
+index 000000000..0eeddddf8
+--- /dev/null
++++ b/engine/include/strata/kernels/i8_q2k.hpp
+@@ -0,0 +1,41 @@
++// Packed Q2_K decode and split activation-sum packing shared by the CUDA/HIP prompt tiles and the host arithmetic test.
++#pragma once
++
++#include <cstdint>
++
++namespace strata::kernels {
++
++// Four 2-bit codes from one of the eight 32-value slices, pre-multiplied by the
++// half's 4-bit unsigned scale (0..15). Each byte is at most 3 * 15 = 45 <= 127,
++// so unsigned multiplication cannot carry across bytes and fits signed int8.
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__
++#endif
++constexpr uint32_t i8_q2k_codes(uint32_t raw, uint32_t scale, int ib) {
++    return ((raw >> (2 * (ib & 3))) & 0x03030303u) * (scale & 0x0Fu);
++}
++
++// Pack two signed 16-value activation sums (each in [-2048, 2032]) into one
++// 32-bit raw shared-memory word using unsigned packing and explicit sign extension.
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__
++#endif
++constexpr uint32_t i8_q2k_pack_sums(int sum0, int sum1) {
++    return (uint32_t) (uint16_t) (int16_t) sum0 | ((uint32_t) (uint16_t) (int16_t) sum1 << 16);
++}
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__
++#endif
++constexpr int i8_q2k_sum0(uint32_t packed) {
++    return (int) (int16_t) (packed & 0xFFFFu);
++}
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__
++#endif
++constexpr int i8_q2k_sum1(uint32_t packed) {
++    return (int) (int16_t) (packed >> 16);
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/i8_q3k.hpp b/engine/include/strata/kernels/i8_q3k.hpp
+new file mode 100644
+index 000000000..d14653425
+--- /dev/null
++++ b/engine/include/strata/kernels/i8_q3k.hpp
+@@ -0,0 +1,28 @@
++// Packed Q3_K decode shared by the CUDA/HIP prompt tiles and the host arithmetic test.
++#pragma once
++
++#include <cstdint>
++
++namespace strata::kernels {
++
++// Four codes from one of the eight 32-value slices. Set the top bit before
++// subtracting the bias so no byte can borrow from its neighbour.
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__
++#endif
++constexpr uint32_t i8_q3k_codes(uint32_t low, uint32_t mask, int ib) {
++    const uint32_t lo = (low >> (2 * (ib & 3))) & 0x03030303u;
++    const uint32_t hi = ((mask >> ib) & 0x01010101u) << 2;
++    return ((lo | hi | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
++}
++
++// Both 16-value scales at once. The low nibbles repeat after four slices,
++// the top two bits after two. Return two biased bytes (subtract 32 on unpack).
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__
++#endif
++constexpr uint32_t i8_q3k_scales(uint32_t low, uint32_t high, int ib) {
++    return ((low >> (4 * (ib >> 2))) & 0x0f0fu) | (((high >> (2 * (ib >> 1))) & 0x0303u) << 4);
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/iq_kernels.hpp b/engine/include/strata/kernels/iq_kernels.hpp
+index e1e4f4913..925fa1a71 100644
+--- a/engine/include/strata/kernels/iq_kernels.hpp
++++ b/engine/include/strata/kernels/iq_kernels.hpp
+@@ -90,9 +90,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
+ /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
+ /// matrix cores the fused prompt kernels can use.  `scratch` as for native_expert_grouped (native_expert_scratch_bytes).
+-/// Covered: gate/up IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S with a down of IQ4_NL / Q2_0 (`native_expert_i8_supported`);
+-/// no NVFP4 tail, no APR Hadamard, no 4-bit slots.  STRATA_EXPERT_I8=1 makes `native_expert_grouped` itself take it for a call of
+-/// 256 entries or more (the prompt chunk of a Qwen3.6 engine without MMQ); STRATA_I8_TM = 2 | 3 | 4 forces the tile.
++/// Both formats must have a tile decoder. No NVFP4 tail, APR Hadamard or 4-bit slots.
++/// STRATA_EXPERT_I8_KQUANTS=1 adds Q3_K and =2 adds both Q3_K and Q2_K in either role in q4_lite at 2048 x 512 (tiles 2-4 only).
++/// Q4_K down still requires its own permission. The prompt switch and group floor are checked separately.
+ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept;
+ /// OWN-I8, the prompt path's question (once per layer, src/prefill/prefill.cpp): do the expert groups of this layer take `native_expert_i8`
+ /// on this device, for groups of about `group_entries` entries (rows of one launch)?  STRATA_EXPERT_I8=1 asks for it on any card, =0 never; unset:
+@@ -134,6 +134,9 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
+ /// no host-to-device copy, so the write does not queue behind other copies in the copy engine (the prompt path's streamed experts).  False: too many bytes, or the launch failed.
+ constexpr size_t kI8PutRecordMax = 512;
+ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream);
++/// E1106 probe entry (see iq_kernels.cu): the down form of the int8 tile kernels as a dense product; Q8_0 only.
++void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
++                          const int32_t* ent_dst, int64_t n_rows, const void* x_img, int32_t* tile_off, float* out, void* stream);
+ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                       void* scratch, float* out, void* stream);
+diff --git a/engine/include/strata/prefill/prefill.hpp b/engine/include/strata/prefill/prefill.hpp
+index b02e9863c..3fd43dcf7 100644
+--- a/engine/include/strata/prefill/prefill.hpp
++++ b/engine/include/strata/prefill/prefill.hpp
+@@ -65,6 +65,21 @@ public:
+     /// `why` (optional): on a decline (false, `err` empty) the reason, a static string.
+     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                   std::string& err, const char** why = nullptr);
++    /// [claude] E1119: draft_kv's allocations made now, for chunks of up to `n` rows: one batch of the largest size such a
++    /// chunk gives runs on zeros in the idle scratch region (every product, upload and conversion draft_kv makes; no K/V
++    /// is written), so the int8 path's activation buffers, the GEMM's conversion buffers and the pinned upload slot have
++    /// their largest size before a read on its own thread calls draft_kv (STRATA_PIPED_CONCURRENT: an allocation or free
++    /// there waits for the device).  Before the read, with nothing of this path in flight.  True: draft_kv will take
++    /// such chunks and allocate nothing; false: it would decline (`why`) or the dry batch failed (`err`).
++    bool reserve_draft_kv(core::MtpDrafter& mtp, int64_t n, std::string& err, const char** why = nullptr);
++    /// [claude] E1123 (STRATA_DP_MTP_PEER=1): draft_kv for a path on ANOTHER card than the drafter's (the DP read's other
++    /// path): the same products on this path's card, GEMMs and idle scratch, from copies of the drafter's ten tensors
++    /// made here once (~20 MiB), `R_rows` on this card; the K and V rows then go to the drafter's card in batches
++    /// (peer copies into a small staging buffer there) and are appended on the drafter's stream.  So the other path's
++    /// chunks no longer run the drafter's own pass on the drafter's card beside that card's chunk in flight.
++    /// Same returns as draft_kv.
++    bool draft_kv_peer(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
++                       std::string& err, const char** why = nullptr);
+     Prefill();
+     ~Prefill();
+     Prefill(const Prefill&) = delete;
+diff --git a/engine/include/strata/program/draft_kv_plan.hpp b/engine/include/strata/program/draft_kv_plan.hpp
+index 0bff531de..6b4dcdea0 100644
+--- a/engine/include/strata/program/draft_kv_plan.hpp
++++ b/engine/include/strata/program/draft_kv_plan.hpp
+@@ -17,6 +17,26 @@ namespace strata::program::draft_kv {
+ /// that is not a number leave it off.
+ inline bool split_env_on(const char* value) { return value != nullptr && std::atoi(value) != 0; }
+ 
++/// [claude] E1117: `STRATA_SPLIT_MTP_BATCH=2`: E-9 only for a read that runs alone (no slot decoding beside it); a read
++/// on the concurrent path (STRATA_PIPED_CONCURRENT) keeps the drafter's own pass, so the variable no longer turns
++/// the concurrent read off.  `1` (and any other number): as before, every read, and no concurrent read.
++inline int split_env_mode(const char* value) { return value != nullptr ? std::atoi(value) : 0; }
++/// Does this value keep the concurrent read off (the batched K/V frees on the read's thread)?  Mode 2 does not.
++/// [claude] E1119: `3`: as 2, and a read on the concurrent path takes E-9 too once its allocations were made before the
++/// read (Prefill::reserve_draft_kv, `reserved`); where they could not be, that read keeps the drafter's own pass.
++inline bool split_env_blocks_concurrent(int mode) { return mode != 0 && mode != 2 && mode != 3; }
++/// Does this chunk try E-9?  `concurrent_read`: the chunk belongs to a read on the concurrent path.
++inline bool split_env_allows(int mode, bool concurrent_read, bool reserved = false) {
++    if (mode == 0) return false;
++    if (!concurrent_read) return true;
++    return mode == 3 ? reserved : mode != 2;
++}
++
++/// [claude] E1120: set by the DP read's wrap (prefill.cpp, STRATA_DP_MTP_ALL) while it calls the drafter's chunk callback
++/// from the OTHER path's thread: E-9 would carve the drafter's stage's scratch region under that stage's chunk in
++/// flight, so such a chunk keeps the drafter's own pass (which does not touch the region).
++inline thread_local bool tls_foreign_path_chunk = false;
++
+ struct Plan {
+     bool try_batched = false;      ///< call Prefill::draft_kv for this chunk
+     const char* why = nullptr;     ///< when `try_batched` is false only because of a missing prerequisite: what is missing
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 5dd0e88ce..1612fb46b 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -22,6 +22,7 @@
+ #include "strata/kernels/native_moe.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+ #include "strata/kernels/native_qsa.hpp"
++#include "strata/kernels/iq_kernels.hpp"
+ #include "strata/kernels/native_rope.hpp"
+ #include "strata/kernels/native_router.hpp"
+ #include "strata/kernels/qsa.hpp"
+@@ -220,6 +221,7 @@ MtpDrafter::~MtpDrafter() {
+     if (cs_) cudaStreamSynchronize(cs_);
+     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
+     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
++    if (wide_.mem) cudaFree(wide_.mem);
+     if (pf_dev_) cudaFree(pf_dev_);
+     if (dense4_) cudaFree(dense4_);
+     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
+@@ -1716,6 +1718,194 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err, bool queued) {
+     return true;
+ }
+ 
++// [claude] E1106 STRATA_MTP_PREFILL_WIDE=<rows> (opt-in; 32..512, a multiple of 8): the prompt pass's K/V for whole groups of that many
++// rows.  The same layer front as record_front(T, row0 < 0) - the same norms, hyper-connection read (in slices of 8), rope and K/V
++// append - but the four Q8_0 projections (fc_embedding, fc_hidden, k_proj, v_proj) run on the int8 tile kernels (native_i8_dense_down:
++// the activations staged once a tile and reused by its weight rows) instead of native_mmvq, whose multi-column kernel reads every
++// column's activations again for every output row (8 columns a pass: 9 x the weight bytes; E1106 probe: 2.0 us a row against 0.39 at
++// 256 rows).  Same quantization grid (Q8_0 weights, 32-value activation blocks at +-127), the activation scale in FP32 instead of
++// FP16 and one float step per 32 values instead of per 8: the K/V differ from the narrow pass at rounding level (probe: rel. rms
++// 2.1e-4 per projection), so drafts can differ; the target tokens do not depend on the drafts.  No graph: a group is ~25 launches.
++// Rows it does not take (before the first whole group it needs: none; the tail short of a group) are left to the narrow pass:
++// *done = the rows from the front this call covered (skipped ones included).  Declines (returns true, *done = 0) for --mtp-q4, a
++// shape the tile kernels do not cover, or when its buffers do not fit.
++bool MtpDrafter::prefill_wide(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, int64_t* done,
++                              std::string& err) {
++    using namespace strata::kernels;
++    *done = 0;
++    static const int want = [] {
++        const char* v = std::getenv("STRATA_MTP_PREFILL_WIDE");
++        int w = v != nullptr ? std::atoi(v) : 0;
++        if (w <= 0) return 0;
++        w = std::max(32, std::min(512, w)) / 8 * 8;
++        return w;
++    }();
++    if (want <= 0 || wide_.off) return true;
++    const ModelGeometry& g = *g_;
++    const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, KVN = NKV * HD;
++    const QsaShapes s = shapes_of(g);
++    int wt[4];
++    const void* wp[4] = {wq("fc_embedding.weight", wt[0]), wq("fc_hidden.weight", wt[1]), wq("self_attn.k_proj.weight", wt[2]),
++                         wq("self_attn.v_proj.weight", wt[3])};
++    const int W = want;
++    if (wide_.w == 0) {
++        const bool shape_ok = N % 128 == 0 && KVN % 128 == 0 && wt[0] == GGML_Q8_0 && wt[1] == GGML_Q8_0 && wt[2] == GGML_Q8_0 &&
++                              wt[3] == GGML_Q8_0 && wp[0] && wp[1] && wp[2] && wp[3];
++        const uint64_t Wu = (uint64_t) W, fl = Wu * N * 4 + Wu * HC * N * 3 + Wu * (uint64_t) g.hc_lr + Wu * HC * 2 + Wu * KVN * 2;
++        const uint64_t ints = Wu + Wu * 4 + Wu * NH + 2 + 2 + 2 + Wu * HC + 4;
++        const uint64_t imgb = Wu * HC * (uint64_t) (N / 32) * 36 + 256;
++        const uint64_t total = fl * 4 + ints * 4 + 64 + imgb + 4096;
++        if (!shape_ok || cudaMalloc((void**) &wide_.mem, (size_t) total) != cudaSuccess) {
++            (void) cudaGetLastError();
++            wide_.mem = nullptr;
++            wide_.off = true;
++            std::fprintf(stderr, "strata mtp: STRATA_MTP_PREFILL_WIDE=%d not taken (%s); the prompt pass stays on the narrow groups\n", W,
++                         shape_ok ? "its buffers do not fit" : "the projections are not Q8_0 at a covered shape");
++            return true;
++        }
++        uint8_t* q = wide_.mem;
++        auto take = [&](uint64_t bytes) { uint8_t* r = q; q += (bytes + 63) & ~63ull; return r; };
++        wide_.gp = (unsigned long long*) take(4 * 8);
++        wide_.emb = (float*) take(Wu * N * 4); wide_.en = (float*) take(Wu * N * 4); wide_.e2 = (float*) take(Wu * N * 4);
++        wide_.mixed = (float*) take(Wu * N * 4);
++        wide_.hn = (float*) take(Wu * HC * N * 4); wide_.h2 = (float*) take(Wu * HC * N * 4); wide_.R = (float*) take(Wu * HC * N * 4);
++        wide_.lo = (float*) take(Wu * (uint64_t) g.hc_lr * 4); wide_.rs = (float*) take(Wu * HC * 4); wide_.inj = (float*) take(Wu * HC * 4);
++        wide_.kc = (float*) take(Wu * KVN * 4); wide_.vc = (float*) take(Wu * KVN * 4);
++        wide_.tok = (int32_t*) take(Wu * 4); wide_.step = (int32_t*) take(Wu * 16); wide_.pos = (int32_t*) take(Wu * NH * 4);
++        wide_.gs_t = (int32_t*) take(8); wide_.gs_th = (int32_t*) take(8); wide_.ng = (int32_t*) take(8); wide_.to = (int32_t*) take(16);
++        wide_.ed = (int32_t*) take(Wu * HC * 4);
++        wide_.img = take(imgb);
++        const unsigned long long gp[4] = {(unsigned long long) (uintptr_t) wp[0], (unsigned long long) (uintptr_t) wp[1],
++                                          (unsigned long long) (uintptr_t) wp[2], (unsigned long long) (uintptr_t) wp[3]};
++        const int32_t gs_t[2] = {0, W}, gs_th[2] = {0, (int32_t) (W * HC)}, one = 1;
++        std::vector<int32_t> ed((size_t) (W * HC));
++        for (size_t i = 0; i < ed.size(); ++i) ed[i] = (int32_t) i;
++        if (cudaMemcpy(wide_.gp, gp, sizeof gp, cudaMemcpyHostToDevice) != cudaSuccess ||
++            cudaMemcpy(wide_.gs_t, gs_t, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
++            cudaMemcpy(wide_.gs_th, gs_th, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
++            cudaMemcpy(wide_.ng, &one, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
++            cudaMemcpy(wide_.ed, ed.data(), ed.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++            err = "mtp prefill (wide): the group tables did not upload";
++            return false;
++        }
++        wide_.w = W;
++        std::fprintf(stderr, "strata mtp: STRATA_MTP_PREFILL_WIDE=%d: the prompt pass builds its K/V in groups of %d rows, the Q8_0 projections on "
++                             "the int8 tile kernels (%.1f MiB of buffers on CUDA%d; drafts are not bit-identical to the narrow pass)\n",
++                     W, W, (double) total / 1048576.0, device_);
++    }
++    // the rows: skip what the window never reaches, then whole groups; the tail is the narrow pass's
++    const int64_t a = std::min<int64_t>(n, std::max<int64_t>(0, first_needed - cell0));
++    const int64_t groups = (n - a) / W;
++    if (groups <= 0) { *done = a >= n ? n : 0; return true; }
++    static const int tm_env = [] { const char* v = std::getenv("STRATA_MTP_PREFILL_WIDE_TM"); return v != nullptr ? std::atoi(v) : 0; }();
++    const int tm_t = tm_env > 0 ? tm_env : (W >= 512 ? 8 : 4), tm_th = tm_env > 0 ? tm_env : (W * HC >= 512 ? 8 : 4);
++    // every group's records, alive until the sync below (a pageable async copy may read them late)
++    const int64_t rows = groups * W, per_row = 1 + 4 + NH;
++    std::vector<int32_t> rec((size_t) (rows * per_row));
++    int32_t* tk = rec.data();
++    int32_t* stp = tk + rows;
++    int32_t* ps = stp + 4 * rows;
++    for (int64_t i = 0; i < rows; ++i) {
++        const int64_t cell = cell0 + a + i;
++        tk[i] = next_tokens[a + i];
++        stp[i * 4 + 0] = (int32_t) cell;
++        stp[i * 4 + 1] = (int32_t) (cell + 1);
++        stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
++        stp[i * 4 + 3] = (int32_t) (cell + 1);
++        for (int64_t h = 0; h < NH; ++h) ps[i * NH + h] = (int32_t) cell;
++    }
++    const WeightRef* we = wt_->find("token_embd.weight");
++    if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
++    const int64_t HCN = HC * N;
++    cudaStream_t cs = cs_;
++    try {
++        for (int64_t gi = 0; gi < groups; ++gi) {
++            const int64_t r0 = gi * W;
++            const float* Rin = R_rows + (size_t) (a + r0) * HCN;
++            if (cudaMemcpyAsync(wide_.tok, tk + r0, (size_t) W * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
++                cudaMemcpyAsync(wide_.step, stp + r0 * 4, (size_t) W * 16, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
++                cudaMemcpyAsync(wide_.pos, ps + r0 * NH, (size_t) (W * NH) * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
++                err = std::string("mtp prefill (wide): ") + cudaGetErrorString(cudaGetLastError());
++                return false;
++            }
++            // ---- the two input branches
++            if (const NativeEmbed* ne = native_embed()) {
++                ne->gather_dev(wide_.tok, W, wide_.emb, cs);
++            } else {
++                const auto* codes = (const uint8_t*) we->data;
++                const auto* scales = (const float*) (codes + we->codes_bytes);
++                const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
++                embedding_gather_dev(codes, scales, offsets, wide_.tok, W, we->ne0, we->code_bits, we->code_bias, we->group_elems,
++                                     (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), wide_.emb, cs);
++            }
++            native_qsa_rms_norm_weighted(wide_.emb, f32("pre_fc_norm_embedding.weight"), wide_.en, (int) N, W, EPS, cs);
++            native_expert_i8_quantize(wide_.en, W, N, wide_.img, cs);
++            native_i8_dense_down(8, N, N, tm_t, wide_.gp + 0, wide_.gs_t, wide_.ng, wide_.ed, W, wide_.img, wide_.to, wide_.e2, cs);
++            if (hnorm_stream_)
++                native_qsa_rms_norm_grouped(Rin, f32("pre_fc_norm_hidden.weight"), wide_.hn, (int) N, (int) HC, (int) (W * HC), EPS, cs);
++            else
++                native_qsa_rms_norm_weighted(Rin, f32("pre_fc_norm_hidden.weight"), wide_.hn, (int) (HC * N), W, EPS, cs);
++            native_expert_i8_quantize(wide_.hn, W * HC, N, wide_.img, cs);
++            native_i8_dense_down(8, N, N, tm_th, wide_.gp + 1, wide_.gs_th, wide_.ng, wide_.ed, W * HC, wide_.img, wide_.to, wide_.h2, cs);
++            add_streams_broadcast(wide_.h2, wide_.e2, wide_.R, N, (int) HC, W, cs);
++            // ---- the attention hyper-connection, in slices of 8 rows (every row's outputs are its own)
++            for (int t0 = 0; t0 < W; t0 += 8) {
++                FusedGrArgs fa[kFusedGrMaxT];
++                const int nt = std::min(8, W - t0);
++                for (int j = 0; j < nt; ++j) {
++                    const int t = t0 + j;
++                    fa[j].R = wide_.R + (size_t) t * HC * N; fa[j].R_out = wide_.R + (size_t) t * HC * N; fa[j].apply = false;
++                    fa[j].w_norm = f32("attn_hyper_connection.hc_norm.weight");
++                    fa[j].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
++                    fa[j].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
++                    fa[j].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
++                    fa[j].eps = EPS; fa[j].lo = wide_.lo + t * g.hc_lr; fa[j].rs = wide_.rs + t * HC;
++                    fa[j].inject_out = wide_.inj + t * HC; fa[j].mixed = wide_.mixed + (size_t) t * N;
++                }
++                (void) fused_gr_read_multi(fa, nt, xn_, cs);
++            }
++            // ---- attention: K/V into the layer's own cache
++            native_expert_i8_quantize(wide_.mixed, W, N, wide_.img, cs);
++            native_i8_dense_down(8, N, KVN, tm_t, wide_.gp + 2, wide_.gs_t, wide_.ng, wide_.ed, W, wide_.img, wide_.to, wide_.kc, cs);
++            native_i8_dense_down(8, N, KVN, tm_t, wide_.gp + 3, wide_.gs_t, wide_.ng, wide_.ed, W, wide_.img, wide_.to, wide_.vc, cs);
++            native_qsa_rms_norm_weighted(wide_.kc, f32("self_attn.k_norm.weight"), wide_.kc, (int) HD, (int) (W * NKV), EPS, cs);
++            for (int t = 0; t < W; ++t) {
++                float* kc = wide_.kc + (size_t) t * KVN;
++                if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), wide_.pos + t * NH, cs);
++                else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, wide_.pos + t * NH, cs);
++            }
++            if (st_.kv_rot) {
++                fwht256_inplace_cuda(wide_.kc, (int64_t) W * NKV, cs);
++                fwht256_inplace_cuda(wide_.vc, (int64_t) W * NKV, cs);
++            }
++            for (int t0 = 0; t0 < W; t0 += 8) {   // (the batched appends were written for a window of up to 8)
++                const int nt = std::min(8, W - t0);
++                const int32_t* step = wide_.step + t0 * 4;
++                const float* kc = wide_.kc + (size_t) t0 * KVN;
++                const float* vc = wide_.vc + (size_t) t0 * KVN;
++                if (st_.kv_q4)
++                    kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, nt, kc, vc, s, cs, &st_.host);
++                else if (st_.kv_int8)
++                    kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kc, vc, (int) KVN, nt, s, cs, &st_.host);
++                else
++                    for (int j = 0; j < nt; ++j)
++                        kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + j * 4, kc + (size_t) j * KVN, vc + (size_t) j * KVN, s, cs, &st_.host);
++            }
++        }
++    } catch (const std::exception& e) {
++        err = std::string("mtp prefill (wide): ") + e.what();
++        return false;
++    }
++    if (cudaStreamSynchronize(cs) != cudaSuccess) {
++        err = std::string("mtp prefill (wide): ") + cudaGetErrorString(cudaGetLastError());
++        return false;
++    }
++    wide_.rows_done += rows;
++    wide_.groups_done += groups;
++    *done = a + rows;
++    return true;
++}
++
+ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
+                          bool sync, bool queued) {
+ #if defined(STRATA_GPU_METAL)
+@@ -1727,6 +1917,14 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
+     const int64_t HCN = g_->hc * g_->n_embd;
+     // cells the window can never reach again need no K/V
+     const int64_t first_needed = this->first_needed();
++    if (!queued && n > 0) {   // [claude] E1106 STRATA_MTP_PREFILL_WIDE: whole wide groups first, the rest below as before
++        int64_t wdone = 0;
++        if (!prefill_wide(R_rows, next_tokens, n, cell0, first_needed, &wdone, err)) return false;
++        if (wdone > 0) {
++            R_rows += (size_t) wdone * HCN; next_tokens += wdone; n -= wdone; cell0 += wdone;
++            if (n <= 0) { ms_prefill += ms_since(t0); return true; }
++        }
++    }
+     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
+     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
+     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
+diff --git a/engine/src/kernels/cuda/i8_expert.cuh b/engine/src/kernels/cuda/i8_expert.cuh
+index ba7e87fc7..3eb8e49ee 100644
+--- a/engine/src/kernels/cuda/i8_expert.cuh
++++ b/engine/src/kernels/cuda/i8_expert.cuh
+@@ -50,25 +50,35 @@ constexpr int I8_NT = 256;
+ // 32-value blocks with one scale (the 5th bit of Q5_0 comes from the 32-bit qh word; 16 is subtracted per byte).
+ __host__ __device__ constexpr int i8_block_bytes(int t) {
+     return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 21 ? 110 : t == 20 ? 18 : t == 42 ? 18 : t == 23 ? 136 : t == 29 ? 56 : t == 6 ? 22 : t == 8 ? 34 :
+-           t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : 0;
++           t == 10 ? 84 : t == 11 ? 110 : t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : 0;
+ }
+ __host__ __device__ constexpr int i8_block_vals(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : 256; }
+ __host__ __device__ constexpr int i8_grid_words(int t) { return t == 16 ? 512 : t == 17 ? 1024 : t == 22 ? 2048 : t == 18 ? 256 : t == 21 ? 512 : t == 29 ? 2048 : 4; }
+-__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 14; }
+-__host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7; }
++__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 11 || t == 14; }
++__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 7); }   // (this tree; Q2_K / Q3_K have no tile 8, as upstream #9914 / #9921)
++__host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 10; }
++// E1104 (compile-time research switch, default 0 = the code as it was): the integer sub-block scale of the single-scale formats IQ4_XS / Q4_K goes into the
++// row's float scale at decode (base * scale, once per (row, sub-block)), so the dot loop converts the plain integer sum - one integer multiply less per
++// (row, entry, sub-block); IQ4_XS's was the full 32-bit v_mul_lo_u32.  |sum| <= 32 x 127 x 127 < 2^24: the conversion is exact; the output differs from the
++// default by FP32 rounding of (base * scale) only (not bit-identical).
++#ifndef STRATA_I8_FOLD
++#define STRATA_I8_FOLD 0
++#endif
++__host__ __device__ constexpr bool i8_fold_type(int t) { return STRATA_I8_FOLD != 0 && (t == 23 || t == 12); }
+ __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   // scale -32..31: |sum x scale| can pass 2^23, plain 32-bit multiply
+ __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
+-__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
+-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14; }   // (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
++__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8 || t == 10 || t == 11; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
++__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 10 || t == 11; }   // + the i-quant downs (upstream #8738); (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
+ // Third wave: the K-quants Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q5_1 (7) as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
+ // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
+-// the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q6_K has two int8 scales per 32
+-// values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
+-__host__ __device__ constexpr bool i8_min_type(int t) { return t == 12 || t == 13 || t == 7; }
+-__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 12 || t == 13 || t == 14 || t == 7); }
++// the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q2_K (10) reuses that shared
++// word to pack two signed 16-value activation sums (int16x2).  Q6_K has two int8 scales per 32 values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
++// E1102 (upstream 066ec78ce, there under STRATA_RDNA23): the K-quants and Q5_1 that have a tile-8 load (i8_load_bp); opt-in here, STRATA_I8_KQ_TILE8=1
++__host__ __device__ constexpr bool i8_tile8_kq_type(int t) { return t == 12 || t == 13 || t == 14 || t == 7; }
++__host__ __device__ constexpr bool i8_min_type(int t) { return t == 10 || t == 12 || t == 13 || t == 7; }
+ // raw words one thread loads for a sub-block, and the packed words the decode reads (Q8_0: the 8 code words and the scale)
+-template <int T> constexpr int I8NR = T == 8 ? 9 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
+-template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 12 ? 10 : T == 13 || T == 14 ? 18 : 5;
++template <int T> constexpr int I8NR = T == 8 ? 9 : T == 10 ? 10 : T == 11 ? 19 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
++template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 10 || T == 12 ? 10 : T == 11 || T == 13 || T == 14 ? 18 : 5;
+ 
+ // Weight bytes are read through a GLOBAL address-space pointer on HIP: a flat load also counts in lgkmcnt, so every LDS wait of the dot loop then waited
+ // for the prefetch that was meant to overlap it (iteration 2 compiled to flat_load + an immediate s_waitcnt vmcnt(0) before the first dot).
+@@ -176,6 +186,23 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
+ #pragma unroll
+             for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(b + 16 + 4 * k);
+         }
++    } else if constexpr (T == 10) {   // Q2_K (84 bytes: 16 scale/min bytes, 64 low-code bytes, half d, half dmin): 4-byte aligned super-blocks
++        const uint32_t ib = 4 * par + (of.o1 - of.o0);
++        I8P b = blob + bi * 84 + of.o0;
++        I8P q = b + 16 + 32 * par;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
++        r[8] = i8_ld16(b + 2 * ib);
++        r[9] = i8_ldw(b + 80);
++    } else if constexpr (T == 11) {   // Q3_K: odd 110-byte blocks are only 2-byte aligned
++        const uint32_t ib = 4 * par + (of.o1 - of.o0);
++        I8P b = blob + bi * 110 + of.o0;
++        I8P q = b + 32 + 32 * par;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(q + 4 * k); r[8 + k] = i8_ld32(b + 4 * k); }
++        r[16] = i8_ld16(b + 96 + 2 * (ib & 3));
++        r[17] = i8_ld16(b + 104 + 2 * (ib & 1));
++        r[18] = i8_ld16(b + 108);
+     } else if constexpr (T == 14) {   // Q6_K (210 bytes, 2-byte aligned: ql 128, qh 64, 16 int8 scales, d): sub-block ib = 4 h + k of the 256 values (h half, k quarter)
+         const uint32_t ib = 4 * par + (of.o1 - of.o0), h = ib >> 2, k4 = ib & 3;
+         I8P b = blob + bi * 210 + of.o0;
+@@ -249,10 +276,18 @@ __device__ __forceinline__ void i8_pack(const uint32_t (&r)[I8NR<T>], int ib, ui
+             for (int k = 0; k < 8; ++k) w[8 + k] = r[12 + k];
+             w[16] = r[8]; w[17] = sc | (m << 8);
+         }
+-    } else if constexpr (T == 14) {
++    } else if constexpr (T == 10) {
++#pragma unroll
++        for (int k = 0; k < 10; ++k) w[k] = r[k];
++    } else if constexpr (T == 11 || T == 14) {
+ #pragma unroll
+         for (int k = 0; k < 16; ++k) w[k] = r[k];
+-        w[16] = r[16]; w[17] = r[17];
++        if constexpr (T == 11) {
++            w[16] = i8_q3k_scales(r[16], r[17], ib);
++            w[17] = r[18];
++        } else {
++            w[16] = r[16]; w[17] = r[17];
++        }
+     } else if constexpr (T == 7) {
+ #pragma unroll
+         for (int k = 0; k < 6; ++k) w[k] = r[k];
+@@ -326,6 +361,22 @@ __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const u
+         m0 = m1 = (int) (w[D + 1] & 255u);
+         base = i8_half(w[D]);
+         if (minv) *minv = -i8_half(w[D] >> 16) * (float) (w[D + 1] >> 8);
++    } else if constexpr (T == 10) {   // Q2_K: pre-multiply 2-bit codes by 4-bit half scales (<= 45, fits int8); m0/m1 hold 4-bit half minima, minv holds -dmin
++        const uint32_t sc0 = w[8] & 255u, sc1 = (w[8] >> 8) & 255u;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) q[k] = i8_q2k_codes(w[k], sc0, ib);
++#pragma unroll
++        for (int k = 4; k < 8; ++k) q[k] = i8_q2k_codes(w[k], sc1, ib);
++        m0 = (int) (sc0 >> 4);
++        m1 = (int) (sc1 >> 4);
++        base = i8_half(w[9]);
++        if (minv) *minv = -i8_half(w[9] >> 16);
++    } else if constexpr (T == 11) {   // Q3_K: two signed scales, no minimum
++#pragma unroll
++        for (int k = 0; k < 8; ++k) q[k] = i8_q3k_codes(w[k], w[8 + k], ib);
++        m0 = (int) (w[16] & 255u) - 32;
++        m1 = (int) (w[16] >> 8) - 32;
++        base = i8_half(w[17]);
+     } else if constexpr (T == 14) {   // Q6_K: (4 low bits | 2 high bits << 4) - 32; sub-block ib = 4 h + k: the low bits are the nibble (k >> 1), the high bits are bits 2 k of qh
+         const int k4 = ib & 3;
+ #pragma unroll
+@@ -483,7 +534,7 @@ static_assert(I8Smem<16, 2>::bytes <= I8_SMEM_48K && I8Smem<17, 2>::bytes <= I8_
+               I8Smem<21, 2>::bytes <= I8_SMEM_48K && I8Smem<22, 2>::bytes <= I8_SMEM_48K && I8Smem<23, 2>::bytes <= I8_SMEM_48K &&
+               I8Smem<29, 2>::bytes <= I8_SMEM_48K && I8Smem<20, 2>::bytes <= I8_SMEM_48K && I8Smem<42, 2>::bytes <= I8_SMEM_48K &&
+               I8Smem<6, 2>::bytes <= I8_SMEM_48K && I8Smem<8, 2>::bytes <= I8_SMEM_48K && I8Smem<12, 2>::bytes <= I8_SMEM_48K && I8Smem<13, 2>::bytes <= I8_SMEM_48K &&
+-              I8Smem<14, 2>::bytes <= I8_SMEM_48K && I8Smem<7, 2>::bytes <= I8_SMEM_48K,
++              I8Smem<10, 2>::bytes <= I8_SMEM_48K && I8Smem<11, 2>::bytes <= I8_SMEM_48K && I8Smem<14, 2>::bytes <= I8_SMEM_48K && I8Smem<7, 2>::bytes <= I8_SMEM_48K,
+               "the TM 2 tile of a covered format must fit 48 KB of shared memory per block");
+ 
+ __global__ void __launch_bounds__(256) i8_tiles_kernel(const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups, int bm,
+@@ -529,7 +580,7 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
+         s0 = ggml_cuda_dp4a((int) w[1].y, (int) a1.y, s0);
+         s0 = ggml_cuda_dp4a((int) w[1].z, (int) a1.z, s0);
+         s0 = ggml_cuda_dp4a((int) w[1].w, (int) a1.w, s0);
+-        if constexpr (i8_unit_scale(T)) return s0;
++        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) return s0;
+         else if constexpr (i8_wide_scale(T)) return s0 * (int) rc.x;
+         else return __mul24(s0, (int) rc.x);
+     }
+@@ -633,6 +684,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
+         const int ibs = (st * 4 + wp) & 7;
+         i8_pack<T>(r, ibs, w);   // (ib of a 256-value super-block; the K-quants and IQ3_S read it)
+         i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
++        if constexpr (i8_fold_type(T)) base *= (float) m0;
+         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8_LD + wp * 8);
+         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+@@ -651,7 +703,15 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
+             d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
+             d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
+             s_ad[b * SM::SZ_D + tid] = __uint_as_float(ar[0]);
+-            if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply)
++            if constexpr (T == 10) {   // Q2_K: two independent 16-value signed activation sums packed as int16x2 in one raw 32-bit word
++                int sum0 = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
++#pragma unroll
++                for (int k = 2; k < 5; ++k) sum0 = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum0);
++                int sum1 = ggml_cuda_dp4a((int) ar[5], 0x01010101, 0);
++#pragma unroll
++                for (int k = 6; k < 9; ++k) sum1 = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum1);
++                ((uint32_t*) s_as)[b * SM::SZ_D + tid] = i8_q2k_pack_sums(sum0, sum1);
++            } else if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply)
+                 int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
+ #pragma unroll
+                 for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
+@@ -706,11 +766,22 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
+                     const float ax = Db[arow * 4 + blk];
+                     const uint4 a0 = *(const uint4*) (Ab + arow * I8_LD + blk * 8);
+                     const uint4 a1 = *(const uint4*) (Ab + arow * I8_LD + blk * 8 + 4);
++                    int q2_sum0 = 0, q2_sum1 = 0;
++                    if constexpr (T == 10) {
++                        const uint32_t ps = ((const uint32_t*) Sb)[arow * 4 + blk];
++                        q2_sum0 = i8_q2k_sum0(ps);
++                        q2_sum1 = i8_q2k_sum1(ps);
++                    }
+ #pragma unroll
+                     for (int i = 0; i < 2; ++i) {
+                         const int t = i8_row_t<T>(wv[i], rc[i], a0, a1);
+                         acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
+-                        if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
++                        if constexpr (T == 10) {
++                            const int msum = (int) rc[i].x * q2_sum0 + (int) rc[i].y * q2_sum1;
++                            acc[j][i] = fmaf((float) msum, __uint_as_float(rc[i].w) * ax, acc[j][i]);
++                        } else if constexpr (i8_min_type(T)) {
++                            acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
++                        }
+                     }
+                 }
+             }
+@@ -732,6 +803,12 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
+                 const float ax = Db[arow * 4 + blk];
+                 const uint4 a0 = *(const uint4*) (Ab + arow * I8_LD + blk * 8);
+                 const uint4 a1 = *(const uint4*) (Ab + arow * I8_LD + blk * 8 + 4);
++                int q2_sum0 = 0, q2_sum1 = 0;
++                if constexpr (T == 10) {
++                    const uint32_t ps = ((const uint32_t*) Sb)[arow * 4 + blk];
++                    q2_sum0 = i8_q2k_sum0(ps);
++                    q2_sum1 = i8_q2k_sum1(ps);
++                }
+ #pragma unroll
+                 for (int i = 0; i < 4; ++i) {
+                     int s0 = i8_dot0((int) wv[i][0].x, (int) a0.x);
+@@ -750,12 +827,17 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
+                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
+                         s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
+                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
+-                        if constexpr (i8_unit_scale(T)) t = s0;
++                        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) t = s0;
+                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
+                         else t = __mul24(s0, (int) rc[i].x);
+                     }
+                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
+-                    if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
++                    if constexpr (T == 10) {
++                        const int msum = (int) rc[i].x * q2_sum0 + (int) rc[i].y * q2_sum1;
++                        acc[j][i] = fmaf((float) msum, __uint_as_float(rc[i].w) * ax, acc[j][i]);
++                    } else if constexpr (i8_min_type(T)) {
++                        acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[arow * 4 + blk], acc[j][i]);
++                    }
+                 }
+             }
+         }
+@@ -867,14 +949,33 @@ struct I8BSmem {
+     static constexpr int ROWS = (V & 2) ? 64 : 128;
+     static constexpr int NB = (V & 8) ? 1 : 2;   // stage buffers (S6-C V & 8: one)
+     static constexpr int SZ_W = ROWS * I8B_LD, SZ_A = (V & 1) ? 0 : 128 * I8B_LD, SZ_R = 2 * ROWS * 4, SZ_D = (V & 1) ? 0 : 2 * 128;
+-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_src = o_d + NB * SZ_D,
++    static constexpr int SZ_S = i8_min_type(T) ? 2 * 128 : 0;   // E1102: the activation sums of the minimum formats (V 0 only: they have no variant)
++    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_s = o_d + NB * SZ_D, o_src = o_s + NB * SZ_S,
+                          total = (o_src + I8B_BM + 3) / 4 * 4;
+     static constexpr size_t bytes = (size_t) total * 4;
+ };
+ // the raw pieces of sub-block `ib` of the block at bp (one load per piece, see i8_load for the stage-uniform form used by the other tiles)
+ template <int T>
+ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>]) {
+-    if constexpr (T == 23) {
++    if constexpr (T == 12 || T == 13) {   // E1102 (upstream 066ec78ce): as i8_load's Q4_K / Q5_K pieces
++        constexpr uint32_t QS = T == 12 ? 16 : 48;
++        I8P q = bp + QS + 32 * ((uint32_t) ib >> 1);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
++        r[8] = i8_ldw(bp); r[9] = i8_ldw(bp + 4); r[10] = i8_ldw(bp + 8); r[11] = i8_ldw(bp + 12);
++        if constexpr (T == 13) {
++#pragma unroll
++            for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(bp + 16 + 4 * k);
++        }
++    } else if constexpr (T == 14) {
++        const uint32_t h = (uint32_t) ib >> 2, k4 = (uint32_t) ib & 3u;
++        I8P ql = bp + 64 * h + 32 * (k4 & 1u), qh = bp + 128 + 32 * h;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(ql + 4 * k); r[8 + k] = i8_ld32(qh + 4 * k); }
++        r[16] = i8_ld16(bp + 192 + 2 * ib); r[17] = i8_ld16(bp + 208);
++    } else if constexpr (T == 7) {
++        r[0] = i8_ldw(bp + 8); r[1] = i8_ldw(bp + 12); r[2] = i8_ldw(bp + 16); r[3] = i8_ldw(bp + 20); r[4] = i8_ldw(bp + 4); r[5] = i8_ldw(bp);
++    } else if constexpr (T == 23) {
+         r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
+         r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
+     } else if constexpr (T == 29) {
+@@ -920,6 +1021,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+     uint32_t* const s_a = smem + SM::o_a;
+     uint32_t* const s_r = smem + SM::o_r;
+     float* const s_ad = (float*) (smem + SM::o_d);
++    float* const s_as = (float*) (smem + SM::o_s);   // E1102: the minimum formats' d_x * sum of the block's 32 codes
+     int* const s_src = (int*) (smem + SM::o_src);
+ 
+     const int ng = *n_groups;
+@@ -995,13 +1097,15 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+         if (!w_thr) return;
+         uint32_t q[8], w[I8NW<T>];
+         int m0, m1;
+-        float base;
+-        i8_pack<T>(r, (2 * st + wp) & 7, w);
+-        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base);
++        float base, minv = 0.0f;
++        const int ibs = (2 * st + wp) & 7;
++        i8_pack<T>(r, ibs, w);
++        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
++        if constexpr (i8_fold_type(T)) base *= (float) m0;
+         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8B_LD + wp * 8);
+         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+-        *(uint4*) (s_r + b * SM::SZ_R + (wp * ROWS + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
++        *(uint4*) (s_r + b * SM::SZ_R + (wp * ROWS + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), __float_as_uint(minv));
+     };
+     auto load_a = [&](int st, uint32_t (&ar)[9]) {
+         if constexpr (YS) return;
+@@ -1015,6 +1119,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+         d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
+         d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
+         s_ad[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]);
++        if constexpr (i8_min_type(T)) {
++            int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
++#pragma unroll
++            for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
++            s_as[b * SM::SZ_S + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
++        }
+     };
+ 
+     float acc[16][NRW];
+@@ -1047,6 +1157,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+         const uint32_t* const Ab = s_a + b * SM::SZ_A;
+         const uint32_t* const Rb = s_r + b * SM::SZ_R;
+         const float* const Db = s_ad + b * SM::SZ_D;
++        const float* const Sb = s_as + b * SM::SZ_S;   // (the minimum formats only)
+         auto blk_body = [&](int blk) __attribute__((always_inline)) {
+             uint4 rc[NRW], wv[NRW][2];
+ #pragma unroll
+@@ -1090,11 +1201,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
+                         s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
+                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
+-                        if constexpr (i8_unit_scale(T)) t = s0;
++                        if constexpr (i8_unit_scale(T) || i8_fold_type(T)) t = s0;
+                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
+                         else t = __mul24(s0, (int) rc[i].x);
+                     }
+                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
++                    if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[blk * 128 + e], acc[j][i]);
+                 }
+             }}
+         };
+@@ -1275,9 +1387,10 @@ size_t i8_sm(int tm, bool gg = false) {
+ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
+     const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :
+                      gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
+-                     gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
++                     gu == 10 ? i8_sm<10>(tm, gg) : gu == 11 ? i8_sm<11>(tm, gg) : gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
+     const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+-                     dt == 14 ? i8_sm<14>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : i8_sm<42>(tm, gg);
++                     dt == 14 ? i8_sm<14>(tm, gg) : dt == 10 ? i8_sm<10>(tm, gg) : dt == 11 ? i8_sm<11>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 16 ? i8_sm<16>(tm, gg) : dt == 17 ? i8_sm<17>(tm, gg) : dt == 18 ? i8_sm<18>(tm, gg) :
++                     dt == 21 ? i8_sm<21>(tm, gg) : dt == 22 ? i8_sm<22>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : i8_sm<42>(tm, gg);   // (the i-quant downs, #8738)
+     return a > b ? a : b;
+ }
+ int i8_env_int(const char* name, int dflt);
+@@ -1328,7 +1441,7 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
+         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
+     }
+ #endif
+-    if constexpr (i8_tile8_type(T)) {
++    if constexpr (i8_tile8_type(T) || i8_tile8_kq_type(T)) {   // (a K-quant gets tile 8 only from native_expert_i8's STRATA_I8_KQ_TILE8 pick)
+         if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
+     }
+     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);
+diff --git a/engine/src/kernels/cuda/i8h_volta.cuh b/engine/src/kernels/cuda/i8h_volta.cuh
+index 312f218b3..a002471b1 100644
+--- a/engine/src/kernels/cuda/i8h_volta.cuh
++++ b/engine/src/kernels/cuda/i8h_volta.cuh
+@@ -24,8 +24,8 @@
+ constexpr int I8H_BM = 64;            // entries of a tile
+ constexpr int I8H_LDH = 136;          // halves per shared row: 128 + 8 (bank spread)
+ constexpr int I8H_RS = 16;            // words per row of the scale records: 4 sub-blocks x {m0, m1, base, 0}
+-// formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
+-__host__ __device__ constexpr bool i8h_type(int t) { return !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
++// formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q2_K / Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
++__host__ __device__ constexpr bool i8h_type(int t) { return t != 10 && t != 11 && !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
+ 
+ template <int T>
+ struct I8HSmem {
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 997a1b348..2cfc8cce6 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -12,6 +12,8 @@
+ #include "strata/core/dispatch_stats.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/kernels/i8_expert_rule.hpp"
++#include "strata/kernels/i8_q2k.hpp"
++#include "strata/kernels/i8_q3k.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+ #include "s26_tsum.cuh"
+@@ -585,6 +587,73 @@ __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq,
+     const float d8_0 = __half2float(bq8_0->d), d8_1 = __low2float(bq8_1->ds);
+     return d8_0 * d8_1 * ((float) sumi);
+ }
++// Warp-uniform fast 32-bit load when 4B-aligned, 2B-safe fallback on 2-byte-shifted mixed blobs.
++__device__ __forceinline__ int ld_i32_b2_or_b4(const void* p, int i) {
++    return (((uintptr_t) p & 3u) == 0u) ? get_int_b4(p, i) : get_int_b2(p, i);
++}
++// Q2_K (ggml type 10, 84 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 4-bit scale & min).
++__device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
++                                                   const int& kbx, const int& iqs) {
++    const block_q2_K* b = (const block_q2_K*) vbq + kbx;
++    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
++    const uint8_t* q = b->qs + 32 * n;
++    const int* u = (const int*) bq8_1[iqs].qs;
++    int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int q0 = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
++        const int q1 = (ld_i32_b2_or_b4(q, k + 4) >> shift) & 0x03030303;
++        sumi0 = ggml_cuda_dp4a(q0, u[k], sumi0);
++        sumu0 = ggml_cuda_dp4a(0x01010101, u[k], sumu0);
++        sumi1 = ggml_cuda_dp4a(q1, u[k + 4], sumi1);
++        sumu1 = ggml_cuda_dp4a(0x01010101, u[k + 4], sumu1);
++    }
++    const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
++    const int sumi = sumi0 * (int) (sc0 & 0x0F) + sumi1 * (int) (sc1 & 0x0F);
++    const int sumu = sumu0 * (int) (sc0 >> 4) + sumu1 * (int) (sc1 >> 4);
++    const float2 dm = __half22float2(b->dm);
++    const float d8 = __low2float(bq8_1[iqs].ds);
++    return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
++}
++// Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
++__device__ __forceinline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
++    const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
++                   is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
++                   is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
++                             ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
++    return us - 32;
++}
++__device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
++                                                   const int& kbx, const int& iqs) {
++    const block_q3_K* b = (const block_q3_K*) vbq + kbx;
++    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
++    const uint8_t* q = b->qs + 32 * n;
++    const int* u = (const int*) bq8_1[iqs].qs;
++    int sumi0 = 0, sumi1 = 0;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
++        const uint32_t hm0 = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
++        const int w0 = __vsub4((int) (ql0 | (hm0 << 2)), 0x04040404);
++        sumi0 = ggml_cuda_dp4a(w0, u[k], sumi0);
++        const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
++        const uint32_t hm1 = ((uint32_t) get_int_b2(b->hmask, k + 4) >> iqs) & 0x01010101u;
++        const int w1 = __vsub4((int) (ql1 | (hm1 << 2)), 0x04040404);
++        sumi1 = ggml_cuda_dp4a(w1, u[k + 4], sumi1);
++    }
++    const int s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
++    const int s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
++    return __half2float(b->d) * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * s0 + sumi1 * s1);
++}
++// Unaligned-safe FP32 load for NVFP4 expert tail scales {s_gate, s_up, s_down, 0} on mixed (gu_type, d_type) blobs.
++__device__ __forceinline__ float ld_f32_u(const uint8_t* p) {
++    if (((uintptr_t) p & 3u) == 0u) return *(const float*) p;
++    const uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
++    return __uint_as_float(v);
++}
++__device__ __forceinline__ float ld_tail_f32(const uint8_t* blob, size_t tail_off, int idx) {
++    return ld_f32_u(blob + tail_off + (size_t) idx * 4u);
++}
+ // NVFP4 (ModelOpt): 64 values = 4 sub-blocks of 16, one UE4M3 scale each, E2M1 codes split-half like Q4_0.
+ // kvalues_fp4 holds the E2M1 values doubled (0, 1, 2, 3, 4, 6, 8, 12), so the scale is halved here - exactly
+ // ggml's ggml_cuda_ue4m3_to_fp32, decoded in software so the GPU and ggml-cpu agree bit for bit (NaN -> 0).
+@@ -815,6 +884,10 @@ template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
+ template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
++template<> struct Fmt<10> { static constexpr int qk = 256, ipb = 8, step = 1;
++    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
++template<> struct Fmt<11> { static constexpr int qk = 256, ipb = 8, step = 1;
++    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q3_K_q8_1(v, y, kbx, iqs); } };
+ template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_K, step = VDR_Q4_K;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_K_q8_1(v, y, kbx, iqs); } };
+ template<> struct Fmt<13> { static constexpr int qk = 256, ipb = QI5_K / VDR_Q5_K, step = VDR_Q5_K;
+@@ -849,18 +922,18 @@ STRATA_TQP_FMT(149)
+ // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
+ // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
+ #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
++#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+ #else
+-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
++#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+ #endif
+ // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
+-// Q4_K as well: heretic's down experts are Q4_K; without 12 here d_qk(12)=0 and STRATA_DOWN reaches its exit(1)
++// Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
+ #ifdef STRATA_Q6K_EXPERTS
+-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+ #else
+-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+ #endif
+-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
++#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+ 
+@@ -1523,6 +1596,105 @@ template<> inline constexpr bool kSplit<8> = true;
+ template<> struct Split<12> : SplitK<12> {};
+ template<> struct Split<13> : SplitK<13> {};
+ template<> struct Split<8> : SplitK<8> {};
++template<> inline constexpr bool kSplit<10> = true;
++template<> struct Split<10> {   // Q2_K: exact same operations & order as vec_dot_q2_K_q8_1
++    struct W { int q[8]; int s0, s1, m0, m1; half2 dm; };
++    template<bool STAGE_GRID = false>
++    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
++        const block_q2_K* b = (const block_q2_K*) vbq + kbx;
++        const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
++        const uint8_t* q = b->qs + 32 * n;
++        W r;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) r.q[k] = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
++        const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
++        r.s0 = (int) (sc0 & 0x0F); r.m0 = (int) (sc0 >> 4);
++        r.s1 = (int) (sc1 & 0x0F); r.m1 = (int) (sc1 >> 4);
++        r.dm = b->dm;
++        return r;
++    }
++    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
++        const int* u = (const int*) bq8_1[iqs].qs;
++        int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            sumi0 = ggml_cuda_dp4a(r.q[k], u[k], sumi0);
++            sumu0 = ggml_cuda_dp4a(0x01010101, u[k], sumu0);
++            sumi1 = ggml_cuda_dp4a(r.q[k + 4], u[k + 4], sumi1);
++            sumu1 = ggml_cuda_dp4a(0x01010101, u[k + 4], sumu1);
++        }
++        const int sumi = sumi0 * r.s0 + sumi1 * r.s1;
++        const int sumu = sumu0 * r.m0 + sumu1 * r.m1;
++        const float2 dm = __half22float2(r.dm);
++        const float d8 = __low2float(bq8_1[iqs].ds);
++        return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
++    }
++};
++template<> inline constexpr bool kSplit<11> = true;
++template<> struct Split<11> {   // Q3_K: exact same operations & order as vec_dot_q3_K_q8_1
++    struct W { int w[8]; int s0, s1; float d; };
++    template<bool STAGE_GRID = false>
++    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
++        const block_q3_K* b = (const block_q3_K*) vbq + kbx;
++        const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
++        const uint8_t* q = b->qs + 32 * n;
++        W r;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            const uint32_t ql = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
++            const uint32_t hm = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
++            r.w[k] = __vsub4((int) (ql | (hm << 2)), 0x04040404);
++        }
++        r.s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
++        r.s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
++        r.d = __half2float(b->d);
++        return r;
++    }
++    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
++        const int* u = (const int*) bq8_1[iqs].qs;
++        int sumi0 = 0, sumi1 = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            sumi0 = ggml_cuda_dp4a(r.w[k], u[k], sumi0);
++            sumi1 = ggml_cuda_dp4a(r.w[k + 4], u[k + 4], sumi1);
++        }
++        return r.d * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * r.s0 + sumi1 * r.s1);
++    }
++};
++template<> inline constexpr bool kSplit<14> = true;
++template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_dot_q6_K_q8_1
++    struct W { int vi[QR6_K]; int sc[QR6_K]; float d; };
++    template<bool STAGE_GRID = false>
++    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
++        const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
++        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
++        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
++        const int vl = get_int_b2(bq6_K->ql, iqs);
++        const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
++        const int8_t* scales = bq6_K->scales + scale_offset;
++        W r;
++#pragma unroll
++        for (int i = 0; i < QR6_K; ++i) {
++            r.sc[i] = scales[4 * i];
++            const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
++            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
++            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
++        }
++        r.d = __half2float(bq6_K->d);
++        return r;
++    }
++    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
++        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
++        float sumf = 0.0f;
++#pragma unroll
++        for (int i = 0; i < QR6_K; ++i) {
++            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
++            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
++            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
++        }
++        return r.d * sumf;
++    }
++};
+ template<> inline constexpr bool kSplit<40> = true;
+ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call
+     struct W { int2 v0[2], v1[2]; float sc[2]; };
+@@ -3136,6 +3308,23 @@ __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+         y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
+     }
+ }
++// Q2_K (ggml type 10, 84 B / 256 values): 32 threads, each writes 8 values (n in 0..1, il in 0..15, j in 0..3).
++template<typename dst_t>
++__device__ void dq_q2_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
++    const block_q2_K* x = (const block_q2_K*) vx + ibs;
++    const float d = __low2float(x->dm), dmin = __high2float(x->dm);
++    const int n = tid >> 4, il = tid & 15;
++    const uint8_t* q = x->qs + 32 * n;
++    for (int j = 0; j < 4; ++j) {
++        const int shift = 2 * j;
++        const uint8_t sc0 = x->scales[8 * n + 2 * j + 0];
++        const uint8_t sc1 = x->scales[8 * n + 2 * j + 1];
++        const float dl0 = d * (sc0 & 0xF), ml0 = dmin * (sc0 >> 4);
++        const float dl1 = d * (sc1 & 0xF), ml1 = dmin * (sc1 >> 4);
++        yy[128 * n + 32 * j + il + 0]  = cvt<dst_t>(dl0 * (float) ((q[il + 0]  >> shift) & 3) - ml0);
++        yy[128 * n + 32 * j + il + 16] = cvt<dst_t>(dl1 * (float) ((q[il + 16] >> shift) & 3) - ml1);
++    }
++}
+ // Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
+ template<typename dst_t>
+ __device__ void dq_q3_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+@@ -3412,6 +3601,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
+         case 22: dq_iq2_s(vx, ibs, y, tid); break;
+         case 29: dq_iq1_m(vx, ibs, y, tid); break;
+         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
++        case 10: dq_q2_k(vx, ibs, y, tid); break;
+         case 11: dq_q3_k(vx, ibs, y, tid); break;
+         case 42: dq_q2_0(vx, ibs, y, tid); break;
+         case 12: dq_q4_k(vx, ibs, y, tid); break;
+@@ -3469,7 +3659,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
+ 
+ // the types dq_dispatch dequantizes
+ bool is_iq(int t) {
+-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
++    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
+ #ifdef STRATA_Q6K_EXPERTS
+            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+ #else
+@@ -5441,6 +5631,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
+         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
+         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
+         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
++        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
+         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
+         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
+         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
+@@ -6534,8 +6725,11 @@ bool i8_q4k_down_on() {
+     return on;
+ }
+ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
++    // Q3_K (upstream #9914, opt-in): STRATA_EXPERT_I8_KQUANTS; unset keeps the FP16 path for these layers
++    if ((L.gu_type == 11 || L.d_type == 11) && !strata::kernels::i8_q3k_enabled(std::getenv("STRATA_EXPERT_I8_KQUANTS"), L.n_embd, L.n_ff)) return false;
++    if ((L.gu_type == 10 || L.d_type == 10) && !strata::kernels::i8_q2k_enabled(std::getenv("STRATA_EXPERT_I8_KQUANTS"), L.n_embd, L.n_ff)) return false;   // Q2_K (#9921): =2
+     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || i8_q4k_down_on()) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+-           L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
++           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
+ }
+ 
+@@ -6597,7 +6791,18 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+ #endif
+     if (tm == 5 && !h_ok) tm = 4;
+-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
++    // E1102 (upstream 066ec78ce's rdna23_t8, here its own opt-in): STRATA_I8_KQ_TILE8=1 lets Q4_K / Q5_K / Q6_K / Q5_1 take tile 8 too (default: tile 4, as before)
++    static const bool kq8 = i8_env_int("STRATA_I8_KQ_TILE8", 0) != 0;
++    if constexpr (i8_fold_type(23)) {
++        static bool said_fold = false;
++        if (!said_fold) { said_fold = true; std::fprintf(stderr, "native_expert_i8: built with STRATA_I8_FOLD: IQ4_XS / Q4_K sub-block scales are folded into the float base (not bit-identical to a build without it)\n"); }
++    }
++    const auto t8_ok = [&](int t) { return i8_tile8_type(t) || (kq8 && i8_tile8_kq_type(t)); };
++    if (kq8 && tm >= 8 && b_ok && t8_ok((int) L.gu_type) && t8_ok((int) L.d_type) && !(i8_tile8_type((int) L.gu_type) && i8_tile8_type((int) L.d_type))) {
++        static bool said = false;
++        if (!said) { said = true; std::fprintf(stderr, "native_expert_i8: STRATA_I8_KQ_TILE8=1: K-quant layers (first: gate/up type %d, down type %d) take tile 8\n", (int) L.gu_type, (int) L.d_type); }
++    }
++    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && t8_ok((int) L.gu_type) && t8_ok((int) L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
+     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
+     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
+     const bool gg = vo.on && i8_gg_type(L.gu_type);
+@@ -6618,6 +6823,10 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+         case 23: i8_launch<23, true>(tm, a, s); break;
+         case 29: i8_launch<29, true>(tm, a, s); break;
+         case 42: i8_launch<42, true>(tm, a, s); break;
++#if 1   // (upstream: STRATA_Q4_OPT builds; this tree has no such macro)
++        case 10: i8_launch<10, true>(tm, a, s); break;
++        case 11: i8_launch<11, true>(tm, a, s); break;
++#endif
+         case 12: i8_launch<12, true>(tm, a, s); break;
+         case 13: i8_launch<13, true>(tm, a, s); break;
+         case 14: i8_launch<14, true>(tm, a, s); break;
+@@ -6629,13 +6838,40 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
+     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
+     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
++    else if (L.d_type == 10) i8_launch<10, false>(tm, a, s);   // Q2_K down (#9921)
++    else if (L.d_type == 11) i8_launch<11, false>(tm, a, s);   // Q3_K down (#9914)
+     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
+     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
+     else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);   // STRATA_I8_Q4K_DOWN=1 (native_expert_i8_supported)
++    else if (L.d_type == 16) i8_launch<16, false>(tm, a, s);   // the i-quant downs (mixed-type builds such as IST-DASLab GSQ-RCO, Unsloth UD-IQ3_S)
++    else if (L.d_type == 17) i8_launch<17, false>(tm, a, s);
++    else if (L.d_type == 18) i8_launch<18, false>(tm, a, s);
++    else if (L.d_type == 21) i8_launch<21, false>(tm, a, s);
++    else if (L.d_type == 22) i8_launch<22, false>(tm, a, s);
++    else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
+     else i8_launch<42, false>(tm, a, s);
+     check("native_expert_i8/down");
+ }
+ 
++// E1106 (probe entry, nothing in the engine calls it): the DOWN form of the int8 tile kernels alone, as a dense product.  One group of `n_rows` entries; the
++// weights are plain GGUF rows [n_out][n_in] of `d_type` behind grp_ptr[0]; `x_img` is native_expert_i8_quantize's image of the [n_rows][n_in] activations;
++// out[ent_dst[r]] (row stride n_out) is written, not added.  grp_start = {0, n_rows}, n_groups = {1}, tile_off = 2 ints of device scratch.  tm: 2..4 or 8.
++void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
++                          const int32_t* ent_dst, int64_t n_rows, const void* x_img, int32_t* tile_off, float* out, void* stream) {
++    if (d_type != 8 || n_in % 64 != 0 || n_out % 128 != 0 || n_rows <= 0) { std::fprintf(stderr, "native_i8_dense_down: shape not covered\n"); std::exit(1); }
++    cudaStream_t s = (cudaStream_t) stream;
++    NativeExpertLayout L;
++    L.gu_type = 8; L.d_type = 8; L.n_embd = n_out; L.n_ff = n_in; L.d_row = (size_t) (n_in / 32) * 34; L.gu_row = L.d_row; L.down_off = 0; L.up_off = 0;
++    L.bytes = L.d_row * (size_t) n_out;
++    tm = tm >= 8 ? 8 : tm <= 2 ? 2 : tm == 3 ? 3 : 4;
++    const int bm = tm == 8 ? 128 : 16 * tm;
++    i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
++    I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_dst, ent_dst, (const block_q8_1*) x_img, (block_q8_1*) x_img, out, L,
++             n_rows / bm + 1, 0, i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), false};
++    i8_launch<8, false>(tm, a, s);
++    check("native_i8_dense_down");
++}
++
+ void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
+ int native_expert_expdec() { return expdec_mode(); }
+ void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {
+diff --git a/engine/src/kernels/mmvq_cols_probe.cpp b/engine/src/kernels/mmvq_cols_probe.cpp
+new file mode 100644
+index 000000000..6a4753fe8
+--- /dev/null
++++ b/engine/src/kernels/mmvq_cols_probe.cpp
+@@ -0,0 +1,110 @@
++// src/kernels/mmvq_cols_probe.cpp - E1106 4b: is one 16-column native_mmvq pass over a Q8_0 matrix bitwise two 8-column passes, and is it faster?
++// (the draft layer's prompt pass feeds fc_hidden 8 columns a pass: core/mtp.cpp record_front).  GPU, no model.
++//     build/mmvq_cols_probe [n_in n_out reps]
++#include "strata/kernels/native_mmvq.hpp"
++#include "strata/kernels/iq_kernels.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace k = strata::kernels;
++
++static void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e)); std::exit(2); }
++}
++static uint16_t f16(float f) {   // positive normal floats only (block scales)
++    uint32_t u; std::memcpy(&u, &f, 4);
++    const int e = (int) ((u >> 23) & 0xff) - 127 + 15;
++    return (uint16_t) ((e << 10) | ((u >> 13) & 0x3ff));
++}
++
++int main(int argc, char** argv) {
++    const int n_in = argc > 1 ? std::atoi(argv[1]) : 2048, n_out = argc > 2 ? std::atoi(argv[2]) : 2048, reps = argc > 3 ? std::atoi(argv[3]) : 300;
++    const int C = 16, nb = n_in / 32;
++    std::mt19937 rng(1106);
++    std::vector<uint8_t> w((size_t) n_out * nb * 34);
++    std::uniform_real_distribution<float> ds(0.002f, 0.02f);
++    for (size_t b = 0; b < (size_t) n_out * nb; ++b) {
++        const uint16_t d = f16(ds(rng));
++        std::memcpy(&w[b * 34], &d, 2);
++        for (int i = 0; i < 32; ++i) w[b * 34 + 2 + i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
++    }
++    std::vector<float> x((size_t) C * n_in);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    for (auto& v : x) v = nd(rng) * ((rng() % 97) == 0 ? 12.0f : 1.0f);   // some outliers
++    if (k::native_mmvq_weight_bytes(8, n_in, n_out) != w.size()) { std::fprintf(stderr, "weight bytes mismatch\n"); return 2; }
++    const size_t qb1 = k::native_q8_1_bytes(n_in, 1), qbC = k::native_q8_1_bytes(n_in, C);
++    std::printf("mmvq_cols_probe: Q8_0 %d x %d, %d columns, q8_1 bytes a column %zu (x%d = %zu, reported %zu), multi_exact %d\n", n_out, n_in, C, qb1,
++                C, qb1 * C, qbC, (int) k::native_mmvq_multi_exact());
++    void *dw, *dx, *q16, *q8; float *y16, *y8, *y1;
++    ck(cudaMalloc(&dw, w.size()), "w"); ck(cudaMalloc(&dx, x.size() * 4), "x");
++    ck(cudaMalloc(&q16, qbC + 4096), "q16"); ck(cudaMalloc(&q8, qbC + 4096), "q8");
++    ck(cudaMalloc((void**) &y16, (size_t) C * n_out * 4), "y16"); ck(cudaMalloc((void**) &y8, (size_t) C * n_out * 4), "y8"); ck(cudaMalloc((void**) &y1, (size_t) C * n_out * 4), "y1");
++    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w up"); ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x up");
++    cudaStream_t s; ck(cudaStreamCreate(&s), "stream");
++    const float* fx = (const float*) dx;
++    auto run16 = [&] { k::native_quantize_q8_1(fx, q16, n_in, 16, s); k::native_mmvq(8, dw, q16, y16, n_in, n_out, 16, s); };
++    auto run8 = [&] {   // as record_front: 8 columns quantized into the same scratch, then their pass
++        for (int c0 = 0; c0 < C; c0 += 8) { k::native_quantize_q8_1(fx + (size_t) c0 * n_in, q8, n_in, 8, s); k::native_mmvq(8, dw, q8, y8 + (size_t) c0 * n_out, n_in, n_out, 8, s); } };
++    auto run1 = [&] { for (int c = 0; c < C; ++c) { k::native_quantize_q8_1(fx + (size_t) c * n_in, q8, n_in, 1, s); k::native_mmvq(8, dw, q8, y1 + (size_t) c * n_out, n_in, n_out, 1, s); } };
++    run16(); run8(); run1(); ck(cudaStreamSynchronize(s), "sync");
++    std::vector<float> h16((size_t) C * n_out), h8(h16.size()), h1(h16.size());
++    ck(cudaMemcpy(h16.data(), y16, h16.size() * 4, cudaMemcpyDeviceToHost), "y16"); ck(cudaMemcpy(h8.data(), y8, h8.size() * 4, cudaMemcpyDeviceToHost), "y8"); ck(cudaMemcpy(h1.data(), y1, h1.size() * 4, cudaMemcpyDeviceToHost), "y1");
++    size_t d168 = 0, d81 = 0, nan = 0;
++    for (size_t i = 0; i < h16.size(); ++i) { d168 += std::memcmp(&h16[i], &h8[i], 4) != 0; d81 += std::memcmp(&h8[i], &h1[i], 4) != 0; nan += !(h16[i] == h16[i]); }
++    std::printf("BITWISE 16-col vs 2x8-col: %zu of %zu values differ; 2x8-col vs 16x1-col: %zu differ; non-finite %zu; sample y %g %g %g\n", d168, h16.size(), d81, nan,
++                (double) h16[0], (double) h16[h16.size() / 2], (double) h16.back());
++    auto time_us = [&](auto&& f) { ck(cudaStreamSynchronize(s), "sync"); const auto t0 = std::chrono::steady_clock::now(); for (int r = 0; r < reps; ++r) f();
++        ck(cudaStreamSynchronize(s), "sync"); return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps; };
++    for (int w0 = 0; w0 < 3; ++w0) { run16(); run8(); }
++    std::vector<double> t16, t8, t1;
++    for (int round = 0; round < 7; ++round) { t16.push_back(time_us(run16)); t8.push_back(time_us(run8)); t1.push_back(time_us(run1)); }
++    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
++    auto mn = [](const std::vector<double>& v) { return *std::min_element(v.begin(), v.end()); };
++    std::printf("TIME us per 16 columns (quantize + mmvq, median / min of 7 rounds x %d): one 16-col pass %.1f / %.1f; two 8-col passes %.1f / %.1f; sixteen 1-col passes %.1f / %.1f\n",
++                reps, med(t16), mn(t16), med(t8), mn(t8), med(t1), mn(t1));
++    std::printf("RATIO 16-col / 2x8-col = %.3f\n", med(t16) / med(t8));
++    // ---- E1106 arm 2: the int8 tile kernels' Q8_0 down form on R rows against 8-column mmvq passes over the same rows ----
++    for (int R : {8, 16, 64, 128, 256, 512}) {
++        std::vector<float> xr((size_t) R * n_in);
++        for (auto& v : xr) v = nd(rng) * ((rng() % 97) == 0 ? 12.0f : 1.0f);
++        void *dxr, *img, *qs; float *ya, *yb; unsigned long long* gp; int32_t *gs, *ng, *ed, *to;
++        ck(cudaMalloc(&dxr, xr.size() * 4), "xr"); ck(cudaMalloc(&img, (size_t) R * nb * 36 + 4096), "img"); ck(cudaMalloc(&qs, k::native_q8_1_bytes(n_in, 8) + 4096), "qs");
++        ck(cudaMalloc((void**) &ya, (size_t) R * n_out * 4), "ya"); ck(cudaMalloc((void**) &yb, (size_t) R * n_out * 4), "yb");
++        ck(cudaMalloc((void**) &gp, 8), "gp"); ck(cudaMalloc((void**) &gs, 8), "gs"); ck(cudaMalloc((void**) &ng, 4), "ng"); ck(cudaMalloc((void**) &ed, (size_t) R * 4), "ed"); ck(cudaMalloc((void**) &to, 16), "to");
++        const unsigned long long wp = (unsigned long long) (uintptr_t) dw; const int32_t gsv[2] = {0, R}, one = 1;
++        std::vector<int32_t> edv(R); for (int i = 0; i < R; ++i) edv[i] = i;
++        ck(cudaMemcpy(dxr, xr.data(), xr.size() * 4, cudaMemcpyHostToDevice), "xr up"); ck(cudaMemcpy(gp, &wp, 8, cudaMemcpyHostToDevice), "gp up");
++        ck(cudaMemcpy(gs, gsv, 8, cudaMemcpyHostToDevice), "gs up"); ck(cudaMemcpy(ng, &one, 4, cudaMemcpyHostToDevice), "ng up"); ck(cudaMemcpy(ed, edv.data(), (size_t) R * 4, cudaMemcpyHostToDevice), "ed up");
++        const float* fr = (const float*) dxr;
++        auto mm = [&] { for (int c0 = 0; c0 < R; c0 += 8) { k::native_quantize_q8_1(fr + (size_t) c0 * n_in, qs, n_in, 8, s); k::native_mmvq(8, dw, qs, ya + (size_t) c0 * n_out, n_in, n_out, 8, s); } };
++        for (int tm : {4, 8}) {
++            if (tm == 8 && R < 96) continue;
++            auto i8 = [&] { k::native_expert_i8_quantize(fr, R, n_in, img, s); k::native_i8_dense_down(8, n_in, n_out, tm, gp, gs, ng, ed, R, img, to, yb, s); };
++            ck(cudaMemset(yb, 0xff, (size_t) R * n_out * 4), "poison"); mm(); i8(); ck(cudaStreamSynchronize(s), "sync");
++            std::vector<float> ha((size_t) R * n_out), hb(ha.size());
++            ck(cudaMemcpy(ha.data(), ya, ha.size() * 4, cudaMemcpyDeviceToHost), "ya"); ck(cudaMemcpy(hb.data(), yb, hb.size() * 4, cudaMemcpyDeviceToHost), "yb");
++            double se = 0, sr = 0, mx = 0; size_t bad = 0, same = 0;
++            for (size_t i = 0; i < ha.size(); ++i) { if (!(hb[i] == hb[i])) { ++bad; continue; } const double d = (double) ha[i] - hb[i]; se += d * d; sr += (double) ha[i] * ha[i]; mx = std::max(mx, std::fabs(d)); same += std::memcmp(&ha[i], &hb[i], 4) == 0; }
++            for (int w0 = 0; w0 < 3; ++w0) { mm(); i8(); }
++            std::vector<double> ta, tb;
++            const int rp = std::max(20, reps * 8 / R);
++            auto tus = [&](auto&& f) { ck(cudaStreamSynchronize(s), "sync"); const auto t0 = std::chrono::steady_clock::now(); for (int r = 0; r < rp; ++r) f();
++                ck(cudaStreamSynchronize(s), "sync"); return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / rp; };
++            for (int round = 0; round < 7; ++round) { ta.push_back(tus(mm)); tb.push_back(tus(i8)); }
++            std::printf("I8DOWN R %4d tile %d: mmvq 8-col passes %.1f us (%.2f us/row), i8 tile %.1f us (%.2f us/row), ratio %.3f, TOPS %.1f; rel rms %.3e, max abs %.3e, bitwise-equal %zu of %zu, unwritten/NaN %zu\n",
++                        R, tm, med(ta), med(ta) / R, med(tb), med(tb) / R, med(tb) / med(ta), (double) R * n_in * n_out / med(tb) / 1e6, std::sqrt(se / std::max(sr, 1e-30)), mx, same, ha.size(), bad);
++        }
++        cudaFree(dxr); cudaFree(img); cudaFree(qs); cudaFree(ya); cudaFree(yb); cudaFree(gp); cudaFree(gs); cudaFree(ng); cudaFree(ed); cudaFree(to);
++    }
++    return d168 == 0 && nan == 0 ? 0 : 1;
++}
+diff --git a/engine/src/kernels/mmvq_q50_probe.cpp b/engine/src/kernels/mmvq_q50_probe.cpp
+new file mode 100644
+index 000000000..3bc9bdbc0
+--- /dev/null
++++ b/engine/src/kernels/mmvq_q50_probe.cpp
+@@ -0,0 +1,70 @@
++// src/kernels/mmvq_q50_probe.cpp - E1109 (G2 of notes/bench/e1107/audit.md): is the Q5_0 native_mmvq pass bound by memory bandwidth or by instruction
++// issue?  Weight bytes a second for Q5_0 and Q8_0 over the same shapes at T = 1/2/3/4/8 columns, the weights rotated through a working set far past the
++// Infinity Cache (256 MiB and more), the activations quantized once outside the timing.  GPU, no model.
++//     build/mmvq_q50_probe [reps = 40]
++#include "strata/kernels/native_mmvq.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace k = strata::kernels;
++static void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e)); std::exit(2); }
++}
++int main(int argc, char** argv) {
++    const int reps = argc > 1 ? std::atoi(argv[1]) : 40;
++    std::mt19937 rng(1109);
++    cudaStream_t s; ck(cudaStreamCreate(&s), "stream");
++    const int shapes[3][2] = {{2048, 2048}, {2048, 6144}, {2048, 512}};
++    for (int type : {6, 8}) {
++        const int bb = type == 6 ? 22 : 34;
++        for (const auto& sh : shapes) {
++            const int n_in = sh[0], n_out = sh[1];
++            const size_t wb = (size_t) n_out * (n_in / 32) * bb;
++            if (k::native_mmvq_weight_bytes(type, n_in, n_out) != wb) { std::fprintf(stderr, "type %d: weight bytes %zu, expected %zu\n", type, k::native_mmvq_weight_bytes(type, n_in, n_out), wb); return 2; }
++            const int K = (int) std::max<size_t>(2, ((size_t) 320 << 20) / wb);   // 320 MiB of matrices
++            std::vector<uint8_t> w(wb);
++            for (size_t b = 0; b < wb / bb; ++b) {
++                const uint16_t d = (uint16_t) (0x2000 + (rng() & 0x3ff));   // a small positive FP16 scale
++                std::memcpy(&w[b * bb], &d, 2);
++                for (int i = 2; i < bb; ++i) w[b * bb + i] = (uint8_t) (type == 8 ? (int8_t) ((int) (rng() % 255) - 127) : rng());
++            }
++            void* dw; ck(cudaMalloc(&dw, wb * K), "w");
++            for (int i = 0; i < K; ++i) ck(cudaMemcpy((uint8_t*) dw + wb * i, w.data(), wb, cudaMemcpyHostToDevice), "w up");
++            std::vector<float> x((size_t) 8 * n_in);
++            std::normal_distribution<float> nd(0.0f, 1.0f);
++            for (auto& v : x) v = nd(rng);
++            void *dx, *q; float* y;
++            ck(cudaMalloc(&dx, x.size() * 4), "x"); ck(cudaMalloc(&q, k::native_q8_1_bytes(n_in, 8) + 4096), "q"); ck(cudaMalloc((void**) &y, (size_t) 8 * n_out * 4), "y");
++            ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x up");
++            for (int T : {1, 2, 3, 4, 8}) {
++                k::native_quantize_q8_1((const float*) dx, q, n_in, T, s);
++                for (int i = 0; i < K; ++i) k::native_mmvq(type, (uint8_t*) dw + wb * i, q, y, n_in, n_out, T, s);
++                ck(cudaStreamSynchronize(s), "sync");
++                std::vector<float> hy((size_t) T * n_out); ck(cudaMemcpy(hy.data(), y, hy.size() * 4, cudaMemcpyDeviceToHost), "y");
++                size_t bad = 0; for (float v : hy) bad += !(v == v);
++                std::vector<double> us;
++                for (int round = 0; round < 5; ++round) {
++                    const auto t0 = std::chrono::steady_clock::now();
++                    for (int r = 0; r < reps; ++r) for (int i = 0; i < K; ++i) k::native_mmvq(type, (uint8_t*) dw + wb * i, q, y, n_in, n_out, T, s);
++                    ck(cudaStreamSynchronize(s), "sync");
++                    us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ((double) reps * K));
++                }
++                std::sort(us.begin(), us.end());
++                std::printf("%s %d x %d (%.2f MiB x %d = %zu MiB) T %d: %.2f us a pass (min %.2f), %.0f GB/s of weights, %.1f TOPS; NaN %zu; y0 %g\n", type == 6 ? "Q5_0" : "Q8_0",
++                            n_out, n_in, wb / 1048576.0, K, (wb * K) >> 20, T, us[2], us[0], wb / us[2] / 1e3, 2.0 * n_in * n_out * T / us[2] / 1e6, bad, (double) hy[0]);
++                std::fflush(stdout);
++            }
++            cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(y);
++        }
++    }
++    return 0;
++}
+diff --git a/engine/src/kernels/native_i8_parity.cpp b/engine/src/kernels/native_i8_parity.cpp
+index c43719b74..a3960b48f 100644
+--- a/engine/src/kernels/native_i8_parity.cpp
++++ b/engine/src/kernels/native_i8_parity.cpp
+@@ -2,6 +2,8 @@
+ // native_expert_grouped on the same synthetic blobs and the same q8_1 activations.  GPU, no model.
+ //
+ //     build/native_i8_parity              the checks (a ctest)
++//     STRATA_EXPERT_I8=1 STRATA_EXPERT_I8_KQUANTS=1 build/native_i8_parity --q3k
++//     build/native_i8_parity --q3k-off    require rejection in both roles
+ //
+ // Both paths compute the same quantized dot (int8 weights x q8_1 activations, the formats' own scales): they differ only where the grouped
+ // kernels truncate an integer division inside the dot (IQ2_XS / IQ2_S / IQ2_XXS / IQ3_XXS: `/ 8`, `/ 4`, `/ 2`) and in the order of the float
+@@ -22,6 +24,7 @@
+ #include <cstring>
+ #include <numeric>
+ #include <random>
++#include <string>
+ #include <vector>
+ 
+ namespace k = strata::kernels;
+@@ -59,6 +62,8 @@ const char* name_of(int t) {
+         case 29: return "IQ1_M";
+         case 6: return "Q5_0";
+         case 8: return "Q8_0";
++        case 10: return "Q2_K";
++        case 11: return "Q3_K";
+         case 12: return "Q4_K";
+         case 13: return "Q5_K";
+         case 14: return "Q6_K";
+@@ -80,8 +85,25 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
+             for (int i = 0; i < 4; ++i) w[o + 48 + 2 * i + 1] = (uint8_t) ((w[o + 48 + 2 * i + 1] & 0x0F) | (((h >> (4 * i)) & 15) << 4));
+             continue;
+         }
+-        if (t == 14) {   // Q6_K: d is the block's last two bytes (offset 208); the ql / qh / int8 scale bytes stay random
+-            std::memcpy(&w[o + 208], &h, 2);
++        if (t == 10) {   // Q2_K puts half d and half dmin at bytes 80..83 (the end of the 84-byte super-block).
++            if (o % (32 * rb) < 2 * bs) {
++                // Adversarial scales/minima: alternating 15/0 across 16-value halves so a wrong 32-value sum fails loudly.
++                for (int j = 0; j < 16; ++j) w[o + j] = (j & 1) ? 0x0Fu : 0xF0u;
++                for (int j = 16; j < 80; ++j) w[o + j] = (uint8_t) ((j & 3) * 0x55);
++            }
++            const uint16_t h2 = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
++            std::memcpy(&w[o + bs - 4], &h, 2);
++            std::memcpy(&w[o + bs - 2], &h2, 2);
++            continue;
++        }
++        if (t == 11 || t == 14) {   // Q3_K and Q6_K put d at the end of the block.
++            if (t == 11 && o % (32 * rb) < 2 * bs) {
++                // Both alignments, all mask planes and low codes, alternating -32 and +31 scales.
++                for (int j = 0; j < 32; ++j) w[o + j] = (uint8_t) ((j & 4) ? 0x55 : 0xaa);
++                for (int j = 0; j < 64; ++j) w[o + 32 + j] = (uint8_t) ((j & 3) * 0x55);
++                for (int j = 0; j < 12; ++j) w[o + 96 + j] = (j & 1) ? 255 : 0;
++            }
++            std::memcpy(&w[o + bs - 2], &h, 2);
+             continue;
+         }
+         std::memcpy(&w[o], &h, 2);
+@@ -122,6 +144,11 @@ struct Setup {
+         std::normal_distribution<float> nd(0.f, 1.f);
+         std::vector<float> x((size_t) T * H);
+         for (auto& v : x) v = nd(rng);
++        if (gu == 10 || dt == 10 || gu == 11 || dt == 11) std::fill_n(x.begin(), H, 0.f);
++        if ((gu == 10 || dt == 10) && T > 1) {
++            // Opposing 16-value halves (sum0 = +max, sum1 = -max, sum0 + sum1 = 0) to catch any broken 32-value min sum.
++            for (int64_t c = 0; c < H; ++c) x[(size_t) H + (size_t) c] = (c & 31) < 16 ? 1.f : -1.f;
++        }
+         float* dx = dalloc<float>(x.size());
+         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+         xq = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
+@@ -273,7 +300,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
+                 if (ua != 0xFFFFFFFFu || ur != 0xFFFFFFFFu) { std::printf("  carved tm %d: row %d of the CPU's block was written  FAIL\n", tm, r); fail = true; break; }
+                 continue;
+             }
+-            if (!std::isfinite(got[0][i])) { std::printf("  carved tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
++            if (!std::isfinite(got[0][i]) || !std::isfinite(ref_h[i])) { std::printf("  carved tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
+             const double d = (double) got[0][i] - (double) ref_h[i];
+             e2 += d * d;
+             r2 += (double) ref_h[i] * (double) ref_h[i];
+@@ -287,6 +314,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
+ }
+ 
+ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
++    const bool kquant = gu == 10 || dt == 10 || gu == 11 || dt == 11;
+     const int tokens = 40, kpt = 8;   // cap 320 entries
+     // A pair the device does not cover (its smallest tile does not fit the shared memory per block, or the layout is out of range) is skipped, not an error;
+     // the earlier pass of another pair may have left a pretended limit in the environment, so ask with the device's own.
+@@ -297,6 +325,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+ #endif
+     if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
+         std::printf("%-8s/%-7s %5lld x %4lld  skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF);
++        if (kquant) ++g_fail;   // every requested Q2_K / Q3_K row is required
+         ++g_skipped;
+         return;
+     }
+@@ -315,7 +344,9 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+     double worst = 0;
+     // (tile code, shared-memory limit to pretend: 0 = the device's own).  Tile code 8 is variant B (128 entries); with a 48 KB limit (a Pascal card) the
+     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
+-    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
++    std::vector<std::pair<int, int>> tiles{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}};
++    if (kquant) tiles.emplace_back(5, 0);
++    for (const auto& tl : tiles) {
+         const int tm = tl.first;
+ #ifdef _WIN32
+         _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
+@@ -324,7 +355,11 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+         setenv("STRATA_I8_TM", std::to_string(tm).c_str(), 1);
+         setenv("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str(), 1);
+ #endif
+-        if (tl.second && !k::native_expert_i8_supported(S.L)) continue;
++        if (tl.second && !k::native_expert_i8_supported(S.L)) {
++            if (kquant) ++bad;
++            continue;
++        }
++        bool checked_launch = false;
+         for (const int base : {0, 9}) {
+             for (const auto& sizes : plans) {
+                 int total = 0;
+@@ -339,7 +374,23 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+                 ++calls;
+                 bool fail = false;
+                 if (hash_bits(a) != hash_bits(b) || hash_bits(a) != hash_bits(c)) { std::printf("  tm %d base %d: the bits changed between runs  FAIL\n", tm, base); fail = true; }
+-                if (tm <= 4) {   // tile codes 2-4 also run as 8-entry slices (STRATA_I8_N8=1): the same terms in the same order, so the same bits
++                if (kquant && total && !checked_launch) {
++                    checked_launch = true;
++                    const auto launch = k::native_expert_i8_last_launch();
++                    const size_t limit = k::native_expert_i8_smem_limit();
++                    std::printf("  requested %d limit %zu -> tile %d gu %zu (%d) down %zu (%d)\n", tm, limit,
++                                launch.tile, launch.gu_bytes, launch.gu_err, launch.down_bytes, launch.down_err);
++                    // All required pairs fit tile 3 in 48 KiB. Tile 4 needs 49,168 B
++                    // for Q3_K without activation sums, or 51,216 B when either side has activation sums (Q2_K / Q4_K / Q5_K / Q5_1).
++                    const bool has_min = gu == 10 || dt == 10 || gu == 12 || dt == 12 || gu == 13 || dt == 13 || dt == 7;
++                    const int expected = tm <= 3 ? tm : limit >= (has_min ? 51216u : 49168u) ? 4 : 3;
++                    if (launch.tile != expected || launch.gu_err || launch.down_err ||
++                        launch.gu_bytes > limit || launch.down_bytes > limit) {
++                        std::printf("  expected tile %d within %zu bytes  FAIL\n", expected, limit);
++                        fail = true;
++                    }
++                }
++                if (tm <= 4 || kquant) {   // tile codes 2-4 also run as 8-entry slices (STRATA_I8_N8=1): the same terms in the same order, so the same bits
+                     set_env("STRATA_I8_N8", "1");
+                     const auto d8 = S.result(true, 0x7F, s);
+                     set_env("STRATA_I8_N8", "0");
+@@ -357,7 +408,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+                             if (ua != 0xFFFFFFFFu) { std::printf("  tm %d: row %d (no entry) was written  FAIL\n", tm, r); fail = true; break; }
+                             continue;
+                         }
+-                        if (!std::isfinite(a[i])) { std::printf("  tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
++                        if (!std::isfinite(a[i]) || !std::isfinite(ref[i])) { std::printf("  tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
+                         const double d = (double) a[i] - (double) ref[i];
+                         e2 += d * d;
+                         r2 += (double) ref[i] * (double) ref[i];
+@@ -392,9 +443,99 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+     g_fail += bad;
+ }
+ 
++// Test support before the usual skip logic. These are the new pairs from the
++// Q3_K and Q4_K_S packs whose other projection already has a decoder.
++int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
++    const auto layout = [](int gu, int dt) { return k::native_expert_layout(gu, dt, 2048, 512); };
++    const auto reject = [](const k::NativeExpertLayout& l) {
++        if (k::native_expert_i8_supported(l)) {
++            std::fprintf(stderr, "unexpected support for %d/%d at %lld x %lld\n", l.gu_type, l.d_type, (long long) l.n_embd, (long long) l.n_ff);
++            ++g_fail;
++        }
++    };
++    reject(layout(10, 11));
++    reject(layout(11, 10));
++    // (11/23: supported here, the i-quant downs of #8738 are in this tree)
++    reject(k::native_expert_layout(11, 42, 2560, 512));
++    auto partial = layout(42, 11);
++    partial.n_ff = 640;   // do not ask the layout builder to form a partial block
++    reject(partial);
++    auto special = layout(11, 11);
++    special.gu_nib = true;
++    reject(special);
++    special.gu_nib = false;
++    special.tail_off = 1;
++    reject(special);
++    special.tail_off = 0;
++    special.had_block = 32;
++    reject(special);
++    special.had_block = 0;
++    special.bytes = size_t(1) << 32;
++    reject(special);
++    const bool q4_down = k::native_expert_i8_supported(layout(42, 12));
++#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
++    if (enabled && !q4_down) {
++        std::fprintf(stderr, "missing CUDA Q4_K down control\n");
++        ++g_fail;
++    }
++#endif
++    for (const auto& pair : std::vector<std::pair<int, int>>{{11, 11}, {11, 12}, {11, 42}, {23, 11}, {42, 11}}) {
++        const auto l = layout(pair.first, pair.second);
++        const bool want = enabled && (pair.second != 12 || q4_down);
++        const bool supported = k::native_expert_i8_supported(l);
++        const bool routed = k::native_expert_i8_prompt(l, 256);
++        std::printf("Q3_K %d/%d support %d prompt %d expected %d/%d\n", pair.first, pair.second, supported, routed, want, want && prompt);
++        if (supported != want || routed != (want && prompt) || k::native_expert_i8_prompt(l, 255)) ++g_fail;
++        if (want && prompt && supported) check(pair.first, pair.second, 2048, 512, s, rng);
++    }
++    std::printf("native_i8_parity Q3_K: %s (%d rows, %d skipped)\n", g_fail ? "FAILED" : "all ok", g_run, g_skipped);
++    return g_fail ? 1 : 0;
++}
++
++// Test Q2_K (+ Q3_K) support and parity under STRATA_EXPERT_I8_KQUANTS=2.
++int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
++    const auto layout = [](int gu, int dt) { return k::native_expert_layout(gu, dt, 2048, 512); };
++    const auto reject = [](const k::NativeExpertLayout& l) {
++        if (k::native_expert_i8_supported(l)) {
++            std::fprintf(stderr, "unexpected support for %d/%d at %lld x %lld\n", l.gu_type, l.d_type, (long long) l.n_embd, (long long) l.n_ff);
++            ++g_fail;
++        }
++    };
++    // (10/23: same)
++    // (11/23: supported here, the i-quant downs of #8738 are in this tree)
++    reject(k::native_expert_layout(10, 42, 2560, 512));
++    auto partial = layout(42, 10);
++    partial.n_ff = 640;   // do not ask the layout builder to form a partial block
++    reject(partial);
++    auto special = layout(10, 10);
++    special.gu_nib = true;
++    reject(special);
++    special.gu_nib = false;
++    special.tail_off = 1;
++    reject(special);
++    special.tail_off = 0;
++    special.had_block = 32;
++    reject(special);
++    special.had_block = 0;
++    special.bytes = size_t(1) << 32;
++    reject(special);
++    const bool q4_down = k::native_expert_i8_supported(layout(42, 12));
++    for (const auto& pair : std::vector<std::pair<int, int>>{{10, 10}, {10, 11}, {11, 10}, {13, 10}, {42, 10}, {10, 12}, {11, 11}}) {
++        const auto l = layout(pair.first, pair.second);
++        const bool want = enabled && (pair.second != 12 || q4_down);
++        const bool supported = k::native_expert_i8_supported(l);
++        const bool routed = k::native_expert_i8_prompt(l, 256);
++        std::printf("Q2_K %d/%d support %d prompt %d expected %d/%d\n", pair.first, pair.second, supported, routed, want, want && prompt);
++        if (supported != want || routed != (want && prompt) || k::native_expert_i8_prompt(l, 255)) ++g_fail;
++        if (want && prompt && supported) check(pair.first, pair.second, 2048, 512, s, rng);
++    }
++    std::printf("native_i8_parity Q2_K: %s (%d rows, %d skipped)\n", g_fail ? "FAILED" : "all ok", g_run, g_skipped);
++    return g_fail ? 1 : 0;
++}
++
+ }  // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
+     int n = 0;
+     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
+     {   // for the log: what the device reports (the call's own limit is one of its own to find: i8_smem_limit)
+@@ -421,6 +562,15 @@ int main() {
+     cudaStream_t s;
+     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+     std::mt19937 rng(20261112);
++    if (argc > 1) {
++        if (!std::strcmp(argv[1], "--q3k")) return check_q3k(true, true, s, rng);
++        if (!std::strcmp(argv[1], "--q3k-off")) return check_q3k(false, false, s, rng);
++        if (!std::strcmp(argv[1], "--q3k-prompt-off")) return check_q3k(true, false, s, rng);
++        if (!std::strcmp(argv[1], "--q2k")) return check_q2k(true, true, s, rng);
++        if (!std::strcmp(argv[1], "--q2k-off")) return check_q2k(false, false, s, rng);
++        if (!std::strcmp(argv[1], "--q2k-prompt-off")) return check_q2k(true, false, s, rng);
++        return 2;
++    }
+     for (const int gu : {16, 17, 18, 21, 22})
+         for (const int dt : {20, 42}) {
+             check(gu, dt, 512, 256, s, rng);
+@@ -447,6 +597,11 @@ int main() {
+         check(pr.first, pr.second, 512, 256, s, rng);
+         check(pr.first, pr.second, 2048, 512, s, rng);
+     }
++    // sixth wave (upstream #8738; {19, 16} dropped: this tree has no type 19 gate/up; {23, 23} and {12, 23} are GSQ-RCO Q4_K_S pairs): i-quant downs (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS) at q4_lite shape (n_embd 2048, n_ff 512: GSQ-RCO and UD-IQ3_S pairs)
++    for (const auto& pr : std::vector<std::pair<int, int>>{{18, 18}, {21, 21}, {21, 23}, {29, 21}, {23, 23}, {12, 23}}   /* (16/17/22 downs: this tree's grouped reference has no such down kernel) */) {
++        check(pr.first, pr.second, 512, 256, s, rng);
++        check(pr.first, pr.second, 2048, 512, s, rng);
++    }
+     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
+     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
+     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index db1b1942b..31a07b901 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -123,6 +123,7 @@ bool ple_batch_enabled() {
+ 
+ #include <cuda_runtime.h>
+ 
++#include "strata/program/draft_kv_plan.hpp"
+ #include <algorithm>
+ #include <cassert>
+ #include <chrono>
+@@ -863,7 +864,25 @@ inline int ring_slots(size_t T) {
+     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
+     const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring() ? 1024 : 384) : 96;
+     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
+-    const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
++    int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
++    // [claude] E1108c: STRATA_SPLIT_RING_DP=<slots> (opt-in): a layer split's ring override only for chunks of STRATA_SPLIT_RING_DP_MIN tokens
++    // and more (default 8192) - the DP read's layouts, where every expert of the other GPU's layers streams through the ring and 96 slots
++    // (the split's rule when its experts are resident) hold a fifth of a layer: the copy thread stops after 96 blobs until the compute
++    // stream has used them ("wait copy").  The layer-split read's own chunks keep the split's ring, so their loan does not grow.
++    // Staging depth only: nothing computed changes.
++    if (!v && g_ring_override > 0) {
++        static const int dp_ring = [] { const char* e = std::getenv("STRATA_SPLIT_RING_DP"); return e ? std::atoi(e) : 0; }();
++        static const int64_t dp_min = [] { const char* e = std::getenv("STRATA_SPLIT_RING_DP_MIN"); const int64_t t = e ? std::atoll(e) : 0; return t > 0 ? t : (int64_t) 8192; }();
++        if (dp_ring > 0 && (int64_t) T >= dp_min) {
++            static const bool said = [] {
++                std::fprintf(stderr, "strata prefill: STRATA_SPLIT_RING_DP=%d: chunks of %lld tokens and more stream through a %d-slot ring (the "
++                                     "layer split's own chunks keep its %d slots)\n", dp_ring, (long long) dp_min, dp_ring, g_ring_override);
++                return true;
++            }();
++            (void) said;
++            r = dp_ring;
++        }
++    }
+     if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
+     const int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
+     return (int64_t) T >= stream_all_min() ? big : STAGE;
+@@ -1698,6 +1717,17 @@ struct Prefill::Impl {
+     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
+     float* ple_norm = nullptr;
+     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
++    bool draft_dry = false;                  // [claude] E1119: draft_kv runs one batch on zeros and writes no K/V (reserve_draft_kv)
++    int64_t draft_reserved = 0;              // the rows reserve_draft_kv last covered
++    // [claude] E1123 draft_kv_peer: this call is for a drafter on another card; its tensors' copies here, the staging there
++    bool draft_peer = false;
++    struct DraftPeer {
++        const core::MtpDrafter* of = nullptr;
++        void* t[10] = {};                    // ne, fe, nh, fh, hn, dn, up, k, v, kn on this path's card
++        float* stK = nullptr;                // on the drafter's card: kPeerRows x KV each
++        float* stV = nullptr;
++        int dev = -1;                        // the drafter's card
++    } dpeer;
+     uint64_t region_bytes = 0;
+     PrefillStats* stats = nullptr;
+     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
+@@ -3003,11 +3033,14 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
+         return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
+     if (st.kv_hybrid) return decline("the drafter's K/V is hybrid (kv_hybrid)");
+-    if (mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
++    const bool peer = m.draft_peer;   // [claude] E1123: the drafter is on another card (draft_kv_peer)
++    if (!peer && mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
++    if (peer && (mtp.device() == m.device || mtp.device() < 0 || m.device < 0)) return decline("draft_kv_peer: the drafter is on this path's card");
+     const auto t0 = Clock::now();
+     const core::ModelGeometry& g = *m.g;
+     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
+     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
++    constexpr int64_t kPeerRows = 4096;   // a peer batch: 2 x 4096 x KV floats of staging on the drafter's card
+     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
+     const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
+     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
+@@ -3020,13 +3053,52 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
+     if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn)
+         return decline("a drafter tensor is missing (Q8_0 projections / norms)");
++    if (peer) {
++        // the ten tensors on this card (once per drafter) and the staging on the drafter's; a Q8_0 matrix is rows x
++        // (cols / 32) blocks of 34 bytes.  A DP read runs with no slot decoding, so allocating on this thread is safe.
++        Impl::DraftPeer& dp = m.dpeer;
++        if (dp.of != &mtp) {
++            if (Nn % 32 != 0) return decline("draft_kv_peer: n_embd is not a multiple of 32");
++            const auto q8b = [](int64_t rows, int64_t cols) { return (size_t) (rows * (cols / 32) * 34); };
++            const void* src[10] = {w_ne, w_fe, w_nh, w_fh, w_hn, w_dn, w_up, w_k, w_v, w_kn};
++            const size_t bytes[10] = {(size_t) Nn * 4, q8b(Nn, Nn), (size_t) HCN * 4, q8b(Nn, Nn), (size_t) HCN * 4,
++                                      (size_t) LR * HCN * 2, (size_t) HCN * LR * 2, q8b(KV, Nn), q8b(KV, Nn),
++                                      (size_t) g.head_dim * 4};
++            bool ok = true;
++            for (int i = 0; i < 10 && ok; ++i) {
++                if (dp.t[i] != nullptr) { cudaFree(dp.t[i]); dp.t[i] = nullptr; }
++                ok = cudaMalloc(&dp.t[i], bytes[i]) == cudaSuccess &&
++                     cudaMemcpyPeer(dp.t[i], m.device, src[i], mtp.device(), bytes[i]) == cudaSuccess;
++            }
++            if (ok && dp.stK == nullptr) {
++                const core::OnDevice on_drafter(mtp.device());
++                ok = cudaMalloc((void**) &dp.stK, (size_t) kPeerRows * KV * 4) == cudaSuccess &&
++                     cudaMalloc((void**) &dp.stV, (size_t) kPeerRows * KV * 4) == cudaSuccess;
++            }
++            if (!ok) {
++                (void) cudaGetLastError();
++                return decline("draft_kv_peer: no memory for the drafter's tensors on this card or the staging on the drafter's");
++            }
++            dp.of = &mtp;
++            dp.dev = mtp.device();
++            std::fprintf(stderr, "strata prefill DP: STRATA_DP_MTP_PEER=1: the other path's chunks build the draft layer's K/V on "
++                                 "CUDA%d (the drafter's ten tensors copied there, %.1f MiB) and send the rows to CUDA%d in batches "
++                                 "of up to %lld\n", m.device,
++                         (double) (bytes[0] + bytes[1] + bytes[2] + bytes[3] + bytes[4] + bytes[5] + bytes[6] + bytes[7] + bytes[8] + bytes[9]) / 1048576.0,
++                         dp.dev, (long long) kPeerRows);
++        }
++        w_ne = (const float*) dp.t[0]; w_fe = dp.t[1]; w_nh = (const float*) dp.t[2]; w_fh = dp.t[3];
++        w_hn = (const float*) dp.t[4]; w_dn = (const uint16_t*) dp.t[5]; w_up = (const uint16_t*) dp.t[6];
++        w_k = dp.t[7]; w_v = dp.t[8]; w_kn = (const float*) dp.t[9];
++    }
+     const core::NativeEmbed* nemb = core::native_embed();
+     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
+     if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
+                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
+         return decline("the token embedding is not gatherable on this path");
+     // the cells the drafter's window can still reach
+-    const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
++    const bool dry = m.draft_dry;   // [claude] E1119 (reserve_draft_kv): the largest batch of an n-row chunk, on zeros
++    const int64_t r0 = dry ? 0 : std::max<int64_t>(0, mtp.first_needed() - cell0);
+     if (r0 >= n) return true;
+     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
+     // mixed_h, K and V (KV each), the token id
+@@ -3042,6 +3114,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
+     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
+         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
++    if (peer) B = std::min<int64_t>(B, kPeerRows);
+     if (B < 64) return decline("too little scratch for a 64-row batch");
+     uint8_t* q = m.region;
+     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
+@@ -3094,7 +3167,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     };
+     for (int64_t b0 = r0; b0 < n; b0 += B) {
+         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
+-        for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
++        for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = dry ? 0 : next_tokens[b0 + i];
+         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
+         // #1996: bh is on this stack and tk is refilled every pass: both go up through pinned slots
+         if (q8 && m.up_ring.h2d(bnd, bh, sizeof bh, m.cs) != cudaSuccess) {
+@@ -3121,7 +3194,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+         rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
+         if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
+         proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
+-        cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
++        if (dry) cudaMemsetAsync(hn, 0, (size_t) nb * HCN * 4, m.cs);
++        else cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
+         if (mtp.hnorm_per_stream())   // --mtp-hnorm stream: as the drafter's own pass (mtp.cpp)
+             strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, m.cs);
+         else
+@@ -3144,6 +3218,30 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
+             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
+         }
++        if (dry) break;   // (the appends are kernels on buffers that exist: nothing of the drafter's cache is written)
++        if (peer) {
++            // [claude] E1123: the rows to the drafter's card (pushed on this path's stream), the append there on the
++            // drafter's stream; the staging is this batch's until that append has run
++            if (cudaMemcpyPeerAsync(m.dpeer.stK, m.dpeer.dev, Kc, m.device, (size_t) nb * KV * 4, m.cs) != cudaSuccess ||
++                cudaMemcpyPeerAsync(m.dpeer.stV, m.dpeer.dev, Vc, m.device, (size_t) nb * KV * 4, m.cs) != cudaSuccess ||
++                cudaStreamSynchronize(m.cs) != cudaSuccess) {
++                err = std::string("prefill: the draft layer's K/V rows to the drafter's card: ") + cudaGetErrorString(cudaGetLastError());
++                return false;
++            }
++            const core::OnDevice on_drafter(m.dpeer.dev);
++            void* const ds = (void*) mtp.stream();
++            if (st.kv_q4) {
++                strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, m.dpeer.stK, m.dpeer.stV, s, ds, &st.host);
++            } else {
++                kv_append(m.dpeer.stK, m.dpeer.stV, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
++                          st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, ds, &st.host);
++            }
++            if (cudaStreamSynchronize((cudaStream_t) ds) != cudaSuccess) {
++                err = std::string("prefill: the draft layer's K/V append on the drafter's card: ") + cudaGetErrorString(cudaGetLastError());
++                return false;
++            }
++            continue;
++        }
+         if (st.kv_q4) {
+             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
+         } else {
+@@ -3155,13 +3253,34 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
+         return false;
+     }
+-    mtp.ms_prefill += ms_since(t0);
++    if (dry) return true;
++    if (!peer) mtp.ms_prefill += ms_since(t0);   // (a peer call runs on the other path's thread)
+     if (timing)
+         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
+                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0, (long long) (cell0 + r0),
+                      (long long) B, ms_idle, ms_since(tl0), ms_since(t0));
+     return true;
+ }
++bool Prefill::draft_kv_peer(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
++                            std::string& err, const char** why) {
++    Impl& m = *impl_;
++    m.draft_peer = true;
++    const bool ok = draft_kv(mtp, R_rows, next_tokens, n, cell0, err, why);
++    m.draft_peer = false;
++    return ok;
++}
++bool Prefill::reserve_draft_kv(core::MtpDrafter& mtp, int64_t n, std::string& err, const char** why) {
++    Impl& m = *impl_;
++    if (n <= 0) return false;
++    if (m.draft_reserved >= n) return true;
++    m.draft_dry = true;
++    const char* w = nullptr;
++    const bool ok = draft_kv(mtp, nullptr, nullptr, n, 0, err, &w);
++    m.draft_dry = false;
++    if (why != nullptr) *why = w;
++    if (ok) m.draft_reserved = n;
++    return ok;
++}
+ namespace {
+ // Layer split: STRATA_PREFILL_HELP=1 lends the idle stage's GPU (opt-in: the helped rows are computed in another MMQ
+ // grouping and round differently from the default, like STRATA_SPLIT_OWN). Unset or 0: every stage's prompt experts on
+@@ -10423,29 +10542,88 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
+     // them.  The rows of a's chunks are read from a's device (the two cards map each other's memory for DP).
+     static const bool dp_mtp_all = [] { const char* v = std::getenv("STRATA_DP_MTP_ALL"); return v != nullptr && v[0] == '1'; }();
+     std::function<bool(const float*, int64_t, int64_t, std::string&)> b_chunk_saved;
++    std::function<void(std::future<bool>&)> dp_mtp_drain;   // [claude] E1117 (set with the hand-over below)
+     const bool mtp_all = dp_mtp_all && b.on_chunk && !a.on_chunk;
+     if (mtp_all) {
+-        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; };
++        // [claude] E1117: with STRATA_SPLIT_MTP_BATCH the callback may run the batched draft K/V (Prefill::draft_kv), which
++        // carves its buffers from the drafter's stage's prompt scratch region (b's).  Called from a's thread that would
++        // write the region under b's chunk in flight (measured: target logits change, and i8 kernels fault on the rows
++        // they then read).  So a's chunks are then handed to b's thread, which runs them at its own chunk boundary (its
++        // stream is synchronized there and the region is free) and once more after its last chunk; a waits for the
++        // result, as it waited for its turn before.  Without the variable: a's thread calls it itself, as before.
++        struct Job { const float* R; int64_t T, p0; std::string* e; bool done = false, ok = false; };
++        struct Order { std::mutex mu; std::condition_variable cv; int64_t next = 0; std::vector<Job*> jobs; };
+         auto ord = std::make_shared<Order>();
+         ord->next = pos0;
+         b_chunk_saved = b.on_chunk;
+         auto orig = b.on_chunk;
+         std::shared_ptr<DpLink> link = a.dp_link_;
+         const int drafter_dev = b.impl_->device;
+-        auto wrap = [ord, orig, link, drafter_dev](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
++        // [claude] E1120: the hand-over made the other path wait for this one's next chunk boundary (128K: CUDA1's compute
++        // stream waited 1076 ms on its events against 90, prompt -2.6%).  Default now: the other path's chunks keep the
++        // drafter's own pass (draft_kv::tls_foreign_path_chunk), called from their own thread as before; this path's
++        // chunks take E-9.  STRATA_DP_MTP_HANDOVER=1 keeps the hand-over (the A/B).
++        static const bool hand_over = [] {
++            const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH"); const char* h = std::getenv("STRATA_DP_MTP_HANDOVER");
++            return v != nullptr && std::atoi(v) != 0 && h != nullptr && h[0] == '1';
++        }();
++        const std::thread::id b_thread = std::this_thread::get_id();   // (b.run_impl runs on this thread, a's on its own)
++        if (hand_over) {
++            static bool said = false;
++            if (!said) { said = true; std::fprintf(stderr, "strata prefill DP: STRATA_DP_MTP_ALL beside STRATA_SPLIT_MTP_BATCH: the other path's chunks reach the drafter on the drafter's stage's thread, at its chunk boundaries\n"); }
++        }
++        // (mu held) b's thread: run a's queued chunk that is next in prompt order, if there is one
++        auto run_queued = [ord, orig, drafter_dev]() -> bool {
++            for (Job* j : ord->jobs) {
++                if (j->done || j->p0 != ord->next) continue;
++                const core::OnDevice on(drafter_dev);
++                j->ok = orig(j->R, j->T, j->p0, *j->e);
++                j->done = true;
++                ord->next = j->p0 + j->T;
++                ord->cv.notify_all();
++                return true;
++            }
++            return false;
++        };
++        auto wrap = [ord, orig, link, drafter_dev, b_thread, run_queued](const float* R, int64_t T, int64_t p0, std::string& e) -> bool {
+             std::unique_lock<std::mutex> lk(ord->mu);
++            const bool on_b = std::this_thread::get_id() == b_thread;
++            auto aborted = [&] { std::lock_guard<std::mutex> lk2(link->mu); return link->abort; };
++            if (hand_over && !on_b) {   // a's chunk: queued for b's thread
++                Job job{R, T, p0, &e};
++                ord->jobs.push_back(&job);
++                ord->cv.notify_all();
++                while (!job.done) {
++                    ord->cv.wait_for(lk, std::chrono::milliseconds(50));
++                    if (!job.done && aborted()) {
++                        ord->jobs.erase(std::remove(ord->jobs.begin(), ord->jobs.end(), &job), ord->jobs.end());
++                        e = "prefill DP: the other path stopped (the drafter's chunks)";
++                        return false;
++                    }
++                }
++                ord->jobs.erase(std::remove(ord->jobs.begin(), ord->jobs.end(), &job), ord->jobs.end());
++                return job.ok;
++            }
+             while (ord->next != p0) {
++                if (hand_over && run_queued()) continue;
+                 ord->cv.wait_for(lk, std::chrono::milliseconds(50));
+-                bool ab;
+-                { std::lock_guard<std::mutex> lk2(link->mu); ab = link->abort; }
+-                if (ab) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
++                if (aborted()) { e = "prefill DP: the other path stopped (the drafter's chunks)"; return false; }
+             }
+             const core::OnDevice on(drafter_dev);
++            strata::program::draft_kv::tls_foreign_path_chunk = !on_b;   // (read by generate.cpp's on_chunk, on this thread)
+             const bool ok = orig(R, T, p0, e);
++            strata::program::draft_kv::tls_foreign_path_chunk = false;
+             ord->next = p0 + T;
+             ord->cv.notify_all();
+             return ok;
+         };
++        dp_mtp_drain = [ord, run_queued, hand_over_ = hand_over](std::future<bool>& fa) {   // after b's last chunk: a's that are still to come
++            if (!hand_over_) return;
++            std::unique_lock<std::mutex> lk(ord->mu);
++            while (fa.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
++                if (!run_queued()) ord->cv.wait_for(lk, std::chrono::milliseconds(5));
++            }
++        };
+         a.on_chunk = wrap;
+         b.on_chunk = wrap;
+     }
+@@ -10464,6 +10642,7 @@ bool Prefill::run_dp_ex(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n
+         { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
+         a.dp_link_->cv.notify_all();
+     }
++    if (dp_mtp_drain) dp_mtp_drain(fa);
+     const bool ok_a = fa.get();
+     if (mtp_all) { a.on_chunk = nullptr; b.on_chunk = std::move(b_chunk_saved); }   // [claude] STRATA_DP_MTP_ALL
+     if (dpw_timing_env())   // [claude] STRATA_DP_STAGE_TIMING: what each path waited for the other one
+diff --git a/engine/src/program/draft_kv_plan_test.cpp b/engine/src/program/draft_kv_plan_test.cpp
+index d48fdb75c..e4fa23179 100644
+--- a/engine/src/program/draft_kv_plan_test.cpp
++++ b/engine/src/program/draft_kv_plan_test.cpp
+@@ -28,6 +28,12 @@ int main() {
+     check(!dkv::split_env_on("off"), "text that is not a number is off");
+     check(dkv::split_env_on("1"), "1 is on");
+     check(dkv::split_env_on("2"), "any other whole number is on");
++    // [claude] E1117: mode 2
++    check(dkv::split_env_mode(nullptr) == 0 && dkv::split_env_mode("1") == 1 && dkv::split_env_mode("2") == 2, "the mode is the number");
++    check(dkv::split_env_blocks_concurrent(1) && !dkv::split_env_blocks_concurrent(2) && !dkv::split_env_blocks_concurrent(0), "only mode 2 leaves the concurrent read on");
++    check(dkv::split_env_allows(1, true) && dkv::split_env_allows(1, false), "mode 1: every read");
++    check(dkv::split_env_allows(2, false) && !dkv::split_env_allows(2, true), "mode 2: not the concurrent read's chunks");
++    check(!dkv::split_env_allows(0, false), "off is off");
+ 
+     for (const bool env : {false, true})
+         for (const bool native : {false, true}) {
+@@ -57,6 +63,16 @@ int main() {
+             check(!p.try_batched && p.why == nullptr, "no draft layer: nothing tried, nothing said");
+         }
+ 
++    // [claude] E1119: mode 3 = mode 2 + a concurrent read takes E-9 once its allocations were reserved
++    check(!dkv::split_env_blocks_concurrent(3), "mode 3 keeps the concurrent read");
++    check(dkv::split_env_blocks_concurrent(1), "mode 1 still turns the concurrent read off");
++    check(dkv::split_env_allows(3, false), "mode 3, a read alone: E-9");
++    check(dkv::split_env_allows(3, true, true), "mode 3, concurrent read, reserved: E-9");
++    check(!dkv::split_env_allows(3, true, false), "mode 3, concurrent read, not reserved: the drafter's own pass");
++    check(!dkv::split_env_allows(2, true, true), "mode 2, concurrent read: never E-9");
++    check(dkv::split_env_allows(1, true, false), "mode 1: every chunk");
++    check(!dkv::split_env_allows(0, false, true), "off: never");
++
+     std::printf(g_fail == 0 ? "draft_kv_plan_test: all ok\n" : "draft_kv_plan_test: %d FAILED\n", g_fail);
+     return g_fail == 0 ? 0 : 1;
+ }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index ba5d54afa..719b25f52 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -10134,6 +10134,45 @@ int main(int argc, char** argv) {
+             used += b;
+             sized.push_back((int64_t) nib::slot_bytes(pr.first));
+         }
++        // [claude] E1101: a stage's cache has one slot per profiled pair, so a pack of small blobs (GSQ-RCO Q4_K_S: 6.84 GiB for
++        // CUDA1's 4352 pairs) leaves VRAM free and still cannot lend the largest chunk's buffers (4376 slots at 16384 tokens) - the
++        // request's chunk is halved and the DP read refused.  Rule (native pack, every profiled pair fits, the prompt path borrows):
++        // spare slots of the largest profiled size are added after the pairs until the cache holds the bytes the largest chunk
++        // needs (Prefill::bytes_needed at --prefill-chunk) plus the kept head (g_lend_keep slots) plus 2%, while they fit `room`.
++        // A cache that is already that large, or that `room` cut short of its pairs, is unchanged.
++        // STRATA_STAGE_CACHE_PAD_MIB=N overrides the rule: N MiB of spare slots (0: none).
++        if (native_pack && sized.size() == st.profile.size() && !sized.empty()) {
++            const char* pv = std::getenv("STRATA_STAGE_CACHE_PAD_MIB");
++            const int64_t big = *std::max_element(sized.begin(), sized.end());
++            const int64_t b = strata::core::ExpertCache::slot_stride(big, slot_guard);
++            int64_t pad_cap = 0;
++            int64_t need = 0;
++            if (pv != nullptr) pad_cap = (int64_t) std::atoll(pv) * 1048576;
++            else if (o.prefill_chunk > 0 && pf_borrow) {
++                // counted in slots as the loan is (cache_slots_for at the request): the chunk's bytes over the smallest profiled
++                // slot, plus the kept head, plus 5% (the request's tail and the slots' mixed sizes move the count; E1101: the bytes
++                // alone came out below the 4376 slots the 16K request asked of a 4352-slot cache)
++                need = (int64_t) strata::prefill::Prefill::bytes_needed(g, st.ss, o.prefill_chunk, true);
++                const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized.begin(), sized.end()), slot_guard);
++                int64_t want_slots = (need + small - 1) / small;
++                want_slots += want_slots / 20 + g_lend_keep;
++                // E1101 (S13): that count is the stage's own read only (4191 slots here) - a DP read also lays the foreign session
++                // (STRATA_DP_LAZY, ~1 GiB) and its staged rows in the loan (4376 slots at the request), sizes this point does not
++                // know.  So the rule does what a cache cut short by `room` already does - it takes the room - up to twice that
++                // count (a small model does not take the whole card).
++                want_slots *= 2;
++                pad_cap = want_slots > (int64_t) sized.size() ? (want_slots - (int64_t) sized.size()) * b : 0;
++                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d rule: up to %lld slots (twice the largest chunk's own loan), the "
++                                     "cache has %zu, room for %lld more\n", st.dev, (long long) want_slots, sized.size(), (long long) ((room - used) / b));
++            }
++            int64_t added = 0, n_add = 0;
++            while (added + b <= pad_cap && used + b <= room) { sized.push_back(big); used += b; added += b; ++n_add; }
++            if (pv != nullptr || n_add > 0 || pad_cap > 0)
++                std::fprintf(stderr, "strata generate: stage cache spare slots: CUDA%d +%lld slots (%.0f MiB) after its %zu profiled pairs, for the "
++                                     "prompt path's loan (%s; the largest chunk needs %.0f MiB)\n", st.dev, (long long) n_add, added / 1048576.0,
++                             st.profile.size(), pv != nullptr ? "STRATA_STAGE_CACHE_PAD_MIB" : pad_cap > added ? "rule, cut by the room" : "rule",
++                             need / 1048576.0);
++        }
+         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
+         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
+         // try said.  Nothing changes when the first open works.
+@@ -15132,6 +15171,10 @@ int main(int argc, char** argv) {
+         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
+         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
+         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
++        // [claude] E1117: =2 keeps E-9 off the concurrent read's chunks (see draft_kv_plan.hpp)
++        static const int split_mtp_mode = strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH"));
++        bool conc_read_now = false;   // set around the concurrent read (STRATA_PIPED_CONCURRENT), read by on_chunk
++        int64_t conc_e9_rows = 0;   // [claude] E1119 (=3): the chunk rows this concurrent read's E-9 allocations were made for (0: not made)
+         // [claude] STRATA_MTP_PREFILL_TAIL=1 (opt-in, E988): in a DP read that ends the prompt, each GPU's last chunk has its
+         // draft layer K/V pass only queued on the drafter's stream (E-4, sync false), so it runs during the refill after the
+         // read instead of before it.  The rows it reads (each path's m.R) are in the lent cache slots: the refill copies the
+@@ -15165,15 +15208,30 @@ int main(int argc, char** argv) {
+             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
+             bool batched = false;
++            // [claude] E1123 STRATA_DP_MTP_PEER=1: a DP read's other path's chunk (this call is on that path's thread) builds
++            // the K/V on its own card and sends the rows over (Prefill::draft_kv_peer) instead of the drafter's own pass
++            static const bool dp_mtp_peer = [] { const char* v = std::getenv("STRATA_DP_MTP_PEER"); return v != nullptr && v[0] == '1'; }();
++            const bool foreign_chunk = strata::program::draft_kv::tls_foreign_path_chunk;
+             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
+-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
++                use_mtp, multi_gpu, split_mtp_batch && !mtp_first && strata::program::draft_kv::split_env_allows(split_mtp_mode, conc_read_now, T <= conc_e9_rows) &&
++                    (!foreign_chunk || (dp_mtp_peer && stages.size() == 1)),
++                strata::core::native_embed() != nullptr);
+             if (dkv.try_batched || dkv.why != nullptr) {
+                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
+                 const char* why = dkv.why;
+-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
++                if (dkv.try_batched && foreign_chunk) {
++                    const char* pwhy = nullptr;
++                    batched = sp.draft_kv_peer(mtp, R_rows, nxt.data(), T, p0, e, &pwhy);
++                    static bool said_peer = false;
++                    if (!said_peer && !batched && e.empty()) {
++                        said_peer = true;
++                        std::fprintf(stderr, "strata serve: STRATA_DP_MTP_PEER=1 declined, the drafter's own pass runs for the "
++                                             "other path's chunks: %s\n", pwhy != nullptr ? pwhy : "no reason given");
++                    }
++                } else if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                 if (multi_gpu) {   // once per process: what this env did
+                     static bool said = false;
+-                    if (!said && (batched || (e.empty() && why != nullptr))) {
++                    if (!said && !foreign_chunk && (batched || (e.empty() && why != nullptr))) {
+                         said = true;
+                         if (batched)
+                             std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
+@@ -15184,6 +15242,13 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
++            {   // [claude] E1125 debug (STRATA_DRAFT_KV_COUNT=1): which way each chunk's draft-layer K/V went
++                static const bool kv_count = [] { const char* v = std::getenv("STRATA_DRAFT_KV_COUNT"); return v != nullptr && v[0] == '1'; }();
++                if (kv_count && use_mtp)
++                    std::fprintf(stderr, "strata draft kv count: %lld rows at %lld: %s%s\n", (long long) T, (long long) p0,
++                                 batched ? (foreign_chunk ? "peer E-9" : "E-9") : "own pass",
++                                 conc_read_now ? " (concurrent read)" : "");
++            }
+             // [claude] STRATA_MTP_PREFILL_TAIL: a path's last chunk of the read (b's ends it; a's leaves less than its own
+             // size, which only the last chunk - the other path's - can be: either plan alternates a, b and ends on b)
+             bool tail_q = false;
+@@ -21932,7 +21997,8 @@ int main(int argc, char** argv) {
+                     };
+                     strata::program::ConcurrentReadSetup s;
+                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
+-                    s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
++                    s.split_mtp_batch = strata::program::draft_kv::split_env_blocks_concurrent(
++                        strata::program::draft_kv::split_env_mode(std::getenv("STRATA_SPLIT_MTP_BATCH")));   // [claude] E1117: =2 does not
+                     s.fs_slots = env_on("STRATA_FS_SLOTS");
+                     s.pcie_dma = o.pcie_mode == "dma";
+                     // (--remote-expert-opt works only through a helper cache, so without one it does not count)
+@@ -21962,6 +22028,26 @@ int main(int argc, char** argv) {
+                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
+                     // can wait for the device, #31)
+                     if (use_mtp && !mtp.reserve_prefill(C, e)) return false;
++                    // [claude] E1119 STRATA_SPLIT_MTP_BATCH=3: E-9's allocations too (the int8 path's activation buffers grow with
++                    // E-9's 4x-row product, its upload slot is the last stage's), so this read's chunks can take E-9
++                    conc_e9_rows = 0;
++                    if (use_mtp && split_mtp_mode == 3 && multi_gpu) {
++                        const char* rwhy = nullptr;
++                        std::string re;
++                        const bool conc_e9_reserved = stages.back()->sp.reserve_draft_kv(mtp, C, re, &rwhy);
++                        if (conc_e9_reserved) conc_e9_rows = C;
++                        static bool said = false;
++                        if (!said) {
++                            said = true;
++                            if (conc_e9_reserved)
++                                std::fprintf(stderr, "strata batch: STRATA_SPLIT_MTP_BATCH=3: the batched draft K/V's buffers reserved "
++                                                     "for chunks of %lld rows; a read beside decoding slots takes E-9\n", (long long) C);
++                            else
++                                std::fprintf(stderr, "strata batch: STRATA_SPLIT_MTP_BATCH=3: the batched draft K/V could not be reserved "
++                                                     "(%s); a read beside decoding slots keeps the drafter's own pass\n",
++                                             !re.empty() ? re.c_str() : rwhy != nullptr ? rwhy : "no reason given");
++                        }
++                    }
+                     if (!sp.reserve_uploads(C))
+                         std::fprintf(stderr, "strata batch: the prompt path's pinned upload slots could not be "
+                                              "reserved (they grow at first use)\n");
+@@ -22131,6 +22217,7 @@ int main(int argc, char** argv) {
+                         bool read_ok = true;
+                         std::string read_err;
+                         in_prompt_read = true;
++                        conc_read_now = true;   // [claude] E1117 (STRATA_SPLIT_MTP_BATCH=2)
+                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+                         share_gate();   // on this thread, before the reader starts
+                         std::thread reader([&] {
+@@ -22186,6 +22273,7 @@ int main(int argc, char** argv) {
+                             seen = in_lines.size();
+                         }
+                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
++                        conc_read_now = false;
+                         sp.stop_at_chunk = nullptr;
+                         in_prompt_read = false;
+                         if (!pump_ok || !pipe_drain()) {
+diff --git a/engine/tests/cuda/prefill_expert_paths_bench.cpp b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+index b9593fcf9..2a9beb504 100644
+--- a/engine/tests/cuda/prefill_expert_paths_bench.cpp
++++ b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+@@ -707,6 +707,10 @@ const std::vector<Pair>& all_pairs() {
+         {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"},
+         // Qwen4-35B-A3B UD-IQ4_XS: IQ4_XS gate/up, Q4_K down (the int8 kernels take it with STRATA_I8_Q4K_DOWN=1)
+         {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
++        // GSQ-RCO Q4_K_S (E1102): the other pairs of its 40 layers (Q2_K / Q3_K gate/up with STRATA_EXPERT_I8_KQUANTS)
++        {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, "IQ4_XS / IQ4_XS"}, {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},
++        {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},     {GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, "Q3_K / IQ4_XS"},
++        {GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, "Q2_K / IQ4_XS"},     {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, "Q3_K / Q4_K"},
+         // NVFP4 (ModelOpt packs: Strata's GPTQ pack, NVIDIA's): NVFP4 gate/up and down, the blob's tail = the per-expert scales
+         {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+     return pairs;
+diff --git a/engine/tests/prefill/i8_expert_rule_test.cpp b/engine/tests/prefill/i8_expert_rule_test.cpp
+index 08a7b985b..d84b5a372 100644
+--- a/engine/tests/prefill/i8_expert_rule_test.cpp
++++ b/engine/tests/prefill/i8_expert_rule_test.cpp
+@@ -3,15 +3,129 @@
+ // other card keeps MMQ.  STRATA_EXPERT_I8=1 asks for them on any card, =0 goes back to the old kernels on the class.  No GPU, no model.
+ #include <cstdio>
+ #include <initializer_list>
++#include <random>
+ 
+ #include "strata/kernels/i8_expert_rule.hpp"
++#include "strata/kernels/i8_q2k.hpp"
++#include "strata/kernels/i8_q3k.hpp"
+ 
+ using namespace strata::kernels;
+ 
+ static int failed = 0;
+ #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
+ 
++// Compare the packed decoder with one scalar code and scale at a time, including
++// opposite activation signs, both scale extremes and byte boundaries.
++static void check_q3k() {
++    std::mt19937 rng(11);
++    for (int trial = 0; trial < 1024; ++trial) {
++        uint8_t b[108];
++        for (auto& v : b) v = (uint8_t) rng();
++        if (trial < 8) {
++            for (int j = 0; j < 32; ++j) b[j] = j & 1 ? 255 : 0;
++            for (int j = 32; j < 96; ++j) b[j] = (uint8_t) ((trial & 3) * 0x55);
++            for (int j = 96; j < 108; ++j) b[j] = trial < 4 ? 0 : 255;
++        }
++        auto pair = [&](int i) { return b[i] | (uint32_t(b[i + 1]) << 8); };
++        for (int ib = 0; ib < 8; ++ib) {
++            const int bank = 32 + 32 * (ib / 4);
++            const auto scales = i8_q3k_scales(pair(96 + 2 * (ib % 4)), pair(104 + 2 * (ib % 2)), ib);
++            int dot = 0, ref = 0;
++            for (int j = 0; j < 32; j += 4) {
++                const auto codes = i8_q3k_codes(pair(bank + j) | (pair(bank + j + 2) << 16), pair(j) | (pair(j + 2) << 16), ib);
++                const int i = 2 * ib + j / 16;
++                const int scale = ((b[96 + i % 8] >> (4 * (i / 8))) & 15) + 16 * ((b[104 + i % 4] >> (2 * (i / 4))) & 3) - 32;
++                const int packed_scale = int((scales >> (8 * (j / 16))) & 255) - 32;
++                CHECK(packed_scale == scale);
++                for (int lane = 0; lane < 4; ++lane) {
++                    const int l = j + lane;
++                    const int code = ((b[bank + l] >> (2 * (ib % 4))) & 3) - ((b[l] & (1 << ib)) ? 0 : 4);
++                    const int packed_code = int((codes >> (8 * lane)) & 255);
++                    CHECK(packed_code == (code & 255));
++                    const int a = trial < 8 ? (j < 16 ? 127 : -127) : int(rng() % 255) - 127;
++                    dot += a * (packed_code < 128 ? packed_code : packed_code - 256) * packed_scale;
++                    ref += a * code * scale;
++                }
++            }
++            CHECK(dot == ref);
++        }
++    }
++}
++
++// Compare the packed Q2_K decoder and int16x2 activation-sum packing against
++// scalar expressions, including unequal half minima with zero total activation sum.
++static void check_q2k() {
++    std::mt19937 rng(10);
++    for (int s0 : {-2048, -2032, -1, 0, 1, 2032}) {
++        for (int s1 : {-2048, -2032, -1, 0, 1, 2032}) {
++            const uint32_t packed = i8_q2k_pack_sums(s0, s1);
++            CHECK(i8_q2k_sum0(packed) == s0);
++            CHECK(i8_q2k_sum1(packed) == s1);
++        }
++    }
++    for (int trial = 0; trial < 1024; ++trial) {
++        uint8_t b[80];
++        for (auto& v : b) v = (uint8_t) rng();
++        if (trial < 8) {
++            for (int j = 0; j < 16; ++j) b[j] = (j & 1) ? 0x0Fu : 0xF0u;   // alternating extreme scale and min nibbles
++            for (int j = 16; j < 80; ++j) b[j] = (uint8_t) ((trial & 3) * 0x55);
++        }
++        auto word = [&](int i) {
++            return (uint32_t) b[i] | ((uint32_t) b[i + 1] << 8) | ((uint32_t) b[i + 2] << 16) | ((uint32_t) b[i + 3] << 24);
++        };
++        for (int ib = 0; ib < 8; ++ib) {
++            const int bank = 16 + 32 * (ib / 4);
++            const uint32_t sc0 = b[2 * ib], sc1 = b[2 * ib + 1];
++            const int s0 = (int) (sc0 & 15u), s1 = (int) (sc1 & 15u);
++            const int m0 = (int) (sc0 >> 4), m1 = (int) (sc1 >> 4);
++            int dot = 0, ref_dot = 0, sum0 = 0, sum1 = 0;
++            for (int j = 0; j < 32; j += 4) {
++                const uint32_t codes = i8_q2k_codes(word(bank + j), j < 16 ? sc0 : sc1, ib);
++                const int sc = j < 16 ? s0 : s1;
++                for (int lane = 0; lane < 4; ++lane) {
++                    const int l = j + lane;
++                    const int q = (b[bank + l] >> (2 * (ib & 3))) & 3;
++                    const int packed_q = (int) ((codes >> (8 * lane)) & 255u);
++                    CHECK(packed_q == q * sc && packed_q <= 45);
++                    // First 8 trials force sum0 = +2032, sum1 = -2032 (total sum = 0).
++                    const int a = trial < 8 ? (j < 16 ? 127 : -127) : (int) (rng() % 255) - 127;
++                    dot += a * packed_q;
++                    ref_dot += a * q * sc;
++                    if (j < 16) sum0 += a; else sum1 += a;
++                }
++            }
++            const uint32_t ps = i8_q2k_pack_sums(sum0, sum1);
++            CHECK(dot == ref_dot);
++            CHECK(i8_q2k_sum0(ps) == sum0 && i8_q2k_sum1(ps) == sum1);
++            CHECK(m0 * i8_q2k_sum0(ps) + m1 * i8_q2k_sum1(ps) == m0 * sum0 + m1 * sum1);
++        }
++    }
++}
++
+ int main() {
++    check_q3k();
++    check_q2k();
++    CHECK(i8_kquants_level(nullptr) == 0);
++    for (const char* text : {"", "0", "01", "1 ", "2 ", "3", "11", "-1", "yes"}) {
++        CHECK(i8_kquants_level(text) == 0);
++        CHECK(!i8_q3k_enabled(text, 2048, 512));
++        CHECK(!i8_q2k_enabled(text, 2048, 512));
++    }
++    CHECK(i8_kquants_level("1") == 1 && i8_kquants_level("2") == 2);
++    CHECK(i8_q3k_enabled("1", 2048, 512) && !i8_q2k_enabled("1", 2048, 512));
++    CHECK(i8_q3k_enabled("2", 2048, 512) && i8_q2k_enabled("2", 2048, 512));
++    CHECK(!i8_q3k_enabled("1", 2048, 640) && !i8_q3k_enabled("1", 2560, 512));
++    CHECK(!i8_q2k_enabled("2", 2048, 640) && !i8_q2k_enabled("2", 2560, 512));
++    for (bool rdna23 : {false, true}) {
++        CHECK(!i8_tile8_allowed(10, 10, rdna23));
++        CHECK(!i8_tile8_allowed(10, 42, rdna23));
++        CHECK(!i8_tile8_allowed(42, 10, rdna23));
++        CHECK(!i8_tile8_allowed(11, 11, rdna23));
++        CHECK(!i8_tile8_allowed(11, 42, rdna23));
++        CHECK(!i8_tile8_allowed(23, 11, rdna23));
++        CHECK(i8_tile8_allowed(23, 42, rdna23));
++        CHECK(i8_tile8_allowed(12, 14, rdna23) == rdna23);
++    }
+     // the state of the variable
+     CHECK(i8_switch_parse(nullptr) == -1);
+     CHECK(i8_switch_parse("") == -1);
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 97e122d47..a1c2542db 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -7414,6 +7414,42 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_EXPERT_I8_KQUANTS",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/iq_kernels.cu",
++     "line": 8334,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1372",
++    "docs/DETAILS.md:1373"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "kernels",
++   "note": "1 enables Q3_K and 2 enables both Q3_K and Q2_K gate/up and down for tiled int8 prompt experts in CUDA and HIP q4_lite builds at 2048 x 512. Off by default. Tiles 2 to 4 only. May change answers. The usual routing, exact modes and Q4_K down restrictions still apply.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_EXPERT_NIBBLE",
+    "backends": [

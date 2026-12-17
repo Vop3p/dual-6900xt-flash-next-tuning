@@ -177,3 +177,20 @@ It adds the persistent SSD conversation tier on a layer split (idle / stop write
 slot RoPE sharing, the pipelined-window graph fix, the compact upload of a Q8_0 PLE table, and `STRATA_DP_KV_RESET`
 (after a data-parallel read each owner evicts the K/V blocks the other card read; without it 12-15 of 30 16K retrieval prompts
 answered wrong, with `=2` 0 of 30, read speed unchanged). All opt-in. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+## `0011-q4dec-dppeer-qwen4-2x6900xt.patch` - Qwen4 production since 12-17: draft-layer prompt K/V batched on both cards of a data-parallel read
+
+A plain diff against the tree after `0010`; the tip of [`Vop3p/Strata:prod/q4dec-dppeer`](https://github.com/Vop3p/Strata/tree/prod/q4dec-dppeer)
+(two commits: the 12-16 evening build, then the 12-17 one). Built with `-DSTRATA_GEOMETRY=q4_lite -DSTRATA_I8_FOLD=ON`.
+Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+| Change | What it does | Measured here |
+|---|---|---|
+| ports of upstream [#8738](https://github.com/Niko1221/Strata/pull/8738) (lucasezer), [#9914](https://github.com/Niko1221/Strata/pull/9914) / [#9921](https://github.com/Niko1221/Strata/pull/9921) (ibbobud) | int8 prompt-expert kernels for i-quant, Q3_K and Q2_K down layers | with a Q4_K_S quant every expert layer of the prompt read runs on int8 kernels |
+| `STRATA_I8_KQ_TILE8=1`, build option `STRATA_I8_FOLD` | tile 8 for K-quant layers; the integer sub-block scale folded into the float base | part of the 12-16 evening build (16K read 3,880 -> 4,402) |
+| `STRATA_MTP_PREFILL_WIDE=128` | the draft layer's own prompt pass in wide groups on the int8 tile kernels | target logits byte-identical; drafts differ |
+| `STRATA_SPLIT_RING_DP=192` | a deeper streamed ring for the data-parallel read's chunks of 8,192 tokens and more | removes a wait on copies; logits byte-identical |
+| `STRATA_SPLIT_MTP_BATCH=2` + `STRATA_DP_MTP_PEER=1` | upstream's batched draft-layer K/V ("E-9") beside the data-parallel read: each card builds the K/V of its own chunks; the card without the drafter works from copies of the drafter's ten tensors (18.7 MiB) and sends the rows over in batches of 4,096 | reads 32K +8.0%, 128K +0.8%, 16K / 32K before a generation +6.3%; target logits byte-identical; drafts accepted 82.7-83.2% against 83.2-83.3% |
+| `STRATA_SPLIT_MTP_BATCH=3` | the same batched K/V for a read beside decoding slots, after reserving its buffers | stable, no gain measured (those chunks are 256-512 rows); not used |
+
+All opt-in.
