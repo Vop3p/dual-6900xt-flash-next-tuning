@@ -15,6 +15,41 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-17, evening): UD-Q4_K_XL on the same build, and where decode time goes
+
+**Result:** UD-Q4_K_XL decodes at the same speed as Q4_K_S on this build and reads prompts 2-9% slower. Both keep 100% of the experts in VRAM and read all 40 layers on the int8 kernels. Posted upstream as [#10156](https://github.com/Niko1221/Strata/issues/10156).
+
+Same binary, same protocol (`benchmark.py`, parallel 1, two cold starts x two runs, range over the four requests). The UD-Q4_K_XL arm drops `STRATA_EXPERT_I8_KQUANTS` and `STRATA_I8_KQ_TILE8`, which only serve Q4_K_S's Q2_K / Q3_K layers. The two files were measured five hours apart in the same boot, not interleaved.
+
+| Prompt | Prompt tok/s, UD-Q4_K_XL | Prompt tok/s, Q4_K_S | Decode, UD-Q4_K_XL | Decode, Q4_K_S |
+|---:|---:|---:|---:|---:|
+| 4,096 | 2,501-2,528 | 2,564-2,588 | 171.4-172.8 | 168.7-170.6 |
+| 16,384 | 4,113-4,149 | 4,346-4,371 | 159.9-162.6 | 150.5-169.7 |
+| 32,768 | 4,479-4,522 | 4,864-4,900 | 148.0-156.1 | 148.8-158.3 |
+| 131,072 | 4,762-4,890 | 5,193-5,340 | 136.4-145.9 | 138.2-145.8 |
+
+Drafts accepted 74-75% with either file; 0 faults and 0 stalled windows in 32 requests. Q4_K_S stays in production: same decode, faster reads, experts 4.1 GiB smaller, and the same tier on source-text NLL (4.2474 against 4.2608, inside the noise).
+
+**Where a decode window goes (Q4_K_S, `STRATA_PIPELINE_TRACE`, 740 windows, 12.7 ms each).** The trace did not change the speed.
+
+| On the critical path | ms per window | Share |
+|---|---:|---:|
+| First card | 5.67 | 44.5% |
+| Second card | 4.91 | 38.6% |
+| Draft chain | 1.61 | 12.6% |
+| Rollback drain + host | 0.54 | 4.2% |
+
+- 44% of windows were speculative ones that landed on the path (9.8 ms each); the rest started fresh (15.0 ms).
+- The first card idles 2.8 ms a window, almost all of it waiting for the draft chain. The chain is launched only after the previous window's verdict, and each step needs the previous step's residual.
+- A draft step is about 1 ms; the head GEMV is 35-40% of it and already reads at about 480 GB/s.
+- Replaying the trace with the chain at zero cost gives -10.5% per window, at half cost -6.2%. These are replay ceilings, not measurements of a change.
+
+**Tried and rejected: `--mtp-q4 head`** (draft head as Q4_0, 117 MiB read per step instead of 170). Decode +1.7% at 4K in both pairs, no direction at 32K, acceptance 77% -> 75% at 4K, and the output text changes because different drafts regroup the windows.
+
+**Not started:** launching the chain earlier and skipping the head on forced steps. Together they are worth an estimated 3-4% of decode, not measured; the second gives up the gate that catches a disagreeing forced token. Parked.
+
+**Read and set aside:** two community forks with large claims on RDNA2/RDNA3 (#9239, #9039). Their fast paths are guarded to IQ4_XS + Q4_K, no layer split, or a DFlash2 drafter, so none of it runs in this configuration. Tensor-parallel decode (#9900, two 3090s) measured +2.3-4.7% over a layer split once MTP is on, with 32K reads 2.1-2.2x slower; it is CUDA-only today.
+
 ## Update (2026-12-17): the draft layer's prompt K/V, batched on both cards
 
 **Result:** with `STRATA_SPLIT_MTP_BATCH=2` and `STRATA_DP_MTP_PEER=1` a 32K prompt reads **8.0% faster** (4,604 -> 4,972 tok/s), a 16K or 32K prompt before a generation 6.3% faster, 128K 0.8% faster. The target model's logits are byte-identical; only the draft layer's cache is built another way, and drafts are accepted at the same rate (82.7-83.2% against 83.2-83.3%).
@@ -130,8 +165,12 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I reported "+5-7%" from a build that was corrupting memory**, and had to withdraw it. A number measured beside a fault is not a number.
 - **I built a variant for reads beside generating slots without first reading how large those chunks are.** They are 256-512 rows, where batching gains nothing; 45 minutes of GPU for a result the log lines already gave.
 - **One card's SMU had hung for a day before I looked at the kernel log.** Its temperature was unreadable and its fan uncontrolled through all of these runs. Check `journalctl -k` and both cards' sensors at the start of every session.
+- **I predicted UD-Q4_K_XL would decode 5-15% slower** from an older comparison against IQ4_XS, made when only 98% of its experts fit. On this build it is level. An old A/B does not carry over to a different baseline and residency.
+- **I said window overlap was "already on" without saying it covers only about half the windows,** and gave a 7-8% ceiling for the draft chain that left out the fresh windows, which also wait for it (10.5% by replay).
+- **I said a smaller draft head would leave the output text unchanged.** Different drafts regroup the windows, and the text differs.
 
 ## Changelog
 
 - 2026-12-04: first version. Builds E999–E1010: llama.cpp slot, PR #7774 on gfx1030, switch ports, Q4_K down, precision check, comparison against llama.cpp, upstream fixes.
 - 2026-12-17: update section for the 12-16 evening and 12-17 builds (E1110-E1128): Q4_K_S all-int8 prompt experts, draft-layer prompt K/V batched on both cards; patch 0011; four more mistakes.
+- 2026-12-17 (evening): UD-Q4_K_XL on the same build (E1144), decode window breakdown and `--mtp-q4 head` rejection (E1141-E1142), fork and tensor-parallel reading (E1140); upstream report #10156; three more mistakes.
