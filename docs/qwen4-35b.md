@@ -15,6 +15,26 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-18): upstream PR #10118's prompt attention, at FP32-level error
+
+**Result:** the prompt's attention now uses the layout of upstream PR [#10118](https://github.com/Niko1221/Strata/pull/10118) (one wave per query and KV head, one cache cell per lane, dot2 instructions) with its two FP16 roundings taken out. Prompt reads are **+4.6% / +6.8% / +8.1%** at 4K / 16K / 32K against the previous production kernel, decode is unchanged, and accuracy is the same tier as an FP32 summation-order change, not better.
+
+| Prompt attention (`STRATA_PROMPT_ATTN_RDNA2`) | Unit error vs FP64, 32K | Kernel, 32K, 2,048 queries | Prompt 4K / 16K / 32K (tok/s) | Decode 4K / 16K / 32K |
+|---|--:|--:|--:|--:|
+| main's split-and-merge decode kernel | 2.0e-6 | 13.0 ms | not run | |
+| `1`, previous production ([#3381](https://github.com/Niko1221/Strata/pull/3381)) | 1.5e-6 | 11.6 ms | 2,561 / 4,337 / 4,864 | 169 / 158 / 157 |
+| `3`, #10118's kernel unchanged | 2.0e-3 | 3.9 ms | about +12% at 32K (earlier run) | |
+| `6`, one FP16 rounding left | 5.2e-4 | 4.0 ms | 2,713 / 4,773 / 5,444 | 164 / 160 / 163 |
+| **`8`, production since 12-18** | **4.6e-6** | **6.4 ms** | **2,678 / 4,633 / 5,258** | 170 / 164 / 155 |
+
+benchmark.py protocol, parallel 1, three alternating cold-start rounds of two reads per length, medians (E1168). Every request: [`data/qwen4-35b-prompt-attn-mode8-e1168.csv`](../data/qwen4-35b-prompt-attn-mode8-e1168.csv).
+
+**Accuracy.** Source-text NLL over 4,051 scored positions: KL median 0.0215 against 0.0219 for the FP32 summation-order change, the top-1 token changes at 486 positions against 485 for that change, intervals cross zero. #10118's unchanged kernel is the same tier on this protocol (KL median 0.0215). 16K retrieval 30 of 30, a 128K needle, two concurrent 16K requests and an image prompt pass; the sanity set gives the production 8 of 12.
+
+**How.** q is stored per (query, head) as an int16 high part plus an int16 remainder, and q·k runs on `v_dot2_i32_i16` (exact integer sums). The V scale is folded into p, and p×scale is stored as an FP16 high part plus its FP16 remainder against the exact V codes. Both parts are needed: the test reports the maximum error, and the two roundings are the same size (q alone 0.4–0.6e-3, p alone 0.3e-3), so removing one barely moves it.
+
+**Source for this section:** branch [`Vop3p/Strata:prod/q4dec-pa8`](https://github.com/Vop3p/Strata/tree/prod/q4dec-pa8) = `prod/q4dec-dppeer` + [`patches/strata/0012-q4dec-pa8-qwen4-2x6900xt.patch`](../patches/strata/0012-q4dec-pa8-qwen4-2x6900xt.patch); set `STRATA_PROMPT_ATTN_RDNA2=8`. Unset, the default path is unchanged.
+
 ## Update (2026-12-17, evening): UD-Q4_K_XL on the same build, and where decode time goes
 
 **Result:** UD-Q4_K_XL decodes at the same speed as Q4_K_S on this build and reads prompts 2-9% slower. Both keep 100% of the experts in VRAM and read all 40 layers on the int8 kernels. Posted upstream as [#10156](https://github.com/Niko1221/Strata/issues/10156).
@@ -168,9 +188,12 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I predicted UD-Q4_K_XL would decode 5-15% slower** from an older comparison against IQ4_XS, made when only 98% of its experts fit. On this build it is level. An old A/B does not carry over to a different baseline and residency.
 - **I said window overlap was "already on" without saying it covers only about half the windows,** and gave a 7-8% ceiling for the draft chain that left out the fresh windows, which also wait for it (10.5% by replay).
 - **I said a smaller draft head would leave the output text unchanged.** Different drafts regroup the windows, and the text differs.
+- **My first port of #10118's kernel borrowed a buffer that overlapped the attention gate** when a chunk was large. Every NLL result before the fix (E1153–E1160) was wrong, in both directions, and I nearly reported the upstream kernel as inaccurate. Read the buffer carve of every caller, on both cards' paths, before trusting a precision number.
+- **I judged an error source by removing it alone.** The unit test reports a maximum, so with two sources of the same size removing either one shows almost nothing; attribute by keeping one source and making the rest exact.
 
 ## Changelog
 
 - 2026-12-04: first version. Builds E999–E1010: llama.cpp slot, PR #7774 on gfx1030, switch ports, Q4_K down, precision check, comparison against llama.cpp, upstream fixes.
 - 2026-12-17: update section for the 12-16 evening and 12-17 builds (E1110-E1128): Q4_K_S all-int8 prompt experts, draft-layer prompt K/V batched on both cards; patch 0011; four more mistakes.
 - 2026-12-17 (evening): UD-Q4_K_XL on the same build (E1144), decode window breakdown and `--mtp-q4 head` rejection (E1141-E1142), fork and tensor-parallel reading (E1140); upstream report #10156; three more mistakes.
+- 2026-12-18: update section for the prompt attention of PR #10118 at FP32-level error (E1153-E1169), patch 0012, two more mistakes.

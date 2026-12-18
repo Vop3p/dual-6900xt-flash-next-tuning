@@ -97,6 +97,11 @@ prefixes answer wrong), `STRATA_MTP_PREFILL_WIDE=128`, `STRATA_SPLIT_RING_DP=192
 12-04 config. Do not retry: `STRATA_SPLIT_MTP_BATCH=3` (no gain, those chunks are 256-512 rows), `STRATA_DP_MTP_ALL=0` (as fast,
 but fewer drafts accepted), handing the other path's chunks to the drafter's thread (-2.6% at 128K).
 
+Since 12-18 production is `Vop3p/Strata:prod/q4dec-pa8` (= `prod/q4dec-dppeer` + `patches/strata/0012`) with
+`STRATA_PROMPT_ATTN_RDNA2=8`: upstream PR #10118's prompt attention with q and p stored in two parts, unit error 4.4e-6 to 6.7e-6,
+prompt +4.6% / +6.8% / +8.1% at 4K / 16K / 32K (E1168, benchmark.py protocol: 2,678 / 4,633 / 5,258), decode unchanged.
+Do not use mode 3 (#10118 unchanged, FP16-level error) or 9 (spills).
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs

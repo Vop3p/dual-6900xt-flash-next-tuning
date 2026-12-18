@@ -194,3 +194,18 @@ Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
 | `STRATA_SPLIT_MTP_BATCH=3` | the same batched K/V for a read beside decoding slots, after reserving its buffers | stable, no gain measured (those chunks are 256-512 rows); not used |
 
 All opt-in.
+
+## `0012-q4dec-pa8-qwen4-2x6900xt.patch` - Qwen4 production since 12-18: upstream PR #10118's prompt attention at FP32-level error
+
+One commit on top of `0011`; the tip of [`Vop3p/Strata:prod/q4dec-pa8`](https://github.com/Vop3p/Strata/tree/prod/q4dec-pa8).
+Same build options as `0011`. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+| `STRATA_PROMPT_ATTN_RDNA2` | What it does | Measured here |
+|---|---|---|
+| `3` | [#10118](https://github.com/Niko1221/Strata/pull/10118)'s kernel unchanged: one wave per (query, KV head), one cache cell per lane, FP16 q, p and v | 3.0x the mode-1 kernel; unit error 2.0e-3 against FP64 |
+| `4`, `6`, `7` | int16 q on `v_dot2_i32_i16`; V scale folded into p; p x scale as FP16 high + remainder | steps toward `8`; unit error 1e-3 / 5e-4 / 4e-4 |
+| `8` | `7` with q as two int16 parts | unit error 4.4e-6 to 6.7e-6 (passes main's parity bounds), kernel 1.8x mode 1; prompt +4.6% / +6.8% / +8.1% at 4K / 16K / 32K; NLL same tier |
+| `9` | `6` with q as two int16 parts | spills registers; not used |
+
+All opt-in; unset, the default path is unchanged. The int16 q gets a buffer of its own in the QSA prompt set.
+

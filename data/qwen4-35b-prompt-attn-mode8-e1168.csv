@@ -1,0 +1,55 @@
+arm,round (cold start),request,prompt_tokens,reused,prompt_tok_s,generated,decode_tok_s,drafts_offered,drafts_accepted
+"mode 1 (FP32, previous production)",round a,tokens-4096-run-1,4096,13,2560.8,256,168.8,170,134
+"mode 1 (FP32, previous production)",round a,tokens-4096-run-2,4096,13,2564.2,256,170.3,168,134
+"mode 1 (FP32, previous production)",round a,tokens-16384-run-1,16384,13,4358.6,256,159.6,177,131
+"mode 1 (FP32, previous production)",round a,tokens-16384-run-2,16384,13,4340.5,256,158.6,172,128
+"mode 1 (FP32, previous production)",round a,tokens-32768-run-1,32768,13,4876.8,256,148.5,180,127
+"mode 1 (FP32, previous production)",round a,tokens-32768-run-2,32768,13,4863.2,256,162.9,180,137
+"mode 1 (FP32, previous production)",round b,tokens-4096-run-1,4096,13,2572.3,256,168.7,170,134
+"mode 1 (FP32, previous production)",round b,tokens-4096-run-2,4096,13,2555.1,256,170.1,168,134
+"mode 1 (FP32, previous production)",round b,tokens-16384-run-1,16384,13,4321.1,256,156.8,170,128
+"mode 1 (FP32, previous production)",round b,tokens-16384-run-2,16384,13,4352.1,256,150.5,177,123
+"mode 1 (FP32, previous production)",round b,tokens-32768-run-1,32768,13,4878.4,256,158.3,171,129
+"mode 1 (FP32, previous production)",round b,tokens-32768-run-2,32768,13,4863.2,256,156.3,180,134
+"mode 1 (FP32, previous production)",round c,tokens-4096-run-1,4096,13,2550.4,256,168.6,170,134
+"mode 1 (FP32, previous production)",round c,tokens-4096-run-2,4096,13,2560.2,256,170.1,168,134
+"mode 1 (FP32, previous production)",round c,tokens-16384-run-1,16384,13,4333.4,256,164.6,174,132
+"mode 1 (FP32, previous production)",round c,tokens-16384-run-2,16384,13,4332.1,256,150.4,177,123
+"mode 1 (FP32, previous production)",round c,tokens-32768-run-1,32768,13,4864.7,256,158.3,171,129
+"mode 1 (FP32, previous production)",round c,tokens-32768-run-2,32768,13,4846.8,256,156.3,180,134
+mode 6 (one FP16 rounding left),round a,tokens-4096-run-1,4096,13,2735.1,256,166.3,165,131
+mode 6 (one FP16 rounding left),round a,tokens-4096-run-2,4096,13,2711.7,256,161.6,162,127
+mode 6 (one FP16 rounding left),round a,tokens-16384-run-1,16384,13,4740.1,256,154.5,177,126
+mode 6 (one FP16 rounding left),round a,tokens-16384-run-2,16384,13,4791.2,256,163.1,171,131
+mode 6 (one FP16 rounding left),round a,tokens-32768-run-1,32768,13,5461.1,256,162.2,184,131
+mode 6 (one FP16 rounding left),round a,tokens-32768-run-2,32768,13,5442.3,256,154.4,180,129
+mode 6 (one FP16 rounding left),round b,tokens-4096-run-1,4096,13,2714.6,256,166.2,165,131
+mode 6 (one FP16 rounding left),round b,tokens-4096-run-2,4096,13,2713.5,256,161.7,162,127
+mode 6 (one FP16 rounding left),round b,tokens-16384-run-1,16384,13,4746.6,256,157.5,185,128
+mode 6 (one FP16 rounding left),round b,tokens-16384-run-2,16384,13,4787.3,256,166.0,173,133
+mode 6 (one FP16 rounding left),round b,tokens-32768-run-1,32768,13,5446.2,256,162.6,183,131
+mode 6 (one FP16 rounding left),round b,tokens-32768-run-2,32768,13,5414.6,256,168.7,179,139
+mode 6 (one FP16 rounding left),round c,tokens-4096-run-1,4096,13,2709.4,256,166.2,165,131
+mode 6 (one FP16 rounding left),round c,tokens-4096-run-2,4096,13,2710.3,256,161.5,162,127
+mode 6 (one FP16 rounding left),round c,tokens-16384-run-1,16384,13,4764.3,256,154.5,177,126
+mode 6 (one FP16 rounding left),round c,tokens-16384-run-2,16384,13,4782.1,256,163.0,171,131
+mode 6 (one FP16 rounding left),round c,tokens-32768-run-1,32768,13,5447.0,256,162.8,183,131
+mode 6 (one FP16 rounding left),round c,tokens-32768-run-2,32768,13,5426.9,256,164.4,184,140
+"mode 8 (two-part q and p, production)",round a,tokens-4096-run-1,4096,13,2677.7,256,171.7,185,136
+"mode 8 (two-part q and p, production)",round a,tokens-4096-run-2,4096,13,2663.1,256,167.5,183,135
+"mode 8 (two-part q and p, production)",round a,tokens-16384-run-1,16384,13,4630.5,256,156.7,180,129
+"mode 8 (two-part q and p, production)",round a,tokens-16384-run-2,16384,13,4661.3,256,169.8,173,137
+"mode 8 (two-part q and p, production)",round a,tokens-32768-run-1,32768,13,5275.1,256,161.3,175,135
+"mode 8 (two-part q and p, production)",round a,tokens-32768-run-2,32768,13,5260.8,256,153.8,187,128
+"mode 8 (two-part q and p, production)",round b,tokens-4096-run-1,4096,13,2678.8,256,171.6,185,136
+"mode 8 (two-part q and p, production)",round b,tokens-4096-run-2,4096,13,2663.1,256,167.5,183,135
+"mode 8 (two-part q and p, production)",round b,tokens-16384-run-1,16384,13,4622.2,256,156.6,180,129
+"mode 8 (two-part q and p, production)",round b,tokens-16384-run-2,16384,13,4634.9,256,169.7,173,137
+"mode 8 (two-part q and p, production)",round b,tokens-32768-run-1,32768,13,5272.0,256,161.3,175,135
+"mode 8 (two-part q and p, production)",round b,tokens-32768-run-2,32768,13,5245.8,256,153.7,187,128
+"mode 8 (two-part q and p, production)",round c,tokens-4096-run-1,4096,13,2677.4,256,171.7,185,136
+"mode 8 (two-part q and p, production)",round c,tokens-4096-run-2,4096,13,2694.2,256,167.5,183,135
+"mode 8 (two-part q and p, production)",round c,tokens-16384-run-1,16384,13,4616.2,256,160.1,180,133
+"mode 8 (two-part q and p, production)",round c,tokens-16384-run-2,16384,13,4643.9,256,168.7,176,137
+"mode 8 (two-part q and p, production)",round c,tokens-32768-run-1,32768,13,5255.1,256,157.0,192,132
+"mode 8 (two-part q and p, production)",round c,tokens-32768-run-2,32768,13,5249.0,256,149.8,168,124
