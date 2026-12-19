@@ -15,6 +15,47 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-19): the two-card read's head and loan, idle park, conversation cache across a restart
+
+**Result:** a 16K prompt now reads at **5,907 tok/s** (was 5,268, **+12%**), 32K at 6,135 (+5.6%) and 128K at 6,280 (+2.9%); 4K is unchanged at 3,634 and decode is the same tier. In daily use a conversation turn that switches or continues starts **80-190 ms sooner** at 27K because the previous conversation is parked while the engine waits, and a conversation read back from the SSD after a restart answers a 32K prompt in **0.8 s instead of 5.5 s**.
+
+| Q4_K_S | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| Prompt tok/s, 12-18 night (E1187) | 3,607 | 5,268 | 5,810 | 6,104 |
+| **Prompt tok/s, 12-19 (E1216)** | **3,634** | **5,907** | **6,135** | **6,280** |
+| First token | 1.15 s | 2.8 s | 5.5 s | 20.9-21.0 s |
+| Decode tok/s (median) | 168 | 162 | 152 | 145 |
+
+| UD-Q4_K_XL | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| Prompt tok/s, 12-18 night (E1187) | 3,186 | 4,687 | 5,149 | 5,491 |
+| **Prompt tok/s, 12-19 (E1216)** | **3,207** | **5,165** | **5,385** | **5,626** |
+| Decode tok/s (median) | 169 | 162 | 150 | 138 |
+
+benchmark.py protocol: parallel 1, two cold starts per file, two reads per length in each, medians; 32 of 32 requests finished, no GPU faults, no stalls, drafts accepted 74%. Every request: [`data/qwen4-35b-benchmark-e1216.csv`](../data/qwen4-35b-benchmark-e1216.csv). 16K gains most because both read changes act on the two-card data-parallel read, which starts at 9,216 tokens; 4K reads on the layer pipeline and is untouched.
+
+**What changed:**
+
+1. **The data-parallel read's alignment head goes through the verify windows (`STRATA_DP_HEAD_WIN=1`).** Each card's part of a two-card read starts with 1-3 tokens before its first full block. Those were read as a layer-pipelined chunk of their own, about 200 ms; through the verify windows they take about 14 ms. 16K -5.6%, 32K -3.0% in an A/B (E1198). Not bit-identical (three tokens take another path); Against a reference read entirely on the layer pipeline, NLL is the same tier (575 positions at 32K; the difference is inside that sample's own spread).
+2. **The data-parallel read lends its plan's chunk (`STRATA_DP_LOAN_STEP=1`).** It lent buffers sized for `--prefill` (16,384) although its chunks are smaller, so it evicted more resident experts than it used and refilled them. 16K -6% in an A/B (E1204), bit-identical; the loan drops from 6.9 to 4.8 GB a card.
+3. **Idle park (`STRATA_PARK_IDLE_MS=300`).** Before a request that switches conversations, the engine copies the live conversation to the RAM cache (100-170 ms at 27K, on the first token's path). Now it does that after 300 ms without a request, and the next request skips it. Measured with three conversations sharing a system prompt (E1212, E1213, both at parallel 1 and at the production parallel 2): switch and continue requests start 82-190 ms sooner (430-545 ms -> 250-380 ms for a continued turn), texts identical in all arms. A request that arrives while the idle park is running waits for it: at 0.15 s gaps one of eleven requests was 81 ms slower. Production gaps have a median of 1.1 s.
+4. **Checkpoint at the restore point (`STRATA_CKPT_AT_RESTORE=1`) and `--prompt-cache-spread`.** A conversation that branches back about 11K tokens re-read 38,770 tokens; it now re-reads 14,784 (6.7 s -> 3.1 s for that turn, E1201).
+
+**Conversation cache across a restart (found by accident).** The SSD tier keeps parked conversations across restarts. In this run the second cold start's spill directory still held the first start's conversations, and benchmark.py sends the same prompts by label, so the second start read them back from the SSD instead of reading the prompt (that run was discarded and repeated with an empty directory; the tables above come from the repeat). What it shows:
+
+| Prompt | First token, cold read | First token after a restart, read back from the SSD | SSD read |
+|---:|--:|--:|--:|
+| 4,096 | 1.15 s | 0.42-0.46 s | 258-306 ms |
+| 16,384 | 2.8 s | 0.58-0.64 s | 399-459 ms |
+| 32,768 | 5.5 s | 0.77-0.83 s | 637-683 ms |
+| 131,072 | 20.9 s | 2.07 s | 1,785 ms |
+
+Two weak points showed up in the same run. The conversation still in RAM when the engine stopped (the second 128K request) had not been written yet, because the write happens after 30 idle minutes, so after the restart it was read cold (20.95 s). And a 30-token warm-up request read a whole 131K conversation back from the SSD to use 13 of its tokens (1.9 s): the image is read before its prefix is compared. Upstream PR [#8512](https://github.com/Niko1221/Strata/pull/8512) checks a persistent index before reading and streams the read; porting that part is next. Data: [`data/qwen4-35b-ssd-restart-e1216.csv`](../data/qwen4-35b-ssd-restart-e1216.csv).
+
+**Tried and not used:** a layer split moved from 23/17 to 21/19 or 20/20 to balance the 4K/8K pipeline: 4K -2%, but 8K and 16K got 1-4% slower, because every layer moved to the second card takes 256 of its expert slots from the spare slots that its prompt loan uses (E1211-E1212). A shorter data-parallel last chunk (`STRATA_DP_MIN_LAST`) now refuses to run: a last chunk under 4,224 tokens gave non-finite logits (E1208-E1209).
+
+**Source for this section:** branch [`Vop3p/Strata:prod/q4dec-parkidle`](https://github.com/Vop3p/Strata/tree/prod/q4dec-parkidle) = `prod/q4dec-batch` + [`patches/strata/0014-q4dec-parkidle-qwen4-2x6900xt.patch`](../patches/strata/0014-q4dec-parkidle-qwen4-2x6900xt.patch); production adds `STRATA_DP_HEAD_WIN=1 STRATA_DP_LOAN_STEP=1 STRATA_CKPT_AT_RESTORE=1 STRATA_PARK_IDLE_MS=300` and `--prompt-cache-spread` to the 12-18 night settings. Unset, the default path is unchanged.
+
 ## Update (2026-12-18, night): short prompts no longer wait for the expert refill, plus three prompt-path kernels
 
 **Result:** a 4K prompt now reads at **3,607 tok/s** (was 2,582, **+40%**), 16K at 5,268 (+21%), 32K at 5,810 (+19%) and 128K at 6,104 (+16%). Decode is unchanged. These are the benchmark protocol's numbers for the live build against the 12-17 table, so the change includes 12-18's prompt attention (patch 0012) as well.
@@ -221,6 +262,8 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I judged an error source by removing it alone.** The unit test reports a maximum, so with two sources of the same size removing either one shows almost nothing; attribute by keeping one source and making the rest exact.
 - **I fixed the refill wait on one card and assumed both were covered.** The stage card had spare slots since 12-16; the main card had none, because its cache is sized on a separate code path. I first attributed the 4K refill to the wrong card. On a layer split, check each card's line in the log and each card's code branch.
 - **I credited the spare slots with making 32K output reproducible across starts** without checking the slot counts. The 32K difference comes from the first start having no VRAM calibration, which changes the stage card's slot count; it is on the decode side and still unexplained.
+- **I read a truncated log line as a measurement.** I cut log lines at 150 characters and reported that incremental parks reused almost nothing (`reused_kv_bytes=3495`); the full line said 350,306,944. Read one whole line before quoting a number from filtered output.
+- **I shared a persistent spill directory between cold starts twice in one day.** Once the SSD tier was back on, the second start adopted the first start's conversations and read 4K at "10,375 tok/s". Every cold start in a benchmark gets an empty spill directory.
 
 ## Changelog
 
@@ -229,3 +272,4 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - 2026-12-17 (evening): UD-Q4_K_XL on the same build (E1144), decode window breakdown and `--mtp-q4 head` rejection (E1141-E1142), fork and tensor-parallel reading (E1140); upstream report #10156; three more mistakes.
 - 2026-12-18: update section for the prompt attention of PR #10118 at FP32-level error (E1153-E1169), patch 0012, two more mistakes.
 - 2026-12-18 (night): update section for the main card's spare slots, the fused hyper-connection read and dense int8 split-K (E1171-E1187), patch 0013, benchmark-protocol table for both files, two more mistakes.
+- 2026-12-19: update section for the data-parallel head window and loan step, idle park, checkpoint at restore (E1198-E1216), the conversation cache across a restart, patch 0014, two more mistakes.

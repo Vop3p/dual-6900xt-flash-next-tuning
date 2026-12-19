@@ -224,3 +224,21 @@ Same build options as `0011`. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35
 | `STRATA_DP_MIN_LAST` | a shorter last chunk for the data-parallel read (with `STRATA_DP_MTP_PEER=1`) | 4K -21%, 8K -2 to -3%; not used |
 
 All opt-in; unset, the default path is unchanged.
+
+## `0014-q4dec-parkidle-qwen4-2x6900xt.patch` - Qwen4 production since 12-19: data-parallel head window and loan step, checkpoint at restore, idle park
+
+One commit on top of `0013`; the tip of [`Vop3p/Strata:prod/q4dec-parkidle`](https://github.com/Vop3p/Strata/tree/prod/q4dec-parkidle).
+Same build options as `0011`. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_DP_HEAD_WIN=1` | a data-parallel part's 1-3 token alignment head is read through the verify windows, not as a pipelined chunk | 16K -5.6%, 32K -3.0%; head ~200 -> ~14 ms; NLL same tier |
+| `STRATA_DP_LOAN_STEP=1` | a data-parallel read lends its plan's chunk size, not `--prefill`'s | 16K -6%, bit-identical; loan 6.9 -> 4.8 GB a card |
+| `STRATA_CKPT_AT_RESTORE=1` | checkpoint the restore point of a parked or SSD conversation | a turn branching back 11K: 6.7 -> 3.1 s (with `--prompt-cache-spread`) |
+| `STRATA_PARK_IDLE_MS=N` | park the live conversation after N ms idle; the next switching request skips its park | switch/continue first token -82 to -190 ms at 27K, texts identical; a request arriving mid-park waits for it |
+| `STRATA_SPILL_READ_PAR=1` | read a spilled conversation's per-stage parts at the same time | not used in production |
+| `STRATA_CACHE_FORK_TRACE` | diagnostic: where a prompt leaves the live conversation | not for production |
+| `STRATA_DP_MIN_LAST` | now refused unless `STRATA_DP_MIN_LAST_UNSAFE=1`: a last chunk under 4,224 tokens gave non-finite logits | do not use |
+
+All opt-in; unset, the default path is unchanged.
+

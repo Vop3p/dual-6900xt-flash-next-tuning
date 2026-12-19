@@ -1,0 +1,10 @@
+request,prompt_tokens,cold_ttft_s,after_restart_ttft_s
+warmup,30,0.96,3.02
+tokens-4096-run-1,4096,1.15,0.42
+tokens-4096-run-2,4096,1.15,0.46
+tokens-16384-run-1,16384,2.82,0.58
+tokens-16384-run-2,16384,2.8,0.64
+tokens-32768-run-1,32768,5.47,0.77
+tokens-32768-run-2,32768,5.49,0.83
+tokens-131072-run-1,131072,20.9,2.07
+tokens-131072-run-2,131072,21.0,20.95
