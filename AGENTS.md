@@ -102,6 +102,13 @@ Since 12-18 production is `Vop3p/Strata:prod/q4dec-pa8` (= `prod/q4dec-dppeer` +
 prompt +4.6% / +6.8% / +8.1% at 4K / 16K / 32K (E1168, benchmark.py protocol: 2,678 / 4,633 / 5,258), decode unchanged.
 Do not use mode 3 (#10118 unchanged, FP16-level error) or 9 (spills).
 
+Since 12-18 night production is `Vop3p/Strata:prod/q4dec-batch` (= `prod/q4dec-pa8` + `patches/strata/0013`), adding
+`STRATA_MAIN_CACHE_PAD=1 STRATA_HC_QF=1 STRATA_DENSE_I8_SPLITK=1 STRATA_DENSE_I8_QV3=1`. Benchmark protocol (E1187): prompt
+3,607 / 5,268 / 5,810 / 6,104 at 4K / 16K / 32K / 128K, decode 168 / 166 / 156 / 142. The main-card pad keeps the auto sizing's whole
+reserve; with parallel 2 the conversation slots take part of its room (about 1,350 spare slots instead of 2,300). Do not retry:
+`STRATA_DP_MIN_LAST` (a shorter DP last chunk so 4K/8K split across both cards: 4K -21%, the read stages 735-968 MiB of the other
+card's weights per card).
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs

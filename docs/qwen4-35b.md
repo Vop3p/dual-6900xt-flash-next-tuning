@@ -15,6 +15,35 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-18, night): short prompts no longer wait for the expert refill, plus three prompt-path kernels
+
+**Result:** a 4K prompt now reads at **3,607 tok/s** (was 2,582, **+40%**), 16K at 5,268 (+21%), 32K at 5,810 (+19%) and 128K at 6,104 (+16%). Decode is unchanged. These are the benchmark protocol's numbers for the live build against the 12-17 table, so the change includes 12-18's prompt attention (patch 0012) as well.
+
+| Q4_K_S | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| Prompt tok/s, 12-17 (E1130) | 2,582 | 4,357 | 4,881 | 5,272 |
+| **Prompt tok/s, 12-18 night (E1187)** | **3,607** | **5,268** | **5,810** | **6,104** |
+| First token | 1.15 s | 3.1 s | 5.7 s | 21.3-21.8 s |
+| Decode tok/s (median) | 168 | 166 | 156 | 142 |
+
+| UD-Q4_K_XL | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| Prompt tok/s, 12-17 (E1144) | 2,520 | 4,138 | 4,507 | 4,827 |
+| **Prompt tok/s, 12-18 night (E1187)** | **3,186** | **4,687** | **5,149** | **5,491** |
+| Decode tok/s (median) | 169 | 163 | 152 | 143 |
+
+benchmark.py protocol: parallel 1, two cold starts per file, two reads per length in each, medians; 32 of 32 requests finished, no GPU faults, no stalls. Every request: [`data/qwen4-35b-benchmark-e1187.csv`](../data/qwen4-35b-benchmark-e1187.csv). UD-Q4_K_XL gains less at 4K: its experts are 4.1 GiB larger, so the main card has room for about 1,100 spare slots instead of 2,300 and a 4K read still lends some resident experts (inferred, not broken down).
+
+**What changed, by size of effect:**
+
+1. **Spare slots on the main card (`STRATA_MAIN_CACHE_PAD=1`), most of the 4K gain.** A prompt read borrows expert-cache slots for its buffers and refills the experts it evicted before the first token. A 4K request spent 189 ms of its 1.5 s on that refill over PCIe, and 8K 276 ms. The stage card already kept 2,320 spare slots for this (an earlier fix of ours), but the main card's cache was capped at the profile's size, every slot holding an expert, so every borrowed slot came from a resident expert. The switch gives the main card the same rule: spare slots up to twice the largest chunk's loan, inside the room left after the automatic sizing's reserve. A read up to about 8K now lends no resident expert. Text is identical with the switch on and off; 4K +21%, 8K +20%, 32K +5% on its own.
+2. **Fused hyper-connection read (`STRATA_HC_QF=1`).** The norm that reads the hyper-connection state now writes the down projection's int8 activations directly and runs the inject projection, so the FP16 copy is not written and read back. 4K +9.4%, 32K +1.7%, 128K +2.0%. Not bit-identical: the inject differs in the last FP16 bit at 0-15 of 2,048 rows. Source-text NLL over 4,051 positions moved 4.2827 -> 4.2498, inside this protocol's 0.06 noise floor, so no direction is claimed.
+3. **Dense int8 split-K and one-read quantization (`STRATA_DENSE_I8_SPLITK=1`, `STRATA_DENSE_I8_QV3=1`).** Narrow dense prompt products (N=256, K=8192) launched 32 tiles on 80 CUs; split-K along K with int32 sums fills the card and gives the same bits. The rotated activation quantization now reads each row once. Bit-identical; 32K +3.3%, 128K +3.8%.
+
+**Tried and not used:** a shorter last chunk for the two-card data-parallel read (`STRATA_DP_MIN_LAST`), so 4K and 8K reads would split across both cards: 4K -21%, 8K -2 to -3%. A data-parallel read stages the other card's layers' weights (735-968 MiB per card) and waits on those copies; 4K is too short to hide them.
+
+**Source for this section:** branch [`Vop3p/Strata:prod/q4dec-batch`](https://github.com/Vop3p/Strata/tree/prod/q4dec-batch) = `prod/q4dec-pa8` + [`patches/strata/0013-q4dec-batch-qwen4-2x6900xt.patch`](../patches/strata/0013-q4dec-batch-qwen4-2x6900xt.patch); production adds the four switches above to the 12-18 settings. Unset, the default path is unchanged.
+
 ## Update (2026-12-18): upstream PR #10118's prompt attention, at FP32-level error
 
 **Result:** the prompt's attention now uses the layout of upstream PR [#10118](https://github.com/Niko1221/Strata/pull/10118) (one wave per query and KV head, one cache cell per lane, dot2 instructions) with its two FP16 roundings taken out. Prompt reads are **+4.6% / +6.8% / +8.1%** at 4K / 16K / 32K against the previous production kernel, decode is unchanged, and accuracy is the same tier as an FP32 summation-order change, not better.
@@ -190,6 +219,8 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I said a smaller draft head would leave the output text unchanged.** Different drafts regroup the windows, and the text differs.
 - **My first port of #10118's kernel borrowed a buffer that overlapped the attention gate** when a chunk was large. Every NLL result before the fix (E1153–E1160) was wrong, in both directions, and I nearly reported the upstream kernel as inaccurate. Read the buffer carve of every caller, on both cards' paths, before trusting a precision number.
 - **I judged an error source by removing it alone.** The unit test reports a maximum, so with two sources of the same size removing either one shows almost nothing; attribute by keeping one source and making the rest exact.
+- **I fixed the refill wait on one card and assumed both were covered.** The stage card had spare slots since 12-16; the main card had none, because its cache is sized on a separate code path. I first attributed the 4K refill to the wrong card. On a layer split, check each card's line in the log and each card's code branch.
+- **I credited the spare slots with making 32K output reproducible across starts** without checking the slot counts. The 32K difference comes from the first start having no VRAM calibration, which changes the stage card's slot count; it is on the decode side and still unexplained.
 
 ## Changelog
 
@@ -197,3 +228,4 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - 2026-12-17: update section for the 12-16 evening and 12-17 builds (E1110-E1128): Q4_K_S all-int8 prompt experts, draft-layer prompt K/V batched on both cards; patch 0011; four more mistakes.
 - 2026-12-17 (evening): UD-Q4_K_XL on the same build (E1144), decode window breakdown and `--mtp-q4 head` rejection (E1141-E1142), fork and tensor-parallel reading (E1140); upstream report #10156; three more mistakes.
 - 2026-12-18: update section for the prompt attention of PR #10118 at FP32-level error (E1153-E1169), patch 0012, two more mistakes.
+- 2026-12-18 (night): update section for the main card's spare slots, the fused hyper-connection read and dense int8 split-K (E1171-E1187), patch 0013, benchmark-protocol table for both files, two more mistakes.

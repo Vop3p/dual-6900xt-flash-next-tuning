@@ -209,3 +209,18 @@ Same build options as `0011`. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35
 
 All opt-in; unset, the default path is unchanged. The int16 q gets a buffer of its own in the QSA prompt set.
 
+## `0013-q4dec-batch-qwen4-2x6900xt.patch` - Qwen4 production since 12-18 night: spare slots on the main card, fused hyper-connection read, dense int8 split-K
+
+One commit on top of `0012`; the tip of [`Vop3p/Strata:prod/q4dec-batch`](https://github.com/Vop3p/Strata/tree/prod/q4dec-batch).
+Same build options as `0011`. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_MAIN_CACHE_PAD=1` | a layer split's main card gets the stage cards' spare-slot rule, so a prompt read up to about 8K lends no resident expert and nothing is refilled before the first token | text identical; 4K +21%, 8K +20%, 32K +5% |
+| `STRATA_HC_QF=1` | the hyper-connection read's norm writes the down projection's int8 activations and runs the inject projection | 4K +9.4%, 32K +1.7%, 128K +2.0%; inject differs in the FP16 last bit, NLL inside the noise floor |
+| `STRATA_DENSE_I8_SPLITK=1` | split-K for narrow dense int8 prompt products, int32 sums | bit-identical; with QV3 32K +3.3%, 128K +3.8% |
+| `STRATA_DENSE_I8_QV3=1` | the rotated activation quantization reads each row once | bit-identical to v2 |
+| `STRATA_LOAN_TRACE`, `STRATA_REFILL_VERIFY`, `STRATA_DENSE_I8_TIMING` | diagnostics: the prompt loan by part, a check of every resident slot after the refill, kernel timing | not for production |
+| `STRATA_DP_MIN_LAST` | a shorter last chunk for the data-parallel read (with `STRATA_DP_MTP_PEER=1`) | 4K -21%, 8K -2 to -3%; not used |
+
+All opt-in; unset, the default path is unchanged.

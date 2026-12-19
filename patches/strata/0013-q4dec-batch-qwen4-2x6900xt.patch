@@ -1,0 +1,1243 @@
+From 57b123f80af652ec4417e4b1651cb87895c55459 Mon Sep 17 00:00:00 2001
+From: Vop3p <69450118+Vop3p@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:51:38 -0500
+Subject: [PATCH] q4dec-batch (12-18 production): dense int8 split-K / one-read
+ quantization, fused hc-read quantization, spare slots on the main card
+
+All opt-in; production adds STRATA_DENSE_I8_SPLITK=1 STRATA_DENSE_I8_QV3=1 STRATA_HC_QF=1 STRATA_MAIN_CACHE_PAD=1 to the pa8 settings.
+- STRATA_DENSE_I8_SPLITK: split-K for narrow dense int8 prompt products (int32 sums, bitwise). STRATA_DENSE_I8_QV3: the rotated
+  activation quantization reads each row once (bitwise to v2). STRATA_DENSE_I8_TIMING (debug).
+- STRATA_HC_QF: the hyper-connection read's norm writes the down projection's int8 activations and runs the inject projection
+  (the norm and int8 image bitwise; inject differs in the FP16 last bit).
+- STRATA_MAIN_CACHE_PAD: a layer split's main card gets the stage cards' spare-slot rule, so a prompt up to ~8K lends no resident
+  expert and nothing is refilled after the read (189 ms at 4K before); keeps the auto sizing's whole reserve.
+- Diagnostics: STRATA_LOAN_TRACE, STRATA_REFILL_VERIFY. STRATA_DP_MIN_LAST (shorter DP last chunk with DP_MTP_PEER; measured slower on 4K/8K, off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/include/strata/prefill/gemm.hpp    |   7 +
+ engine/include/strata/prefill/kernels.hpp |   7 +
+ engine/src/prefill/dense_i8.cu            | 343 +++++++++++++++++++++-
+ engine/src/prefill/dense_i8.h             |  21 +-
+ engine/src/prefill/gemm.cu                |   7 +-
+ engine/src/prefill/kernels.cu             | 190 ++++++++++++
+ engine/src/prefill/prefill.cpp            | 181 +++++++++++-
+ engine/src/program/generate.cpp           |  90 +++++-
+ 8 files changed, 828 insertions(+), 18 deletions(-)
+
+diff --git a/engine/include/strata/prefill/gemm.hpp b/engine/include/strata/prefill/gemm.hpp
+index 48ae6307c..2de6ff95e 100644
+--- a/engine/include/strata/prefill/gemm.hpp
++++ b/engine/include/strata/prefill/gemm.hpp
+@@ -76,6 +76,10 @@ public:
+     struct Upmix { const float* R; const float* rs; const float* w; float* mixed; uint16_t* mixed16; uint16_t* mixed_h; int64_t n_embd; };
+     void upmix_once(const Upmix& u) { upmix_ = u; upmix_set_ = true; upmixed_ = false; }
+     bool take_upmixed() { const bool u = upmixed_; upmix_set_ = false; upmixed_ = false; return u; }
++    /// E1178 (STRATA_HC_QF): the next int8 product's activations are already rotated and quantized (T x K int8, row
++    /// stride K, T scales; quant_rows_v2's bytes); take_act_i8_used says whether a product used them and clears the request
++    void act_i8_once(const int8_t* xq, const float* sx) { act_xq_ = xq; act_sx_ = sx; act_used_ = false; }
++    bool take_act_i8_used() { const bool u = act_used_; act_xq_ = nullptr; act_sx_ = nullptr; act_used_ = false; return u; }
+     bool take_kept_f16() { const bool k = kept_f16_; keep_n_ = 0; kept_f16_ = false; return k; }
+     /// STRATA_F16_NOWIDEN: the next native()/bf16() product with N == n_full leaves EVERY row slice's
+     /// FP16 output unwidened (slice r0's halves at row t from half t * 2 * ldy + 2 * r0); take_kept_rows gives the slice
+@@ -135,6 +139,9 @@ private:
+     bool kept_f16_ = false;
+     Upmix upmix_{};
+     bool upmix_set_ = false, upmixed_ = false;
++    const int8_t* act_xq_ = nullptr;   // E1178 act_i8_once
++    const float* act_sx_ = nullptr;
++    bool act_used_ = false;
+     int64_t keep_all_n_ = 0, kept_rows_ = 0;
+     bool skip_widen_ = false;
+     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
+diff --git a/engine/include/strata/prefill/kernels.hpp b/engine/include/strata/prefill/kernels.hpp
+index 06527290a..f820b67a4 100644
+--- a/engine/include/strata/prefill/kernels.hpp
++++ b/engine/include/strata/prefill/kernels.hpp
+@@ -32,6 +32,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
+ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
+                       int64_t ldx = 0, bool f16img = false);
++/// E1178 (opt-in STRATA_HC_QF=1, HIP): gr_norm_rs (bo == nullptr) or gr_write_norm_rs (bo given: R += bo * 2 sigm(inj_in/4)
++/// first) over each token's 4 rows, then the rotated int8 quantization of the FP16 image for the down projection
++/// (q: T x D, row stride D; qs: T scales; quant_rows_v2's bytes) and the inject projection into inj_out (T x 4; may be
++/// inj_in) - xn16 is not written (xdbg: the FP16 image of the first dbg_rows tokens, for a check).  false off HIP.
++bool gr_norm_qf(float* R, const float* bo, const float* inj_in, int64_t inj_ld, const float* w_norm, float eps, float* rs,
++                int8_t* q, float* qs, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream,
++                uint16_t* xdbg = nullptr, int64_t dbg_rows = 0);
+ /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
+ /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
+ /// norm - one pass over R, the same bits as the three kernels.
+diff --git a/engine/src/prefill/dense_i8.cu b/engine/src/prefill/dense_i8.cu
+index 4e448b304..d22159d44 100644
+--- a/engine/src/prefill/dense_i8.cu
++++ b/engine/src/prefill/dense_i8.cu
+@@ -16,11 +16,15 @@
+ #include <hip/hip_fp16.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <map>
++#include <mutex>
++#include <tuple>
+ #include <vector>
+ 
+ namespace {
+@@ -41,7 +45,10 @@ __device__ __forceinline__ uint16_t um_hf_sat(float f) { return um_hf(isnan(f) ?
+ // holding the FP16-rounded value widened - what widen_rows_f16 would leave, without the FP16 pass over Y.
+ // MODE 2 (E957, STRATA_DENSE_I8_UPMIX=1): the hyper-connection up projection; tile column j is stream j % 4 of model dim
+ // 32 bn + j / 4 (weight row (j % 4) n_embd + 32 bn + j / 4), and the epilogue is gr_mix_r (StrataUpmixArgs); C unused.
+-template <int BK, int MODE = 0>
++// SPLIT (E1173, STRATA_DENSE_I8_SPLITK): blockIdx.y takes an even share of the K steps and atomically adds its int32 sums
++// into Cv (int32, row stride ldc); i8_splitk_epi then applies MODE 0/1's epilogue.  The int32 total is the same whatever
++// the order, so the output is the unsplit kernel's bit for bit.  MODE 2 is never split.
++template <int BK, int MODE = 0, bool SPLIT = false>
+ __attribute__((amdgpu_waves_per_eu(6, 8))) __launch_bounds__(256) __global__
+ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __restrict__ B, int64_t ldb16,
+                   void* __restrict__ Cv, int64_t ldc, const float* __restrict__ scale_a,
+@@ -108,15 +115,22 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
+ 
+     const int num_k = K / BK;
+     if (num_k == 0) return;
+-    load_gmem(0);
++    int ks_begin = 0, ks_end = num_k;
++    if constexpr (SPLIT) {
++        const int per = (num_k + (int) gridDim.y - 1) / (int) gridDim.y;
++        ks_begin = (int) blockIdx.y * per;
++        ks_end = min(num_k, ks_begin + per);
++        if (ks_begin >= ks_end) return;
++    }
++    load_gmem(ks_begin);
+     store_lds(0);
+     __syncthreads();
+     const int a_off0 = ty * 4, a_off1 = ty * 4 + 64;
+     const int b_off0 = tx * 4, b_off1 = tx * 4 + 64;
+     int buf = 0;
+-    for (int ks = 0; ks < num_k; ++ks) {
++    for (int ks = ks_begin; ks < ks_end; ++ks) {
+         const int next_buf = buf ^ 1;
+-        if (ks + 1 < num_k) load_gmem(ks + 1);
++        if (ks + 1 < ks_end) load_gmem(ks + 1);
+         __builtin_amdgcn_sched_barrier(0);
+ #pragma unroll 1
+         for (int kk = 0; kk < BK4; ++kk) {
+@@ -133,7 +147,7 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
+                 for (int j = 0; j < 8; ++j) acc[i][j] = sdot4(a[i], b[j], acc[i][j]);
+             __builtin_amdgcn_sched_barrier(0);
+         }
+-        if (ks + 1 < num_k) {
++        if (ks + 1 < ks_end) {
+             store_lds(next_buf);
+             __syncthreads();
+             buf = next_buf;
+@@ -144,6 +158,18 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
+                          block_m + a_off1 + 0, block_m + a_off1 + 1, block_m + a_off1 + 2, block_m + a_off1 + 3};
+     const int cols[8] = {block_n + b_off0 + 0, block_n + b_off0 + 1, block_n + b_off0 + 2, block_n + b_off0 + 3,
+                          block_n + b_off1 + 0, block_n + b_off1 + 1, block_n + b_off1 + 2, block_n + b_off1 + 3};
++    if constexpr (SPLIT) {
++        static_assert(MODE != 2, "the upmix epilogue is not split");
++        int32_t* const Ci = static_cast<int32_t*>(Cv);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            if (rows[i] >= M) continue;
++#pragma unroll
++            for (int j = 0; j < 8; ++j)
++                if (cols[j] < N) atomicAdd(&Ci[(int64_t) rows[i] * ldc + cols[j]], acc[i][j]);
++        }
++        return;
++    }
+     float sb[8];
+     if constexpr (MODE == 2) {
+ #pragma unroll
+@@ -194,6 +220,34 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
+     }
+ }
+ 
++// E1173: MODE 0/1's epilogue over the split products' int32 sums (the same expression, so the same bits)
++template <int MODE>
++__launch_bounds__(256) __global__ void i8_splitk_epi(const int32_t* __restrict__ acc, void* __restrict__ Cv, int64_t ldc,
++                                                     const float* __restrict__ scale_a, const float* __restrict__ scale_b,
++                                                     int M, int N) {
++    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
++    if (i >= (int64_t) M * N) return;
++    const int r = (int) (i / N), c = (int) (i % N);
++    const float sa = scale_a[r], sb = scale_b[c];
++    const __half h = __float2half((float) acc[i] * (sa * sb));
++    if constexpr (MODE == 1) static_cast<float*>(Cv)[(int64_t) r * ldc + c] = __half2float(h);
++    else static_cast<__half*>(Cv)[(int64_t) r * ldc + c] = h;
++}
++
++// STRATA_DENSE_I8_SPLITK_CHECK: counts the outputs whose bytes differ (C strided, ldc_bytes; ref dense)
++__launch_bounds__(256) __global__ void i8_splitk_cmp(const uint8_t* __restrict__ C, int64_t ldc_bytes,
++                                                     const uint8_t* __restrict__ ref, int esz, int M, int N,
++                                                     unsigned long long* __restrict__ count) {
++    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
++    if (i >= (int64_t) M * N) return;
++    const int r = (int) (i / N), c = (int) (i % N);
++    const uint8_t* a = C + (int64_t) r * ldc_bytes + (int64_t) c * esz;
++    const uint8_t* b = ref + i * esz;
++    bool d = false;
++    for (int e = 0; e < esz; ++e) d |= a[e] != b[e];
++    if (d) atomicAdd(count, 1ull);
++}
++
+ __device__ __forceinline__ float block_max256(float m, float* red) {
+     const int tid = threadIdx.x;
+     red[tid] = m;
+@@ -435,6 +489,41 @@ __global__ __launch_bounds__(256) void quant_rows_v2(const __half* src, int64_t
+         else *reinterpret_cast<int32_t*>(o) = q[0];
+     }
+ }
++// E1176 STRATA_DENSE_I8_QV3=1: quant_rows_v2's rotated quantization (HB 128, no clipping) with a whole 256-thread block
++// per row: wave w rotates blocks w*PW .. w*PW+PW-1 with the same rot_block and keeps them in registers, so the row is read
++// once instead of twice (v2 re-reads it after the max).  The max is taken over the same values (max is order-free), the
++// scale and pack4 are v2's expressions: the same bytes and scales as v2.  K = 1024 * PW.
++template <int HB, int PW>
++__global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
++    constexpr int E = HB / 32;
++    __shared__ float red[8];
++    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
++    const int64_t r = blockIdx.x;
++    if (r >= rows) return;   // the whole block
++    const __half* s = src + r * lds;
++    float v[PW][E];
++    float m = 0.0f;
++#pragma unroll
++    for (int i = 0; i < PW; ++i) {
++        rot_block<HB>(s, w * PW + i, lane, v[i]);
++#pragma unroll
++        for (int j = 0; j < E; ++j) m = fmaxf(m, fabsf(v[i][j]));
++    }
++    m = qv2_wave_max(m);
++    if (lane == 0) red[w] = m;
++    __syncthreads();
++    m = red[0];
++#pragma unroll
++    for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
++    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
++    if (threadIdx.x == 0) scale[r] = m / 127.0f;
++    int8_t* d = dst + r * ldd;
++#pragma unroll
++    for (int i = 0; i < PW; ++i) {
++        static_assert(E == 4, "v3 takes HB 128");
++        *reinterpret_cast<int32_t*>(d + (int64_t) (w * PW + i) * HB + lane * E) = pack4(v[i][0], v[i][1], v[i][2], v[i][3], inv);
++    }
++}
+ 
+ 
+ std::atomic<int64_t> g_check_left{-1}, g_check_idx{0};
+@@ -459,6 +548,10 @@ static int dense_i8_clip() {   // STRATA_DENSE_I8_CLIP=1: per-row clipping searc
+     static const int c = [] { const char* v = std::getenv("STRATA_DENSE_I8_CLIP"); return v && v[0] == '1' ? 1 : 0; }();
+     return c;
+ }
++static bool dense_i8_qv3() {   // E1176 STRATA_DENSE_I8_QV3=1: the activations' rotated quantization one block per row, one read
++    static const bool v = [] { const char* e = std::getenv("STRATA_DENSE_I8_QV3"); return e && e[0] == '1'; }();
++    return v;
++}
+ static int dense_i8_qv2() {   // STRATA_DENSE_I8_QV2=1: the ROT quantization through quant_rows_v2; =2: v1 kept, v2 run beside it and compared
+     static const int q = [] { const char* v = std::getenv("STRATA_DENSE_I8_QV2"); return v ? std::atoi(v) : 0; }();
+     return q;
+@@ -500,8 +593,90 @@ bool strata_dense_i8_upmix_on() {
+     return on;
+ }
+ 
++// E1174 STRATA_DENSE_I8_TIMING=1 (debug): per product shape, the time of the weight's conversion (Gemm::bf16), the
++// weight's quantization, the activations' quantization and the GEMM (with split-K's epilogue), from events around each
++// step; every call waits for its last event, so the totals are larger than in a normal read - read them as shares.
++// A line per shape every 40 calls (cumulative; a 16K chunk is one call).
++bool strata_dense_i8_timing() {
++    static const bool on = [] { const char* e = std::getenv("STRATA_DENSE_I8_TIMING"); return e && e[0] == '1'; }();
++    return on;
++}
++// both cards can be driven from one host thread: every event is created on its stream's card, the convert mark is kept
++// per card, and any failure is cleared at once (a sticky error would fail the next kernel's launch check)
++static int i8t_dev(hipStream_t st) {
++    hipDevice_t d = 0;
++    const hipError_t e = hipStreamGetDevice(st, &d);
++    if (e != hipSuccess) {   // fall back on the current card (the callers set it before launching on st)
++        (void) hipGetLastError();
++        int cur = -1;
++        if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = -1; }
++        static std::atomic<bool> said{false};
++        if (!said.exchange(true))
++            std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING: hipStreamGetDevice(%p) failed (%s); using the current card %d\n",
++                         (void*) st, hipGetErrorString(e), cur);
++        d = cur;
++    }
++    return d >= 0 && d < 16 ? (int) d : -1;
++}
++struct I8DevGuard {
++    int prev = -1;
++    explicit I8DevGuard(int d) {
++        int cur = -1;
++        if (d >= 0 && hipGetDevice(&cur) == hipSuccess && cur != d && hipSetDevice(d) == hipSuccess) prev = cur;
++        (void) hipGetLastError();
++    }
++    ~I8DevGuard() { if (prev >= 0) (void) hipSetDevice(prev); }
++};
++static thread_local hipEvent_t tl_conv_ev[16] = {};
++static thread_local bool tl_conv_set[16] = {};
++void strata_dense_i8_time_convert(void* stream) {
++    if (!strata_dense_i8_timing()) return;
++    const int d = i8t_dev((hipStream_t) stream);
++    if (d < 0) return;
++    I8DevGuard g(d);
++    if (!tl_conv_ev[d] && hipEventCreate(&tl_conv_ev[d]) != hipSuccess) { tl_conv_ev[d] = nullptr; (void) hipGetLastError(); return; }
++    tl_conv_set[d] = hipEventRecord(tl_conv_ev[d], (hipStream_t) stream) == hipSuccess;
++    if (!tl_conv_set[d]) (void) hipGetLastError();
++}
++namespace {
++struct I8Timer {
++    bool on = false;
++    int dev = -1;
++    hipStream_t st = nullptr;
++    std::vector<hipEvent_t> ev;
++    hipEvent_t conv = nullptr;
++    hipEvent_t mark() {
++        if (!on) return nullptr;
++        I8DevGuard g(dev);
++        hipEvent_t e = nullptr;
++        if (hipEventCreate(&e) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
++        ev.push_back(e);
++        if (hipEventRecord(e, st) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
++        return e;
++    }
++    static float ms(hipEvent_t a, hipEvent_t b) {
++        float t = 0;
++        if (!a || !b) return 0.0f;
++        if (hipEventElapsedTime(&t, a, b) != hipSuccess) { (void) hipGetLastError(); return 0.0f; }
++        return t;
++    }
++};
++std::mutex g_i8t_mu;
++std::map<std::tuple<long long, long long, long long>, std::array<double, 5>> g_i8t;   // key T-slice-agnostic: (N, K, split)
++}
++// E1173 STRATA_DENSE_I8_SPLITK: =1 splits a product whose tile grid is under one wave of the card (80 CUs) along K so
++// that the grid reaches ~2 blocks a CU, each share at least 8 K steps; =N (2..16) forces N ways on such products.  Off: 1.
++static int dense_i8_splits(int grid, int k_steps) {
++    static const int v = [] { const char* e = std::getenv("STRATA_DENSE_I8_SPLITK"); return e ? std::atoi(e) : 0; }();
++    if (v <= 0 || grid >= 80) return 1;
++    int s = v == 1 ? (160 + grid - 1) / grid : std::min(v, 16);
++    s = std::min(s, k_steps / 8);
++    return s > 1 ? s : 1;
++}
++
+ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+-                          StrataDenseI8Buf& buf, void* stream, bool f32o, const StrataUpmixArgs* upmix) {
++                          StrataDenseI8Buf& buf, void* stream, bool f32o, const StrataUpmixArgs* upmix,
++                          const StrataDenseI8Act* pre) {
+     if (upmix && (upmix->n_embd <= 0 || N != 4 * upmix->n_embd || upmix->n_embd % 32 != 0)) return false;
+     const hipStream_t st = (hipStream_t) stream;
+     static std::atomic<bool> said{false}, said_skip{false};
+@@ -634,14 +809,71 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+         quant(q_src, K, side_q, K, side_s, q_rows, true);
+         return true;
+     };
++    I8Timer tim;
++    tim.on = strata_dense_i8_timing();
++    tim.st = st;
++    if (tim.on) tim.dev = i8t_dev(st);
++    if (tim.on && tim.dev >= 0 && tl_conv_set[tim.dev]) { tim.conv = tl_conv_ev[tim.dev]; tl_conv_set[tim.dev] = false; }
++    if (tim.on) {
++        static std::atomic<int> said_dev{0};
++        if (said_dev.fetch_add(1) < 2)
++            std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING: product N=%lld K=%lld T=%lld on card %d (stream %p)%s\n", (long long) N,
++                         (long long) K, (long long) T, tim.dev, (void*) st, tim.dev < 0 ? ": no card, not timed" : "");
++    }
++    if (tim.on && tim.dev < 0) tim.on = false;
++    hipEvent_t t_wq0 = tim.mark();
+     const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
+     quant((const __half*) W, K, (int8_t*) W, 2 * K, buf.sw, N, v2);
++    hipEvent_t t_wq1 = tim.mark();
++    std::vector<std::pair<hipEvent_t, hipEvent_t>> t_sl;   // (top, after the activations' quantization) per slice
++    int t_split = 1;
+     if (w_side) side_compare("weight", (const int8_t*) W, 2 * K, buf.sw, N);
+     for (int64_t t0 = 0; t0 < T; t0 += R) {
+         const int64_t m = std::min(R, T - t0);
+-        const bool x_side = side_run((const __half*) (X + t0 * K), m);
+-        quant((const __half*) (X + t0 * K), K, buf.xq, K, buf.sx, m, v2);
++        hipEvent_t t_top = tim.mark();
++        const bool x_side = !pre && side_run((const __half*) (X + t0 * K), m);
++        const int pw3 = v2 && hb == 128 && !clip && dense_i8_qv3() && K % 1024 == 0 ? (int) (K / 1024) : 0;
++        if (pre) {   // E1178: rotated and quantized by the caller (quant_rows_v2's bytes); X is not read
++            static std::atomic<bool> said_pre{false};
++            if (!said_pre.exchange(true))
++                std::fprintf(stderr, "prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by the caller "
++                                     "(first T=%lld N=%lld K=%lld)\n", (long long) T, (long long) N, (long long) K);
++        } else if (pw3 == 1 || pw3 == 2 || pw3 == 4 || pw3 == 8 || pw3 == 12) {
++            static std::atomic<bool> said_v3{false};
++            if (!said_v3.exchange(true))
++                std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3=1: the activations' rotated quantization runs a block per row "
++                                     "and reads it once (first K=%lld)\n", (long long) K);
++            const __half* xs = (const __half*) (X + t0 * K);
++            const auto k3 = pw3 == 1 ? quant_rows_v3<128, 1> : pw3 == 2 ? quant_rows_v3<128, 2> : pw3 == 4 ? quant_rows_v3<128, 4>
++                          : pw3 == 8 ? quant_rows_v3<128, 8> : quant_rows_v3<128, 12>;
++            hipLaunchKernelGGL(k3, dim3((unsigned) m), dim3(256), 0, st, xs, K, buf.xq, K, buf.sx, (int) m);
++            // STRATA_DENSE_I8_QV3_CHECK=N: the first N slices also through v2 into a side buffer, compared byte for byte on the card
++            static std::atomic<int> v3_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_QV3_CHECK"); return e ? std::atoi(e) : 0; }()};
++            if (v3_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * K + m * 4 + 64, st)) {
++                int8_t* q2 = static_cast<int8_t*>(buf.chk);
++                float* s2 = reinterpret_cast<float*>(q2 + m * K);
++                unsigned long long* cnt = reinterpret_cast<unsigned long long*>(reinterpret_cast<uintptr_t>(s2 + m + 7) & ~(uintptr_t) 7);
++                quant(xs, K, q2, K, s2, m, true);
++                (void) hipMemsetAsync(cnt, 0, 16, st);
++                hipLaunchKernelGGL(i8_splitk_cmp, dim3((unsigned) ((m * K + 255) / 256)), dim3(256), 0, st, (const uint8_t*) buf.xq, K,
++                                   (const uint8_t*) q2, 1, (int) m, (int) K, cnt);
++                hipLaunchKernelGGL(i8_splitk_cmp, dim3((unsigned) ((m + 255) / 256)), dim3(256), 0, st, (const uint8_t*) buf.sx, m * 4,
++                                   (const uint8_t*) s2, 4, 1, (int) m, cnt + 1);
++                unsigned long long c[2] = {~0ull, ~0ull};
++                const hipError_t e1 = hipMemcpyAsync(c, cnt, 16, hipMemcpyDeviceToHost, st);
++                const hipError_t e2 = hipStreamSynchronize(st);
++                if (e1 != hipSuccess || e2 != hipSuccess) (void) hipGetLastError();
++                std::fprintf(stderr, "strata: STRATA_DENSE_I8_QV3_CHECK K=%lld rows=%lld: %llu of %lld int8 values and %llu of %lld scales "
++                                     "differ from v2%s\n", (long long) K, (long long) m, c[0], (long long) (m * K), c[1], (long long) m,
++                             (e1 != hipSuccess || e2 != hipSuccess) ? " (CHECK FAILED)" : (c[0] || c[1]) ? " (MISMATCH)" : " (bitwise equal)");
++            }
++        } else {
++            quant((const __half*) (X + t0 * K), K, buf.xq, K, buf.sx, m, v2);
++        }
++        t_sl.emplace_back(t_top, tim.mark());
+         if (x_side) side_compare("act", buf.xq, K, buf.sx, m);
++        int8_t* const xa = pre ? const_cast<int8_t*>(pre->xq) + t0 * K : buf.xq;   // this slice's int8 activations
++        float* const sa = pre ? const_cast<float*>(pre->sx) + t0 : buf.sx;
+         const int grid = (int) (((m + 127) / 128) * ((N + 127) / 128));
+         void* C = f32o ? (void*) (Y + t0 * ldy) : (void*) (reinterpret_cast<__half*>(Y) + t0 * 2 * ldy);
+         const int64_t ldc = f32o ? ldy : 2 * ldy;
+@@ -657,8 +889,75 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+         const int mode = upmix ? 2 : f32o ? 1 : 0;
+         const auto kern = K % 64 == 0 ? (mode == 2 ? i8_gemm_f16o<64, 2> : mode == 1 ? i8_gemm_f16o<64, 1> : i8_gemm_f16o<64, 0>)
+                                       : (mode == 2 ? i8_gemm_f16o<32, 2> : mode == 1 ? i8_gemm_f16o<32, 1> : i8_gemm_f16o<32, 0>);
+-        hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
+-                           2 * K / 16, C, ldc, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
++        const int splits = mode == 2 ? 1 : dense_i8_splits(grid, K / (K % 64 == 0 ? 64 : 32));
++        if (splits > 1 && grow((void**) &buf.acc, buf.acc_bytes, m * N * 4, st)) {
++            t_split = splits;
++            static std::atomic<bool> said_split{false};
++            if (!said_split.exchange(true))
++                std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_SPLITK: a product of %d tiles split %d ways along K (first: "
++                                     "T=%lld N=%lld K=%lld; int32 sums, the same bits)\n", grid, splits, (long long) m,
++                             (long long) N, (long long) K);
++            const auto ksplit = K % 64 == 0 ? (mode == 1 ? i8_gemm_f16o<64, 1, true> : i8_gemm_f16o<64, 0, true>)
++                                            : (mode == 1 ? i8_gemm_f16o<32, 1, true> : i8_gemm_f16o<32, 0, true>);
++            (void) hipMemsetAsync(buf.acc, 0, (size_t) (m * N * 4), st);
++            hipLaunchKernelGGL(ksplit, dim3(grid, splits), dim3(256), 0, st, xa, K / 16, (const int8_t*) W,
++                               2 * K / 16, (void*) buf.acc, (int64_t) N, sa, buf.sw, (int) m, (int) N, (int) K, StrataUpmixArgs{});
++            const unsigned eg = (unsigned) ((m * N + 255) / 256);
++            if (mode == 1) hipLaunchKernelGGL(i8_splitk_epi<1>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, sa, buf.sw, (int) m, (int) N);
++            else hipLaunchKernelGGL(i8_splitk_epi<0>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, sa, buf.sw, (int) m, (int) N);
++            // STRATA_DENSE_I8_SPLITK_CHECK=N: the first N split products again unsplit into a side buffer, compared byte for byte
++            static std::atomic<int> split_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_SPLITK_CHECK"); return e ? std::atoi(e) : 0; }()};
++            const int64_t esz = mode == 1 ? 4 : 2;
++            if (split_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * N * esz, st)) {
++                hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, xa, K / 16, (const int8_t*) W,
++                                   2 * K / 16, buf.chk, (int64_t) N, sa, buf.sw, (int) m, (int) N, (int) K, ua);
++                // compared on the card (C may be a strided slice of a VMM-mapped buffer that a 2D host copy refuses);
++                // only the count comes back.  A failure is reported and cleared so it cannot fail a later launch check.
++                unsigned long long* cnt = reinterpret_cast<unsigned long long*>(buf.acc);   // acc is spent by now
++                (void) hipMemsetAsync(cnt, 0, 8, st);
++                const unsigned cg = (unsigned) ((m * N + 255) / 256);
++                hipLaunchKernelGGL(i8_splitk_cmp, dim3(cg), dim3(256), 0, st, (const uint8_t*) C, ldc * esz,
++                                   (const uint8_t*) buf.chk, (int) esz, (int) m, (int) N, cnt);
++                unsigned long long diff = ~0ull;
++                const hipError_t e1 = hipMemcpyAsync(&diff, cnt, 8, hipMemcpyDeviceToHost, st);
++                const hipError_t e2 = hipStreamSynchronize(st);
++                if (e1 != hipSuccess || e2 != hipSuccess) (void) hipGetLastError();
++                std::fprintf(stderr, "strata: STRATA_DENSE_I8_SPLITK_CHECK T=%lld N=%lld K=%lld split %d (mode %d): %llu of %lld "
++                                     "outputs differ from the unsplit kernel%s\n", (long long) m, (long long) N, (long long) K,
++                             splits, mode, diff, (long long) (m * N),
++                             (e1 != hipSuccess || e2 != hipSuccess) ? " (CHECK FAILED)" : diff ? " (MISMATCH)" : " (bitwise equal)");
++            }
++            continue;
++        }
++        hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, xa, K / 16, (const int8_t*) W,
++                           2 * K / 16, C, ldc, sa, buf.sw, (int) m, (int) N, (int) K, ua);
++    }
++    if (tim.on) {
++        hipEvent_t t_end = tim.mark();
++        if (t_end && hipEventSynchronize(t_end) == hipSuccess) {
++            double part[5] = {tim.conv ? I8Timer::ms(tim.conv, t_wq0) : 0.0, I8Timer::ms(t_wq0, t_wq1), 0.0, 0.0, 1.0};
++            for (size_t i = 0; i < t_sl.size(); ++i) {
++                part[2] += I8Timer::ms(t_sl[i].first, t_sl[i].second);
++                part[3] += I8Timer::ms(t_sl[i].second, i + 1 < t_sl.size() ? t_sl[i + 1].first : t_end);
++            }
++            std::lock_guard<std::mutex> lk(g_i8t_mu);
++            auto& a = g_i8t[{(long long) N, (long long) K, (long long) t_split}];
++            for (int i = 0; i < 5; ++i) a[i] += part[i];
++            if ((long long) a[4] % 40 == 0)
++                std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING N=%lld K=%lld split %d: %lld calls, convert %.1f ms, weight quant "
++                                     "%.1f ms, act quant %.1f ms, gemm %.1f ms (cumulative, both cards)\n", (long long) N,
++                             (long long) K, t_split, (long long) a[4], a[0], a[1], a[2], a[3]);
++        } else {
++            const hipError_t e = hipGetLastError();
++            static std::atomic<int> said_fail{0};
++            if (said_fail.fetch_add(1) < 3)
++                std::fprintf(stderr, "strata: STRATA_DENSE_I8_TIMING: N=%lld K=%lld card %d: the end event %s (%s); %zu events\n",
++                             (long long) N, (long long) K, tim.dev, t_end ? "did not synchronize" : "was not recorded",
++                             hipGetErrorString(e), tim.ev.size());
++        }
++        I8DevGuard g(tim.dev);
++        for (hipEvent_t e : tim.ev) (void) hipEventDestroy(e);
++        (void) hipGetLastError();
+     }
+     return true;
+ }
+@@ -725,3 +1024,27 @@ void strata_dense_i8_free(StrataDenseI8Buf& buf) {
+     if (buf.ref) (void) hipFree(buf.ref);
+     buf = StrataDenseI8Buf{};
+ }
++
++// E1178 (STRATA_HC_QF): the conditions under which strata_dense_i8_f16o quantizes a product's activations with
++// quant_rows_v2 at 128-value blocks without clipping (the bytes a caller may produce itself)
++bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K) {
++    if (strata_dense_i8_mode() != 1 || !dense_i8_rot() || dense_i8_qv2() != 1 || dense_i8_clip() != 0) return false;
++    if (T < 128 || N < 64 || K % 128 != 0 || K > 12288) return false;
++    int hb = dense_i8_rot_block();
++    for (; hb > 128 && K % hb != 0; hb >>= 1) {}
++    if (hb != 128) return false;
++    if (const char* e = std::getenv("STRATA_DENSE_I8_MIN_N"); e && N < std::atoll(e)) return false;
++    if (const char* e = std::getenv("STRATA_DENSE_I8_SKIP_K"))
++        for (const char* p = e; *p;) {
++            char* q = nullptr;
++            const long long k = std::strtoll(p, &q, 10);
++            if (q == p) break;
++            if (k == K) return false;
++            p = (*q == ',') ? q + 1 : q;
++        }
++    return true;
++}
++void strata_dense_i8_quant_ref(const uint16_t* X, int64_t rows, int64_t K, int8_t* q, float* s, void* stream) {
++    hipLaunchKernelGGL((quant_rows_v2<128, false>), dim3((unsigned) ((rows + 7) / 8)), dim3(256), 0, (hipStream_t) stream,
++                       (const __half*) X, K, q, K, s, (int) K, (int) rows);
++}
+diff --git a/engine/src/prefill/dense_i8.h b/engine/src/prefill/dense_i8.h
+index c561773c1..1dc932f80 100644
+--- a/engine/src/prefill/dense_i8.h
++++ b/engine/src/prefill/dense_i8.h
+@@ -12,6 +12,10 @@ struct StrataDenseI8Buf {
+     int64_t sx_n = 0, sw_n = 0;
+     float* ref = nullptr;   // STRATA_DENSE_I8_CHECK: the FP16 reference rows (as half)
+     int64_t ref_bytes = 0;
++    int32_t* acc = nullptr;   // E1173 STRATA_DENSE_I8_SPLITK: the split products' int32 sums
++    int64_t acc_bytes = 0;
++    void* chk = nullptr;      // STRATA_DENSE_I8_SPLITK_CHECK: the unsplit product's output, for the comparison
++    int64_t chk_bytes = 0;
+     int dev = -1;
+ };
+ 
+@@ -39,8 +43,23 @@ int strata_dense_i8_mode();
+ /// holding the reference for the first T' rows, compared after the product.  False (nothing changed, W intact): shape not taken
+ /// or no memory - the caller runs its FP16 GEMM.
+ /// f32o (E956): Y gets FP32 rows (stride ldy) holding the FP16-rounded outputs widened, instead of FP16 (stride 2 * ldy halves).
++// E1174 STRATA_DENSE_I8_TIMING=1 (debug): Gemm::bf16 marks where the weight's BF16 -> FP16 conversion starts; the
++// next strata_dense_i8_f16o on this host thread charges it as "convert"
++void strata_dense_i8_time_convert(void* stream);
++bool strata_dense_i8_timing();
++// E1178 STRATA_HC_QF: activations the caller already rotated and quantized (quant_rows_v2's bytes and scales, T x K int8
++// with row stride K, T scales); the product then skips its own activation quantization
++struct StrataDenseI8Act {
++    const int8_t* xq = nullptr;
++    const float* sx = nullptr;
++};
++// whether a product of this shape would take the int8 path with quant_rows_v2's quantization (so a caller may hand it
++// pre-quantized activations); and that quantization, for a caller's self-check
++bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K);
++void strata_dense_i8_quant_ref(const uint16_t* X, int64_t rows, int64_t K, int8_t* q, float* s, void* stream);
+ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+-                          StrataDenseI8Buf& buf, void* stream, bool f32o = false, const StrataUpmixArgs* upmix = nullptr);
++                          StrataDenseI8Buf& buf, void* stream, bool f32o = false, const StrataUpmixArgs* upmix = nullptr,
++                          const StrataDenseI8Act* pre = nullptr);
+ /// STRATA_DENSE_I8_F32O=1 (E956; prints its line once).
+ bool strata_dense_i8_f32o_on();
+ 
+diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
+index fb2f502c8..b32c95db5 100644
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -1103,6 +1103,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
+         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
+         for (int64_t r0 = 0; r0 < N; r0 += rows) {
+             const int64_t n = std::min(rows, N - r0);
++            strata_dense_i8_time_convert(stream_);   // E1174 STRATA_DENSE_I8_TIMING (debug; no-op when off)
+             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
+             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy, true);   // E947: the weight is this call's, in the scratch
+         }
+@@ -1399,7 +1400,11 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
+         StrataUpmixArgs ua{};
+         if (um) ua = {upmix_.R, upmix_.rs, upmix_.w, upmix_.mixed, upmix_.mixed16, upmix_.mixed_h, upmix_.n_embd};
+         upmix_set_ = false;   // one product only, taken or not
+-        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_, f32o && !um, um ? &ua : nullptr);
++        StrataDenseI8Act pre{act_xq_, act_sx_};   // E1178 act_i8_once (not with the debug passes that read X)
++        const bool use_pre = act_xq_ != nullptr && ref == nullptr;
++        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_, f32o && !um, um ? &ua : nullptr,
++                                    use_pre ? &pre : nullptr);
++        if (done && use_pre) act_used_ = true;
+         if (done && ref != nullptr) strata_dense_i8_check_report(ci, ref, Y, rr, T, N, K, ldy, stream_);
+         if (done && um) { upmixed_ = true; keep_n_ = 0; return; }
+         if (done && f32o) return;   // already FP32
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index 1a0371aec..ec40bdf66 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -220,6 +220,167 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
+         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
+     }
+ }
++#if defined(__HIPCC__)
++// E1178 (opt-in STRATA_HC_QF=1, HIP): the hyper-connection read's norm, the int8 quantization of its FP16 image for the
++// down projection, and the inject projection, in one pass - xn16 is not written (nothing else reads it).
++//  - one block per token, its 4 rows normed in turn with gr_norm_rs_kernel's mapping (d = tid + 256 k), sum order and
++//    block_sum (WRITE: gr_write_norm_rs_kernel's write first): the same rs and FP16 values (act16), kept in LDS;
++//  - the rotated quantization of the 8192-value row is dense_i8.cu's quant_rows_v3<128, D/1024> over those values (the
++//    same rot_block, max, scale and pack4): quant_rows_v2's bytes and scales;
++//  - the inject (D -> 4) is FP16 x FP16 (bf16_to_f16_rows' weight image) summed in FP32 and rounded to FP16 like the
++//    FP16 GEMM's output it replaces, in another order: not bitwise.
++// TPB tokens a block, one after another (the inject weight is read from L2 for each).
++__device__ __forceinline__ void qf_rot128(const __half* s, int b, int lane, float (&v)[4]) {   // rot_block<128>
++    const __half* p = s + b * 128 + lane * 4;
++    const uint2 u = *reinterpret_cast<const uint2*>(p);
++    const uint32_t w[2] = {u.x, u.y};
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const __half2 h2 = *reinterpret_cast<const __half2*>(&w[j]);
++        v[2 * j] = __low2float(h2);
++        v[2 * j + 1] = __high2float(h2);
++    }
++#pragma unroll
++    for (int h = 1; h < 4; h <<= 1)
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++            if (!(j & h)) {
++                const float a = v[j], c = v[j + h];
++                v[j] = a + c;
++                v[j + h] = a - c;
++            }
++#pragma unroll
++    for (int m = 1; m < 32; m <<= 1) {
++        const bool up = (lane & m) != 0;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float p2 = __shfl_xor(v[j], m, 32);
++            v[j] = up ? (p2 - v[j]) : (v[j] + p2);
++        }
++    }
++    const float nrm = rsqrtf(128.0f);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) v[j] *= nrm;
++}
++__device__ __forceinline__ int32_t qf_pack4(float a, float b, float c, float d, float inv) {   // dense_i8.cu's pack4
++    auto q = [inv](float v) {
++        int x = __float2int_rn(v * inv);
++        x = x > 127 ? 127 : (x < -127 ? -127 : x);
++        return (uint32_t) (x & 0xff);
++    };
++    return (int32_t) (q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24));
++}
++template <bool WRITE, int TPB>
++__global__ void __launch_bounds__(256) gr_norm_qf_kernel(float* R, const float* __restrict__ bo, const float* inj_in, int64_t inj_ld,
++                                                         const float* __restrict__ w, float eps, float* __restrict__ rs_out,
++                                                         int8_t* __restrict__ q, float* __restrict__ qs,
++                                                         const uint16_t* __restrict__ wi, float* inj_out,
++                                                         uint16_t* __restrict__ xdbg, int64_t dbg_rows, int64_t T) {
++    static_assert(D % 1024 == 0 && D / 1024 <= 12, "the quantization takes D = 1024 * PW");
++    constexpr int PW = D / 1024, NI = D / 512;   // NI: the inject's column pairs a thread
++    __shared__ __half hx[D];
++    __shared__ float sh[32];
++    __shared__ float red[8];
++    __shared__ float isum[8][HC];
++    const int tid = threadIdx.x, lane = tid & 31, wv = tid >> 5;
++    const uint32_t* wi2 = reinterpret_cast<const uint32_t*>(wi);   // BF16 pairs; column pair p = tid + 256 i
++#pragma unroll 1
++    for (int tt = 0; tt < TPB; ++tt) {
++        const int64_t t = (int64_t) blockIdx.x * TPB + tt;
++        if (t >= T) break;   // the whole block
++        float sc[HC];
++        if (WRITE) {
++#pragma unroll
++            for (int c = 0; c < HC; ++c) sc[c] = 2.0f * sigm(inj_in[t * inj_ld + c] / (float) HC);
++        }
++#pragma unroll 1
++        for (int c = 0; c < HC; ++c) {
++            float* r = R + (t * HC + c) * N;
++            float v[GRW_PER];
++            float ss = 0.0f;
++            int k = 0;
++#pragma unroll
++            for (int d = tid; d < N; d += 256, ++k) {
++                float x;
++                if (WRITE) {
++                    x = fmaf(bo[t * N + d], sc[c], r[d]);
++                    r[d] = x;
++                } else {
++                    x = r[d];
++                }
++                v[k] = x;
++                // the sum as each kernel it replaces is compiled (E1178: -ffp-contract=fast fuses an unrolled
++                // `0 + a*a + b*b` with b*b rounded first, gr_norm_rs's rolled loop is an fma chain from 0):
++                // WRITE keeps gr_write_norm_rs_kernel's expression and unrolling, the norm alone an explicit chain
++                if (WRITE) ss += x * x;
++                else ss = fmaf(x, x, ss);
++            }
++            const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
++            if (tid == 0) rs_out[t * HC + c] = rs;
++            k = 0;
++#pragma unroll
++            for (int d = tid; d < N; d += 256, ++k) {
++                const float x = v[k] * rs * w[c * N + d];
++                const uint16_t h = act16(x);
++                hx[c * N + d] = __ushort_as_half(h);
++                if (xdbg != nullptr && t < dbg_rows) xdbg[t * D + c * N + d] = h;
++            }
++        }
++        __syncthreads();
++        float qv[PW][4];
++        float m = 0.0f;
++#pragma unroll
++        for (int i = 0; i < PW; ++i) {
++            qf_rot128(hx, wv * PW + i, lane, qv[i]);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(qv[i][j]));
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
++        if (lane == 0) red[wv] = m;
++        float a[HC];
++#pragma unroll
++        for (int c2 = 0; c2 < HC; ++c2) a[c2] = 0.0f;
++#pragma unroll 4
++        for (int i = 0; i < NI; ++i) {
++            const __half2 x2 = *reinterpret_cast<const __half2*>(&hx[2 * tid + 512 * i]);
++            const float x0 = __low2float(x2), x1 = __high2float(x2);
++#pragma unroll
++            for (int c2 = 0; c2 < HC; ++c2) {
++                const uint32_t u = wi2[(int64_t) c2 * (D / 2) + tid + 256 * i];   // bf16_to_f16_rows' FP16 image
++                float f0 = __uint_as_float(u << 16), f1 = __uint_as_float(u & 0xffff0000u);
++                f0 = __half2float(__float2half(isnan(f0) ? f0 : fminf(fmaxf(f0, -65504.0f), 65504.0f)));
++                f1 = __half2float(__float2half(isnan(f1) ? f1 : fminf(fmaxf(f1, -65504.0f), 65504.0f)));
++                a[c2] = fmaf(x0, f0, a[c2]);
++                a[c2] = fmaf(x1, f1, a[c2]);
++            }
++        }
++#pragma unroll
++        for (int c2 = 0; c2 < HC; ++c2) a[c2] = warp_sum(a[c2]);
++        if (lane == 0) {
++#pragma unroll
++            for (int c2 = 0; c2 < HC; ++c2) isum[wv][c2] = a[c2];
++        }
++        __syncthreads();
++        m = red[0];
++#pragma unroll
++        for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
++        const float inv = m > 0.0f ? 127.0f / m : 0.0f;
++        if (tid == 0) qs[t] = m / 127.0f;
++        int8_t* dq = q + t * D;
++#pragma unroll
++        for (int i = 0; i < PW; ++i)
++            *reinterpret_cast<int32_t*>(dq + (wv * PW + i) * 128 + lane * 4) = qf_pack4(qv[i][0], qv[i][1], qv[i][2], qv[i][3], inv);
++        if (tid < HC) {
++            float s = 0.0f;
++#pragma unroll
++            for (int w2 = 0; w2 < 8; ++w2) s += isum[w2][tid];
++            inj_out[t * HC + tid] = __half2float(__float2half_rn(s));
++        }
++        __syncthreads();   // hx, red and isum are the next token's
++    }
++}
++#endif
+ // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
+ // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
+ // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
+@@ -2988,6 +3149,35 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
+                                                                                       ldx > 0 ? ldx : D, f16img ? 1 : 0);
+     check("gr_write_norm_rs");
+ }
++bool gr_norm_qf(float* R, const float* bo, const float* inj_in, int64_t inj_ld, const float* w_norm, float eps, float* rs,
++                int8_t* q, float* qs, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, uint16_t* xdbg,
++                int64_t dbg_rows) {
++#if defined(__HIPCC__)
++    if (T <= 0) return true;
++    static const int tpb = [] {   // STRATA_HC_QF_TPB=1|2|4|8 (default 1): tokens a block
++        const char* e = std::getenv("STRATA_HC_QF_TPB");
++        const int v = e ? std::atoi(e) : 1;
++        return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 1;
++    }();
++    const cudaStream_t st = (cudaStream_t) stream;
++    const unsigned g = (unsigned) ((T + tpb - 1) / tpb);
++#define QF_GO(W, P) gr_norm_qf_kernel<W, P><<<g, 256, 0, st>>>(R, bo, inj_in, inj_ld, w_norm, eps, rs, q, qs, w_inj, inj_out, xdbg, dbg_rows, T)
++    const bool wr = bo != nullptr;
++    switch (tpb) {
++        case 2: if (wr) QF_GO(true, 2); else QF_GO(false, 2); break;
++        case 8: if (wr) QF_GO(true, 8); else QF_GO(false, 8); break;
++        case 4: if (wr) QF_GO(true, 4); else QF_GO(false, 4); break;
++        default: if (wr) QF_GO(true, 1); else QF_GO(false, 1); break;
++    }
++#undef QF_GO
++    check(wr ? "gr_norm_qf (write)" : "gr_norm_qf");
++    return true;
++#else
++    (void) R; (void) bo; (void) inj_in; (void) inj_ld; (void) w_norm; (void) eps; (void) rs; (void) q; (void) qs;
++    (void) w_inj; (void) inj_out; (void) T; (void) stream; (void) xdbg; (void) dbg_rows;
++    return false;
++#endif
++}
+ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
+                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
+                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index dff898a36..3a4db63a4 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -85,6 +85,14 @@
+ #include "strata/core/expert_nibble.hpp"
+ #include "strata/core/sm120_series.hpp"
+ 
++// E1178 STRATA_HC_QF (dense_i8.cu, global scope)
++#if defined(STRATA_USE_HIP)
++bool strata_dense_i8_preq_ok(int64_t T, int64_t N, int64_t K);
++void strata_dense_i8_quant_ref(const uint16_t* X, int64_t rows, int64_t K, int8_t* q, float* s, void* stream);
++#else
++inline bool strata_dense_i8_preq_ok(int64_t, int64_t, int64_t) { return false; }
++inline void strata_dense_i8_quant_ref(const uint16_t*, int64_t, int64_t, int8_t*, float*, void*) {}
++#endif
+ namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
+ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
+ }  // namespace strata::kernels
+@@ -1009,6 +1017,20 @@ inline bool dense_i8_upmix_req() {
+     static const bool v = [] { const char* e = std::getenv("STRATA_DENSE_I8_UPMIX"); return e != nullptr && e[0] == '1'; }();
+     return v;
+ }
++// E1178 (opt-in STRATA_HC_QF=1, HIP, with STRATA_DENSE_I8=1 + ROT + QV2): the hyper-connection read's norm writes the
++// down projection's int8 activations (quant_rows_v2's bytes, into xn16's space) and the inject projection itself
++// (gr_norm_qf); xn16 is not written.  STRATA_HC_QF_CHECK=N: the first N such passes are compared on their first 512
++// tokens with gr_norm_rs (+ gr_write) + quant_rows_v2 + the FP16 inject GEMM.
++inline bool hc_qf_env() {
++    static const bool v = [] {
++        const char* e = std::getenv("STRATA_HC_QF");
++        const bool on = e != nullptr && e[0] == '1' && std::getenv("STRATA_DENSE_I8_CHECK") == nullptr;   // the check reads X
++        if (on) std::fprintf(stderr, "strata: STRATA_HC_QF=1: the hyper-connection read's norm quantizes the down projection's "
++                                     "activations and runs the inject projection itself (xn16 not written)\n");
++        return on;
++    }();
++    return v;
++}
+ inline bool hc_upmix() {
+     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
+     return v;
+@@ -3850,6 +3872,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
+     Alloc o;
+     o.count_only = true;
+     if (owned_pages) o.granule = 2ull << 20;
++    // [claude] E1181 STRATA_LOAN_TRACE=1 (diagnostic, no behaviour change): the figure's parts in MiB, once per (chunk, tail, owned)
++    static const bool loan_tr = [] { const char* e = std::getenv("STRATA_LOAN_TRACE"); return e != nullptr && e[0] == '1'; }();
++    uint64_t lt[12] = {};
++    int lti = 0;
++    auto lmark = [&] { if (lti < 12) lt[lti++] = o.used; };
+     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+     o.take<uint8_t>(GEMM_WS, ok);
+     if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);   // STRATA_DEQUANT_SIDE: the second scratch
+@@ -3866,6 +3893,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
+     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
+         f(T * N); f(T * D); f(T * D);
+     }
++    lmark();   // 0: scratch + emb/R/grs
+     const bool hcr = pf_hc_region();
+     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
+     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+@@ -3874,13 +3902,16 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
+     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
+     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
+     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
++    lmark();   // 1: the per-token rows
+     strata::kernels::QsaShapes s = core::qsa_shapes(g);
+     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
+                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
++    lmark();   // 2: the shared set (max of gdn / qsa / moe / hc)
+     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
++    lmark();   // 3: the dequant buffers
+     if (mmq_plan().any) {
+         const MmqPlan& mp = mmq_plan();
+         const size_t ids_rows = mmq_ids_rows(T);
+@@ -3898,19 +3929,37 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
+         if (ids_rows == 0) ok = false;
+         o.take<int32_t>(ids_rows, ok);   // ids_identity (OWN-I8, a build without MMQ buffers)
+     }
++    lmark();   // 4: mmq / ids
+     if (owned_pages) {
+         if (stage_slots(T) > 0) o.take<uint8_t>((size_t) stage_slots(T) * (size_t) MAXBLOB(), ok);   // one allocation
+     } else {
+         for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+     }
++    lmark();   // 5: the streamed ring
+     f(T * N);
+     f((size_t) strata::kernels::NG_HC_DIM);
+     strata::kernels::KvHostPools stage;
+     take_stage(o, ss, s, stage, ok);
++    lmark();   // 6: the KV staging pools (and the tail rows)
+     if (const uint64_t room = dp_room_of(&ss)) {   // [claude] STRATA_DP_LAZY (carve's last take)
+         o.take<uint8_t>((size_t) room, ok);
+         if (const uint64_t wroom = dpw_room_of(&ss)) o.take<uint8_t>((size_t) wroom, ok);   // [claude] E722
+     }
++    lmark();   // 7: the DP room
++    if (loan_tr) {
++        static std::mutex mu;
++        static std::set<std::tuple<int64_t, int64_t, bool, uint64_t>> said;
++        std::lock_guard<std::mutex> lk(mu);
++        if (said.insert({chunk, tail, owned_pages, o.used}).second) {
++            auto mb = [&](int a, int b) { return (double) (lt[b] - (a < 0 ? 0 : lt[a])) / 1048576.0; };
++            std::fprintf(stderr, "strata loan trace: chunk %lld tail %lld%s: total %.0f MiB = scratch+emb/R %.0f, rows %.0f, set %.0f "
++                                 "(gdn %.0f qsa %.0f moe %.0f), dequant %.0f, mmq/ids %.0f, ring %.0f (%d slots), kv stage+tail rows %.0f, dp room %.0f\n",
++                         (long long) chunk, (long long) tail, owned_pages ? " (owned)" : "", o.used / 1048576.0, mb(-1, 0), mb(0, 1), mb(1, 2),
++                         gdn_set_bytes(T) / 1048576.0, qsa_set_bytes(T, cap, max_blocks, 256, 32, s) / 1048576.0,
++                         moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail) / 1048576.0, mb(2, 3), mb(3, 4), mb(4, 5),
++                         stage_slots(T), mb(5, 6), mb(6, 7));
++        }
++    }
+     return o.used + (8u << 20);   // alignment slack
+ }
+ 
+@@ -4136,6 +4185,94 @@ inline void swiglu_hq(const float* GU, float* H, void* Hq, int64_t nr, bool inte
+ 
+ // STRATA_F16_NOWIDEN_CHECK=N: on the first N mixes that read FP16, the up projection again the default way (widened)
+ // and the default mix, `mixed` compared bit for bit (the values written are the same, so nothing else changes)
++// E1178: whether this half's hyper-connection read can take STRATA_HC_QF (the down projection on the int8 path with
++// quant_rows_v2's quantization of an unpadded FP16 xn16, the inject a resident BF16 D x 4)
++inline bool hc_qf_ok(bool f16_io, const uint16_t* xn16_lo, int64_t T, int64_t ldx, bool xf16, const core::WeightRef* wd,
++                     const core::WeightRef* wi) {
++    if (!hc_qf_env() || !f16_io || gr_unfused() || xn16_lo != nullptr || ldx != D || xf16) return false;
++    if (!wd || wd->q8_scale != nullptr || wd->ne0 != D || wd->ne1 <= 0) return false;
++    if (!wi || wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->q8_scale != nullptr || wi->ne0 != D || wi->ne1 != HC) return false;
++    return ::strata_dense_i8_preq_ok(T, wd->ne1, D);
++}
++// E1178: gr_norm_qf into xn16's space (int8 T x D, then T scales), with STRATA_HC_QF_CHECK's comparison
++inline bool hc_qf_run(Gemm& gm, int device, float* R, const float* bo, float* inj, const float* wn, const core::WeightRef* wi,
++                      float* grs, uint16_t* xn16, int64_t T, cudaStream_t cs, std::string& err) {
++    int8_t* qx = reinterpret_cast<int8_t*>(xn16);
++    float* qs = reinterpret_cast<float*>(qx + T * D);
++    static std::atomic<int> left{[] { const char* e = std::getenv("STRATA_HC_QF_CHECK"); return e ? std::atoi(e) : 0; }()};
++    if (left.load() <= 0 || left.fetch_sub(1) <= 0)
++        return gr_norm_qf(R, bo, inj, HC, wn, EPS, grs, qx, qs, (const uint16_t*) wi->data, inj, T, cs);
++    // the check: the first Tc tokens against the passes it replaces, on this stage's device
++    const int64_t Tc = std::min<int64_t>(T, 512);
++    int old_dev = -1;
++    cudaGetDevice(&old_dev);
++    cudaSetDevice(device);
++    float *Rc = nullptr, *ic = nullptr, *rsr = nullptr, *sr = nullptr, *injr = nullptr;
++    uint16_t *xd = nullptr, *xr = nullptr;
++    int8_t* qr = nullptr;
++    bool ran = false;   // gr_norm_qf ran (R written): never twice
++    bool ok = cudaMalloc(&Rc, (size_t) Tc * D * 4) == cudaSuccess && cudaMalloc(&ic, (size_t) Tc * HC * 4) == cudaSuccess &&
++              cudaMalloc(&rsr, (size_t) Tc * HC * 4) == cudaSuccess && cudaMalloc(&sr, (size_t) Tc * 4) == cudaSuccess &&
++              cudaMalloc(&injr, (size_t) Tc * HC * 4) == cudaSuccess && cudaMalloc(&xd, (size_t) Tc * D * 2) == cudaSuccess &&
++              cudaMalloc(&xr, (size_t) Tc * D * 2) == cudaSuccess && cudaMalloc(&qr, (size_t) Tc * D) == cudaSuccess;
++    if (ok) {
++        cudaMemcpyAsync(Rc, R, (size_t) Tc * D * 4, cudaMemcpyDeviceToDevice, cs);     // R before the write
++        cudaMemcpyAsync(ic, inj, (size_t) Tc * HC * 4, cudaMemcpyDeviceToDevice, cs);  // this half's inject (the write's)
++        ok = gr_norm_qf(R, bo, inj, HC, wn, EPS, grs, qx, qs, (const uint16_t*) wi->data, inj, T, cs, xd, Tc);
++        ran = true;
++    }
++    if (ok) {
++        // the passes this one replaces: the fused write + norm (its own sum order) or the norm alone
++        if (bo) gr_write_norm_rs(Rc, bo, ic, HC, wn, EPS, rsr, xr, Tc, cs, nullptr, D, false);
++        else gr_norm_rs(Rc, wn, EPS, rsr, xr, Tc, cs, nullptr, D, false);
++        ::strata_dense_i8_quant_ref(xr, Tc, D, qr, sr, cs);
++        ok = bf16_proj(gm, wi, xr, injr, Tc, "hc inject (STRATA_HC_QF_CHECK reference)", err, 0, nullptr, 0, cs, false);
++    }
++    if (ok) {
++        std::vector<float> ra((size_t) Tc * D), rb((size_t) Tc * D), sa((size_t) Tc * HC), sb((size_t) Tc * HC),
++            qa((size_t) Tc), qb((size_t) Tc), ia((size_t) Tc * HC), ib((size_t) Tc * HC);
++        std::vector<uint16_t> xa((size_t) Tc * D), xb((size_t) Tc * D);
++        std::vector<int8_t> ba((size_t) Tc * D), bb((size_t) Tc * D);
++        cudaMemcpyAsync(ra.data(), R, ra.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(rb.data(), Rc, rb.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(sa.data(), grs, sa.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(sb.data(), rsr, sb.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(xa.data(), xd, xa.size() * 2, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(xb.data(), xr, xb.size() * 2, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(ba.data(), qx, ba.size(), cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(bb.data(), qr, bb.size(), cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(qa.data(), qs, qa.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(qb.data(), sr, qb.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(ia.data(), inj, ia.size() * 4, cudaMemcpyDeviceToHost, cs);
++        cudaMemcpyAsync(ib.data(), injr, ib.size() * 4, cudaMemcpyDeviceToHost, cs);
++        ok = cudaStreamSynchronize(cs) == cudaSuccess;
++        size_t inj_diff = 0;
++        double inj_max = 0.0, inj_ref = 0.0;
++        for (size_t i = 0; i < ia.size(); ++i) {
++            inj_diff += ia[i] != ib[i];
++            inj_max = std::max(inj_max, (double) std::fabs(ia[i] - ib[i]));
++            inj_ref = std::max(inj_ref, (double) std::fabs(ib[i]));
++        }
++        std::fprintf(stderr, "strata: STRATA_HC_QF_CHECK dev %d T=%lld (first %lld tokens%s): R %s, rs %s, FP16 image %s, int8 %s, "
++                             "scales %s; inject %zu of %zu differ (max |diff| %.3e, max |ref| %.3e)%s\n",
++                     device, (long long) T, (long long) Tc, bo ? ", with the write" : "",
++                     std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
++                     std::memcmp(sa.data(), sb.data(), sa.size() * 4) ? "DIFFERS" : "identical",
++                     std::memcmp(xa.data(), xb.data(), xa.size() * 2) ? "DIFFERS" : "identical",
++                     std::memcmp(ba.data(), bb.data(), ba.size()) ? "DIFFERS" : "identical",
++                     std::memcmp(qa.data(), qb.data(), qa.size() * 4) ? "DIFFERS" : "identical",
++                     inj_diff, ia.size(), inj_max, inj_ref, ok ? "" : " (CHECK FAILED)");
++    } else {
++        std::fprintf(stderr, "strata: STRATA_HC_QF_CHECK could not run (%s)\n", err.empty() ? "no device memory" : err.c_str());
++        err.clear();
++        ok = ran || gr_norm_qf(R, bo, inj, HC, wn, EPS, grs, qx, qs, (const uint16_t*) wi->data, inj, T, cs);
++    }
++    cudaStreamSynchronize(cs);
++    for (void* p : {(void*) Rc, (void*) ic, (void*) rsr, (void*) sr, (void*) injr, (void*) xd, (void*) xr, (void*) qr})
++        if (p) cudaFree(p);
++    cudaSetDevice(old_dev);
++    return ok;
++}
+ inline bool f16_nowiden_check(Gemm& gm, const core::WeightRef* wu, const uint16_t* lo16, float* gated, const float* R,
+                               const float* grs, const float* wn, float* mixed, uint16_t* mixed_bf, uint16_t* mixed_h,
+                               uint16_t* mixed_bf_lo, int64_t T, const std::string& su, std::string& err, void* cs) {
+@@ -5170,6 +5307,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+         }
+         host_setup_ms += ms_since(tsetup);
+         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
++        bool qf_pre = false;   // E1178: ... as gr_norm_qf (the int8 activations in xn16's space and inj, no xn16)
+         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
+         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
+         // Slower (a sync per step); the bytes are the same.
+@@ -5289,6 +5427,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+             if (kva_subst) {
+                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
+                 normed = false;   // the previous half's norm of R is stale once the input is replaced
++                qf_pre = false;
+             }
+             for (int half = 0; half < 2; ++half) {
+                 if (kva_moe_only && half == 1) {
+@@ -5296,6 +5435,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     // left for an approximated chunk, so it (and its expert transfers) is skipped.  R is not normed for
+                     // it (the write after the attention half normed it with this layer's FFN weights).
+                     normed = false;
++                    qf_pre = false;
+                     consumed = std::max(consumed, seq_start[(size_t) l + 1]);
+                     give_back(consumed);
+                     break;
+@@ -5321,9 +5461,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+                                             !m.xn16_lo ? D + XN_PAD : D;
+                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
++                // E1178 STRATA_HC_QF: the norm writes the down projection's int8 activations and inj (no xn16)
++                bool qf = hc_qf_ok(m.f16_io, m.xn16_lo, T, ldx, xf16, wd, wi);
+                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
+-                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
++                else if (!normed) {
++                    if (qf && !hc_qf_run(m.gemm, m.device, m.R, nullptr, m.inj, (const float*) wn->data, wi, m.grs, m.xn16, T, m.cs, err)) qf = false;
++                    if (!qf) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
++                } else if (qf_pre && !qf) {   // the write took gr_norm_qf, this read cannot: xn16 from the written R (the same bits)
++                    gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
++                } else if (!qf_pre) {
++                    qf = false;   // xn16 was written
++                }
+                 normed = false;
++                qf_pre = false;
+                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
+                 bool hcd = false;
+                 bool hdown = false;
+@@ -5340,7 +5490,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     }
+                     hcd = true;
+                 }
++                if (qf) m.gemm.act_i8_once(reinterpret_cast<const int8_t*>(m.xn16),
++                                           reinterpret_cast<const float*>(reinterpret_cast<const int8_t*>(m.xn16) + T * D));
+                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
++                if (qf && !m.gemm.take_act_i8_used()) {   // the product did not take the int8 path: xn16 after all, and again
++                    static std::atomic<bool> said{false};
++                    if (!said.exchange(true))
++                        std::fprintf(stderr, "strata: STRATA_HC_QF: a down projection left the int8 path (T=%lld); that read runs as before\n", (long long) T);
++                    qf = false;
++                    gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
++                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
++                }
+                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                 pt.mark(kPfHcUp, cs);
+                 bool upmixed = false;
+@@ -5378,7 +5538,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                 if (i8um) upmixed = m.gemm.take_upmixed();
+                 const bool gated16 = m.gemm.take_kept_f16();   // before the inject product, which shares the Gemm
+                 pt.mark(kPfHcInj, cs);
+-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
++                if (!hcd && !qf && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                 pt.mark(kPfHcMix, cs);
+                 if (upmixed) {
+                 } else if (gr_unfused()) {
+@@ -7889,9 +8049,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                           T, m.cs, m.xn16_lo, ldx, xf16);
+                     normed = true;
+                 } else if (wnn) {
+-                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
+-                                     m.xn16_lo, ldx, xf16);
++                    // E1178 STRATA_HC_QF: the next half's read as gr_norm_qf when that read can take it
++                    bool qfw = false;
++                    if (hc_qf_env()) {
++                        const core::LayerView vn(*m.wt, nl);
++                        const char* np = half == 0 ? "hc_ffn_" : "hc_attn_";
++                        const core::WeightRef* nwd = need(vn, (std::string(np) + "down.weight").c_str(), err);
++                        const core::WeightRef* nwi = need(vn, (std::string(np) + "inject.weight").c_str(), err);
++                        if (!nwd || !nwi) return false;
++                        qfw = hc_qf_ok(m.f16_io, m.xn16_lo, T, ldx, xf16, nwd, nwi) &&
++                              hc_qf_run(m.gemm, m.device, m.R, m.bo, m.inj, (const float*) wnn->data, nwi, m.grs, m.xn16, T, m.cs, err);
++                    }
++                    if (!qfw)
++                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
++                                         m.xn16_lo, ldx, xf16);
+                     normed = true;
++                    qf_pre = qfw;
+                 } else {
+                     gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
+                 }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 719b25f52..a1a159e53 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -232,6 +232,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
+ #include <string>
+ #include <set>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
+@@ -299,8 +300,29 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
+ namespace {
+ // STRATA_DP_MIN: the tokens from which a prompt segment is read on both GPUs (default 8000; a segment must also
+ // split into balanced chunks whose last one has kDpMinLast tokens, see dp_takes)
++// [claude] E1183 STRATA_DP_MIN_LAST=N (opt-in, 512..4224, multiple of 256): the shortest last chunk.  kDpMinLast's reason (only the drafter's GPU
++// writes draft cells) is gone with STRATA_DP_MTP_PEER=1 on a two-card split - the other card builds its chunks' draft K/V and sends them
++// (draft_kv_peer) - so a shorter last chunk lets 4K-8K prompts take DP.  Only honoured with STRATA_DP_MTP_PEER=1; it also lowers
++// STRATA_DP_MIN's floor from 4096 to 2 * N.
++int64_t dp_min_last_env() {
++    static const int64_t v = [] {
++        const char* e = std::getenv("STRATA_DP_MIN_LAST");
++        const char* p = std::getenv("STRATA_DP_MTP_PEER");
++        if (e == nullptr || p == nullptr || p[0] != '1') return (int64_t) 0;
++        const int64_t n = std::atoll(e);
++        if (n < 512 || n > 4224 || n % 256 != 0) return (int64_t) 0;
++        std::fprintf(stderr, "strata serve: STRATA_DP_MIN_LAST=%lld: a DP read's last chunk may be %lld tokens (not 4224; the other card's "
++                             "chunks build their draft K/V with STRATA_DP_MTP_PEER=1)\n", (long long) n, (long long) n);
++        return n;
++    }();
++    return v;
++}
+ int64_t dp_min_tokens() {
+-    static const int64_t v = [] { const char* e = std::getenv("STRATA_DP_MIN"); return e ? std::max<int64_t>(4096, std::atoll(e)) : (int64_t) 8000; }();
++    static const int64_t v = [] {
++        const char* e = std::getenv("STRATA_DP_MIN");
++        const int64_t floor = dp_min_last_env() > 0 ? 2 * dp_min_last_env() : (int64_t) 4096;
++        return e ? std::max<int64_t>(floor, std::atoll(e)) : (int64_t) 8000;
++    }();
+     return v;
+ }
+ // the DP plan's chunk for a segment of n tokens (Prefill::run_dp: an even number of balanced chunks, multiples of 256)
+@@ -313,7 +335,8 @@ int64_t dp_step_for(int64_t n, int64_t cap) {
+ // Only that GPU's chunks reach the drafter (its on_chunk), so after a DP read the draft layer's cells of the other
+ // GPU's chunks are not written; the drafts are verified (the tokens are the target's), only their acceptance can
+ // change where --mtp-window reaches back past the last chunk.
+-constexpr int64_t kDpMinLast = 4224;
++constexpr int64_t kDpMinLastDefault = 4224;
++#define kDpMinLast (dp_min_last_env() > 0 ? dp_min_last_env() : kDpMinLastDefault)
+ // a segment the DP plan takes: two or more balanced chunks, the last of at least kDpMinLast tokens (the last chunk is
+ // what remains after the full steps: 8441 tokens would plan 4352 + 4089 - refused, the layer pipeline reads it)
+ bool dp_takes(int64_t n, int64_t cap) {
+@@ -352,6 +375,7 @@ bool under_wddm() {
+ // #620 #486: " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
+ // How many cache slots a prompt-path loan leaves behind (128 on a card with room; a card too short for that lends against 16, see the cache sizing).
+ static int64_t g_lend_keep = 128;
++static int64_t g_auto_cache_reserve_b = -1;   // [claude] E1182b: what the auto cache sizing kept free (reserve + late allocations), for STRATA_MAIN_CACHE_PAD
+ 
+ // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
+ static bool spill_discrete_gpu() {
+@@ -9436,6 +9460,7 @@ int main(int argc, char** argv) {
+         // Not on a card that could not keep min_slots after it, and not under STRATA_DEFAULTS=026 (the v0.2.6 sizing).
+         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
+             (int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() || vcal0 >= 0 ? 0 : strata::core::kLateAllocMib);
++        g_auto_cache_reserve_b = reserve + (auto_slots.late_priced ? (strata::core::kLateAllocMib << 20) : 0);
+         int64_t slots = auto_slots.slots;
+         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+ #if defined(STRATA_GPU_METAL)
+@@ -9676,6 +9701,38 @@ int main(int argc, char** argv) {
+             used += b;
+             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+         }
++        // [claude] E1182 STRATA_MAIN_CACHE_PAD=1 (opt-in): E1101's spare-slot rule for the MAIN card.  A layer split's CUDA0 holds every pair of its
++        // layers (5888 = 23 x 256) and the profile is the ceiling, so the prompt path's loan (2.5 GiB at 4K) takes resident experts and the read
++        // waits 189 ms to refill them (E1180/E1181) - beside ~4.3 GiB nobody uses.  Spare slots of the largest profiled size are added after the
++        // pairs (at the cache's END, where the loan starts and where a VRAM shrink gives back first) up to twice the largest chunk's own loan,
++        // within the room the reserve leaves.  The experts' slots do not move: no output bit changes.
++        // STRATA_MAIN_CACHE_PAD=<MiB> (a number > 1) sets the spare bytes instead.
++        if (const char* mp = std::getenv("STRATA_MAIN_CACHE_PAD");
++            mp != nullptr && mp[0] != '0' && !sized_slots.empty() && sized_slots.size() == profile.size() && o.prefill_chunk > 0 && pf_borrow) {
++            const int64_t big = *std::max_element(sized_slots.begin(), sized_slots.end());
++            const int64_t bs = strata::core::ExpertCache::slot_stride(big, slot_guard);
++            const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized_slots.begin(), sized_slots.end()), slot_guard);
++            const long long mv = std::atoll(mp);
++            int64_t pad_cap = 0, want_slots = 0;
++            const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, true);
++            if (mv > 1) pad_cap = (int64_t) mv * 1048576;
++            else {
++                want_slots = (need + small - 1) / small;
++                want_slots += want_slots / 20 + g_lend_keep;
++                want_slots *= 2;
++                pad_cap = want_slots > (int64_t) sized_slots.size() ? (want_slots - (int64_t) sized_slots.size()) * bs : 0;
++            }
++            // E1182b: the room is what the auto sizing kept free, not only the reserve: without STRATA_VRAM_CALIB the late allocations (the drafter's
++            // bind, cuBLAS / lazily loaded modules, kLateAllocMib) came after the cache and the padded card ended at 202 MiB (LOW)
++            const uint64_t keep_all = std::max<uint64_t>((uint64_t) keep_free, g_auto_cache_reserve_b > 0 ? (uint64_t) g_auto_cache_reserve_b : 0);
++            const uint64_t pad_room = free_b > keep_all ? (uint64_t) free_b - keep_all : 0;
++            int64_t added = 0, n_add = 0;
++            while (added + bs <= pad_cap && used + (uint64_t) bs <= pad_room) { sized_slots.push_back(big); used += (uint64_t) bs; added += bs; ++n_add; }
++            std::fprintf(stderr, "strata generate: STRATA_MAIN_CACHE_PAD: CUDA0 +%lld spare slots (%.0f MiB) after its %zu profiled pairs, for the "
++                                 "prompt path's loan (%s; the largest chunk needs %.0f MiB; %.0f MiB of room was left)\n", (long long) n_add,
++                         added / 1048576.0, profile.size(), mv > 1 ? "MiB asked" : pad_cap > added ? "rule, cut by the room" : "rule",
++                         need / 1048576.0, ((double) pad_room - (double) (used - (uint64_t) added)) / 1048576.0);
++        }
+         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
+         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
+         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
+@@ -21295,6 +21352,35 @@ int main(int argc, char** argv) {
+                 for (const auto& [i, slot] : p.lent)
+                     srcp->release(i / g.n_expert, i % g.n_expert);
+ #endif
++                // [claude] E1186 STRATA_REFILL_VERIFY=1 (diagnostic, slow: reads every resident slot of this card back): after the refill has
++                // landed, every (layer, expert) of this participant's layers that the residency table puts in a slot is compared byte for byte
++                // with its host blob - a slot the loan wrote (prompt buffers, a DP read's foreign session) and the refill did not restore shows here
++                static const bool refill_verify = [] { const char* v = std::getenv("STRATA_REFILL_VERIFY"); return v != nullptr && v[0] == '1'; }();
++                if (refill_verify) {
++                    const auto t_v = Clock::now();
++                    int64_t checked = 0, differ = 0, differ_lent = 0;
++                    std::string first;
++                    std::unordered_set<int32_t> lent_slots;
++                    for (const auto& [i, slot] : p.lent) lent_slots.insert(slot);
++                    for (int64_t l = p.lb; l < p.le; ++l)
++                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
++                            const int32_t slot = host_res[(size_t) (l * g.n_expert + ex)];
++                            if (slot < 0 || slot >= p.cache->slots()) continue;
++                            const uint8_t* b = srcp->blob_stable(l, ex);
++                            if (b == nullptr) continue;
++                            std::string ve;
++                            ++checked;
++                            if (!p.cache->verify_slot(slot, b, ve, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l))) {
++                                ++differ;
++                                if (lent_slots.count(slot)) ++differ_lent;
++                                if (first.empty()) first = "layer " + std::to_string(l) + " expert " + std::to_string(ex) + " slot " + std::to_string(slot) + ": " + ve;
++                            }
++                        }
++                    std::fprintf(stderr, "strata trace: REFILL_VERIFY CUDA%d layers [%lld, %lld): %lld resident slots checked, %lld differ (%lld of them lent, %zu lent) "
++                                         "in %.0f ms%s%s\n", p.dev, (long long) p.lb, (long long) p.le, (long long) checked, (long long) differ,
++                                 (long long) differ_lent, p.lent.size(), std::chrono::duration<double, std::milli>(Clock::now() - t_v).count(),
++                                 first.empty() ? "" : "; first: ", first.c_str());
++                }
+                 p.lent.clear();
+                 p.lent_chunk = 0;
+                 return true;
+-- 
+2.53.0
+
