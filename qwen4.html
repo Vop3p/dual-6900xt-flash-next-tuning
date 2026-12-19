@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Qwen4-35B-A3B 调优时间线 · Qwen4-35B-A3B tuning timeline · 2× RX 6900 XT</title>
+<meta name="description" content="Measured tuning of Qwen4-35B-A3B on 2x AMD RX 6900 XT (gfx1030) with Strata: speed at every step, what was tried, what did not help.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* layout: a sticky side column (title, language, sections, filters) beside the main column on wide screens; one column below 1100 px.
+   bilingual: every visible text exists as .zh and .en; html[data-lang] hides the other one. */
+:root{
+  --bg:#f5f6f4; --panel:#ffffff; --ink:#1b2321; --muted:#5d6966; --rule:#d9dedb;
+  --l-engine:#173f4f; --l-prompt:#2f7a8c; --l-decode:#6a5aa8; --l-stable:#b8691c; --l-drop:#9aa6a2;
+  --good:#2f7a4b; --good-soft:#dcefe2; --bad:#a13d2d; --bad-soft:#f4dfda; --flat:#5d6966; --flat-soft:#e8ebe9;
+  --f-body:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif; --f-data:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#121816; --panel:#1a2220; --ink:#e4ebe8; --muted:#9aa8a4; --rule:#2c3633;
+  --l-engine:#a9dbe8; --l-prompt:#5fb3c6; --l-decode:#a99be0; --l-stable:#e09a4f; --l-drop:#6f7c78;
+  --good:#6cc28c; --good-soft:#1e3326; --bad:#e2826f; --bad-soft:#3b221d; --flat:#9aa8a4; --flat-soft:#232c2a; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#121816; --panel:#1a2220; --ink:#e4ebe8; --muted:#9aa8a4; --rule:#2c3633;
+  --l-engine:#a9dbe8; --l-prompt:#5fb3c6; --l-decode:#a99be0; --l-stable:#e09a4f; --l-drop:#6f7c78;
+  --good:#6cc28c; --good-soft:#1e3326; --bad:#e2826f; --bad-soft:#3b221d; --flat:#9aa8a4; --flat-soft:#232c2a; color-scheme:dark}
+html[data-lang="zh"] .en, html[data-lang="en"] .zh{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65}
+.layout{max-width:1240px;margin:0 auto;padding:28px 20px 64px;display:grid;gap:32px}
+@media (min-width:1100px){.layout{grid-template-columns:260px minmax(0,1fr);gap:40px;align-items:start}
+  aside{position:sticky;top:24px}}
+aside{display:grid;gap:14px;min-width:0}
+main{display:grid;gap:40px;min-width:0}
+.eyebrow{font-family:var(--f-data);font-size:11.5px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase}
+h1{font-size:clamp(24px,3vw,30px);line-height:1.25;margin:0;font-weight:700;text-wrap:balance}
+h2{font-size:20px;margin:0;font-weight:700;line-height:1.35}
+p{margin:0;max-width:75ch}
+.panel p,.now-src,details p{max-width:none}
+section{display:grid;gap:12px;min-width:0;scroll-margin-top:16px}
+.lede{color:var(--muted);font-size:14px}
+.toggle{display:inline-flex;border:1px solid var(--rule);border-radius:999px;overflow:hidden;width:max-content}
+.toggle button{font:inherit;font-size:13px;padding:3px 12px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.toggle button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+.toggle button:focus-visible,.filters button:focus-visible,nav a:focus-visible{outline:2px solid var(--l-prompt);outline-offset:2px}
+nav{display:grid;gap:2px;font-size:13.5px}
+nav a{color:var(--muted);text-decoration:none;padding:2px 0}
+nav a:hover{color:var(--ink)}
+@media (max-width:1099px){nav{display:none}}
+.panel{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:16px 18px;display:grid;gap:12px;min-width:0}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex:none}
+.chart{overflow-x:auto;position:relative}
+.chart svg{display:block;width:100%;height:auto;min-width:640px}
+.chart text{font-family:var(--f-data);font-size:11px;fill:var(--muted)}
+.swipe{display:none;font-size:12px;color:var(--muted)}
+@media (max-width:700px){.swipe{display:block}}
+.tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:6px 10px;font-size:12.5px;line-height:1.5;box-shadow:0 2px 10px rgba(0,0,0,.12);white-space:nowrap;display:none;z-index:2}
+.tip b{display:block;font-size:12.5px}
+.tip span{display:flex;align-items:center;gap:6px;font-family:var(--f-data);font-size:12px}
+.now-sub{margin-top:-4px;color:var(--muted);font-size:14px}
+.now2{display:grid;grid-template-columns:3fr 1.25fr;gap:12px}
+.now2 .grp{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:12px 16px 14px;display:grid;gap:6px;min-width:0}
+.now2 .lbl{font-size:13px;color:var(--muted);font-weight:500}
+.now2 .row{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:12px}
+.now2 .row div{display:grid;gap:0}
+.now2 b{font-variant-numeric:tabular-nums;font-size:34px;font-weight:700;line-height:1.15}
+.now2 small{color:var(--muted);font-size:12.5px;line-height:1.4}
+@media (max-width:640px){.now2{grid-template-columns:1fr}.now2 b{font-size:28px}}
+.now-more summary{cursor:pointer;color:var(--muted);font-size:13px}
+.filters{display:flex;flex-wrap:wrap;gap:8px}
+.filters button{font:inherit;font-size:13px;padding:4px 12px;border-radius:999px;border:1px solid var(--rule);background:var(--panel);color:var(--ink);cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+.filters button[aria-pressed="false"]{opacity:.45}
+.tl{display:grid;gap:0;position:relative}
+.day{font-family:var(--f-data);font-size:13px;color:var(--muted);padding:18px 0 8px 0;letter-spacing:.04em}
+.step{display:grid;grid-template-columns:64px 18px minmax(0,1fr);gap:12px;align-items:start}
+.step .t{font-family:var(--f-data);font-size:12.5px;color:var(--muted);text-align:right;padding-top:14px;font-variant-numeric:tabular-nums}
+.rail{position:relative;align-self:stretch}
+.rail::before{content:"";position:absolute;left:8px;top:0;bottom:0;width:2px;background:var(--rule)}
+.rail i{position:absolute;left:3px;top:16px;width:12px;height:12px;border-radius:50%;border:2px solid var(--panel)}
+.card{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:12px 14px;margin-bottom:10px;display:grid;gap:6px;min-width:0}
+.card.drop{background:transparent;border-style:dashed}
+.card h3{margin:0;font-size:15px;display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;line-height:1.45}
+.lane{font-size:11.5px;font-family:var(--f-data);padding:0 7px;border-radius:3px;color:var(--panel);white-space:nowrap}
+.why{color:var(--muted);font-size:13.5px}
+.res{display:flex;flex-wrap:wrap;gap:6px}
+.pill{font-family:var(--f-data);font-size:12px;padding:1px 8px;border-radius:999px}
+.pill.up{background:var(--good-soft);color:var(--good)}
+.pill.down{background:var(--bad-soft);color:var(--bad)}
+.pill.flat{background:var(--flat-soft);color:var(--flat)}
+.closed{display:grid;gap:8px;font-size:14px;margin:0;padding-left:20px;max-width:90ch}
+.foot{font-size:12.5px;color:var(--muted)}
+code{font-family:var(--f-data);font-size:.92em}
+@media (max-width:520px){.step{grid-template-columns:44px 18px minmax(0,1fr)}.layout{padding-inline:16px}}
+.pages{display:flex;gap:6px;margin:10px 0 12px}.pages a{flex:1;text-align:center;padding:6px 8px;border:1px solid var(--rule);border-radius:6px;color:var(--muted);text-decoration:none;font-size:13.5px}.pages a[aria-current]{color:var(--ink);border-color:var(--ink);font-weight:600}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside>
+  <div class="eyebrow">AiBox · 2× RX 6900 XT · Qwen4-35B-A3B Q4_K_S / UD-Q4_K_XL · 12-03 → 12-19</div>
+  <h1><span class="zh">Qwen4-35B-A3B 调优时间线</span><span class="en">Qwen4-35B-A3B tuning timeline</span></h1>
+  <div class="pages"><a href="./">Flash-Next</a><a href="qwen4.html" aria-current="page">Qwen4-35B-A3B</a></div>
+  <p class="lede"><span class="zh">Qwen4-35B-A3B 12-03 开源后，在同一台机器上先用 llama.cpp 跑起来，次日换到 Strata，再一步步叠加改动。每一步写了当时为什么这么做和实测效果；虚线框是试过但没采用的方向。速度一律指两张卡、parallel 1。之前的 Flash-Next 在另一个页面（上面的切换）。</span><span class="en">Qwen4-35B-A3B was released on 12-03; on the same machine it ran on llama.cpp first, moved to Strata the next day, then gained one change at a time. Each step says why it was tried and what it measured; dashed cards are directions tried and not adopted. Speeds are two cards, parallel 1. The earlier Flash-Next work is on the other page (switch above).</span></p>
+  <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
+  <nav aria-label="Sections">
+    <a href="#now-q4"><span class="zh">现在</span><span class="en">Now</span></a>
+    <a href="#q4speed-sec"><span class="zh">速度一步步</span><span class="en">Speed, step by step</span></a>
+    <a href="#steps-q4"><span class="zh">每一步</span><span class="en">Every step</span></a>
+    <a href="#closed"><span class="zh">已经到底的方向</span><span class="en">Closed directions</span></a>
+    <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning">GitHub ↗</a>
+  </nav>
+</aside>
+
+<main>
+<section id="now-q4">
+  <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Qwen4-35B-A3B Q4_K_S</h2>
+  <p class="now-sub"><span class="zh">Strata 0.2.17 生产树 + 补丁 0009（上游 PR #7774 的 Qwen4 支持移植）+ 0010（SSD 会话层、Q8_0 PLE 表压缩上传、交替读 K/V 修复）+ 0011（K 量化 / i 量化专家走 int8、整数刻度折叠、草稿层宽组、交替读加深暂存环、草稿层 prompt K/V 两张卡各自批量算）+ 0012（读 prompt 注意力用 #10118 排布、误差 FP32 级）+ 0013（主卡空槽免回填、hyper-connection 读融合、稠密 int8 split-K）+ 0014（双卡读对齐头走验证窗、按块借用、恢复点检查点、空闲预停放）· GSQ-RCO Q4_K_S，层切分 23/17，1M 上下文 · 12-19 实测（E1216）</span><span class="en">Strata 0.2.17 production tree + patch 0009 (port of upstream PR #7774's Qwen4 support) + 0010 (SSD conversation tier, compact upload of the Q8_0 PLE table, data-parallel K/V fix) + 0011 (K-quant / i-quant experts on int8, integer scale folding, wide draft-layer groups, a deeper staging ring for the data-parallel read, draft-layer prompt K/V batched on both cards) + 0012 (prompt attention on #10118's layout at FP32-level error) + 0013 (spare slots on the main card so short reads skip the refill, fused hyper-connection read, dense int8 split-K) + 0014 (data-parallel alignment head through the verify windows, per-chunk loan, checkpoint at restore, idle park) · GSQ-RCO Q4_K_S, layer split 23/17, 1M context · measured 12-19 (E1216)</span></p>
+  <div class="now2">
+    <div class="grp"><span class="lbl"><span class="zh">读 prompt tok/s</span><span class="en">prompt tok/s</span></span>
+      <div class="row"><div><b>3,634</b><small>4K</small></div><div><b>5,907</b><small>16K</small></div><div><b>6,135</b><small>32K</small></div><div><b>6,280</b><small>128K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">解码 tok/s</span><span class="en">decode tok/s</span></span>
+      <div class="row"><div><b>168</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>162</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div><div><b>152</b><small><span class="zh">32K 之后</span><span class="en">after 32K</span></small></div><div><b>145</b><small><span class="zh">128K 之后</span><span class="en">after 128K</span></small></div></div></div>
+  </div>
+  <p class="foot now-src"><span class="zh">和 Flash-Next 页面"现在"卡片同一个口径（benchmark.py：合成 prompt、每条生成 256 token、parallel 1），12-19 实测（E1216）：两次冷启动 × 每档两次，取中位数；0 停转。范围：读 3,623–3,647 / 5,867–5,956 / 6,130–6,149 / 6,272–6,297，解码 158–179 / 151–173 / 152 / 144–145；草稿接受率 74%。12-18 夜同口径（E1187）是读 3,607 / 5,268 / 5,810 / 6,104，16K 涨 12% 来自双卡读的对齐头和按块借用；12-17（E1130）是 2,582 / 4,358 / 4,881 / 5,272。重启后同一 prompt 从 SSD 读回：32K 首 token 0.8 s（冷读 5.5 s）。128K 每次启动里第二遍都比第一遍慢约 2%，原因没查。同一版读纯文档（E1124）32K 4,972、128K 5,319，文本不同所以略高。同口径 12-04 的数（UD-IQ4_XS）是读 2,398 / 4,222 / 4,772、解码 149 / 136 / 128；中间换过量化、草稿头和二进制，差值不能归到某一项。准确度：对 UD-Q4_K_XL 同档，不是更准（4,051 个位置平均 NLL 4.285 对 4.235–4.267，噪声地板 0.06）；16K 检索 30 题 0 错；12 题门 8–9/12，没过的是值对但包在代码块里。</span><span class="en">The same protocol as the Flash-Next card above (benchmark.py: synthetic prompts, 256 tokens generated per request, parallel 1), measured 12-19 (E1216): two cold starts × two runs each, medians; 0 stalls. Ranges: prompt 3,623–3,647 / 5,867–5,956 / 6,130–6,149 / 6,272–6,297, decode 158–179 / 151–173 / 152 / 144–145; drafts accepted 74%. The same protocol on 12-18 night (E1187): 3,607 / 5,268 / 5,810 / 6,104, the 12% at 16K coming from the data-parallel read's alignment head and per-chunk loan; on 12-17 (E1130): 2,582 / 4,358 / 4,881 / 5,272. The same prompt read back from the SSD after a restart: first token at 32K in 0.8 s (5.5 s cold). At 128K the second run of each start was about 2% slower than the first; not investigated. Plain document reads on the same build (E1124): 4,972 at 32K, 5,319 at 128K, slightly higher because the text differs. The same protocol on 12-04 (UD-IQ4_XS): prompt 2,398 / 4,222 / 4,772, decode 149 / 136 / 128; the quant, the draft head and the binary changed in between, so the difference cannot be assigned to one of them. Accuracy: the same tier as UD-Q4_K_XL, not better (mean NLL 4.285 against 4.235–4.267 on 4,051 positions, noise floor 0.06); 16K retrieval 0 wrong of 30; sanity set 8–9 of 12, the misses being right values inside a code fence.</span></p>
+</section>
+
+<section id="q4speed-sec">
+  <h2><span class="zh">Qwen4-35B-A3B：速度怎么一步步上来的</span><span class="en">Qwen4-35B-A3B: how the speed got here, step by step</span></h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--l-stable)"></i><span class="zh">读 prompt，4K</span><span class="en">prompt, 4K</span></span>
+    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">读 prompt，32K</span><span class="en">prompt, 32K</span></span>
+    <span><i class="dot" style="background:var(--l-engine)"></i><span class="zh">读 prompt，128K</span><span class="en">prompt, 128K</span></span>
+    <span><i class="dot" style="background:var(--l-decode)"></i><span class="zh">解码（下图）</span><span class="en">decode (lower panel)</span></span>
+  </div>
+  <div class="panel"><div class="chart" id="q4speed"></div><p class="swipe"><span class="zh">← 图可以左右滑动 →</span><span class="en">← the chart scrolls sideways →</span></p>
+  <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。各点来自不同实验，条件不完全相同：llama.cpp 是 12-04 同一批请求的对照（E1009，MTP 深度 2）；前四个 Strata 点是 12-04 逐级加开关的实验臂（E1001 / E1002 / E1004，UD-IQ4_XS，没测 128K）；"Q4_K down int8"是 12-04 上线的槽（E1009）；"交替读修复"是 12-16 中午的生产（UD-Q4_K_XL，E1110 的对照值，约数）；"Q4_K_S 全 int8"是 E1110；最后一点是 E1130（benchmark.py，和 12-04 那几点同口径；同一版读纯文档是 4,972 / 5,319，所以 32K 这条线最后一段的涨幅比实际 A/B 的 +8% 小）。解码取 4K 之后的值；12-04 到 12-17 之间没有按同一口径测过，虚线和空点表示没测，不表示不变。</span><span class="en">Hover a step for all of its numbers. The points come from different experiments under different conditions: llama.cpp is the 12-04 comparison on the same requests (E1009, MTP depth 2); the first four Strata points are the 12-04 arms that add switches one group at a time (E1001 / E1002 / E1004, UD-IQ4_XS, 128K not measured); "Q4_K down int8" is the slot that went live on 12-04 (E1009); "DP read fix" is production at noon on 12-16 (UD-Q4_K_XL, the reference values of E1110, approximate); "Q4_K_S all int8" is E1110; the last point is E1130 (benchmark.py, the protocol of the 12-04 points; plain document reads on the same build give 4,972 / 5,319, so the last segment of the 32K line shows less than the +8% of the actual A/B). Decode is the value after 4K; it was not measured in this protocol between 12-04 and 12-17, and a dashed line or a gap means not measured, not unchanged.</span></p></div>
+</section>
+
+<section id="steps-q4">
+  <h2><span class="zh">Qwen4-35B-A3B：每一步</span><span class="en">Qwen4-35B-A3B: every step</span></h2>
+  <div class="filters" id="filters" role="group" aria-label="Filter by line of attack / 按思路筛选"></div>
+  <div class="tl" id="tl-q4"></div>
+</section>
+
+<section id="closed">
+  <h2><span class="zh">已经到底的方向（别再试）</span><span class="en">Closed directions (do not retry)</span></h2>
+  <ul class="closed zh">
+    <li><b>解码的固定成本没有单点：</b>每窗要读一遍稠密权重（贴带宽）再加十来个 0.2–0.8 ms 的小段；专家新核、路由融合、Q5_0 拆位、lm_head 整模型都只 +0–2%（E1073–E1082、E1109、E1150）。</li>
+    <li><b>GDN 递推内核五种改法</b>（去回边 mov、部分和、DPP 归并、融归一、分块 WY）：链缩短反而变慢，核不是延迟受限（E1189–E1192）。</li>
+    <li><b>双卡读往短 prompt 下探</b>（4K/8K 走数据并行）：每次要互抄对面层 735/968 MiB，固定成本吃掉并行，4K −21%；末块太短还出 NaN（E1183、E1208）。</li>
+    <li><b>数据并行不均分块、层切分 21/20：</b>两卡逐层接力，挪过头一张卡空等；第二张卡每多一层少 256 个专家位，回填吃掉收益（E1196、E1212）。</li>
+    <li><b>张量并行解码、CU 掩码流、流优先级：</b>gfx1030 上无效或交换成本太高（E1003、E1035、E1048）。</li>
+    <li><b>草稿侧：</b>DFlash2、多猜一种、Q4_0 草稿头、草稿层放第一张卡，都更慢或无收益（E1002、E1030–E1033、E1142、E1146）。</li>
+  </ul>
+  <ul class="closed en">
+    <li><b>The fixed cost of decode has no single hot spot:</b> each window reads the dense weights once (bandwidth-bound) plus a dozen 0.2–0.8 ms pieces; new expert kernels, fused routing, Q5_0 bit splitting and the output head each give only +0–2% end to end (E1073–E1082, E1109, E1150).</li>
+    <li><b>Five rewrites of the GDN recurrence kernel</b> (dropping back-edge moves, partial sums, DPP reductions, a fused norm, chunked WY): a shorter dependency chain ran slower; the kernel is not latency-bound (E1189–E1192).</li>
+    <li><b>Data-parallel reads for short prompts</b> (4K/8K): every read copies the other card's layers (735/968 MiB), the fixed cost eats the parallel gain, 4K −21%; a very short last chunk also produced NaN (E1183, E1208).</li>
+    <li><b>Uneven data-parallel chunks, layer split 21/20:</b> the cards hand over layer by layer, so shifting work makes one card wait; each extra layer on the second card costs 256 expert slots and the refill eats the gain (E1196, E1212).</li>
+    <li><b>Tensor-parallel decode, CU-masked streams, stream priorities:</b> no effect on gfx1030 or the exchange costs too much (E1003, E1035, E1048).</li>
+    <li><b>Drafting:</b> DFlash2, a second guess, a Q4_0 draft head, the draft layer on the first card: all slower or no gain (E1002, E1030–E1033, E1142, E1146).</li>
+  </ul>
+</section>
+
+<p class="foot"><span class="zh">数据：实验编号（E…）对应作者的实验日志（未公开）；社区报告 issue #10156；补丁在仓库 patches/strata/0009–0014，说明见 docs/qwen4-35b.md；上游 PR #7774（Qwen4 支持）、#7519（稠密 int8）、#10118（读 prompt 注意力排布）。</span><span class="en">Data: experiment IDs (E…) refer to the author's lab notebook (not public); community report issue #10156; patches in this repository under patches/strata/0009–0014, explained in docs/qwen4-35b.md; upstream PRs #7774 (Qwen4 support), #7519 (dense int8), #10118 (prompt attention layout).</span> Developed with an AI coding assistant; every number above was measured on 2x RX 6900 XT (gfx1030, PCIe 4.0 x8 each) / Ryzen 5 5600X, ROCm 10.0, and one RX 6900 XT / i9-10900K under Windows 11.</p>
+</main>
+</div>
+
+<script>
+window.PAGE_TITLE=["Qwen4-35B-A3B 调优时间线 · 2× RX 6900 XT","Qwen4-35B-A3B tuning timeline · 2x RX 6900 XT"];
+const NS="http://www.w3.org/2000/svg";
+function el(t,a,txt){const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+const fmt=v=>v>=1000?v.toLocaleString('en-US'):String(v);
+let LANG='zh';
+const L2=p=>Array.isArray(p)?p[LANG==='en'?1:0]:p;   // [zh, en] or a plain string
+
+// production states on the speed chart; k = [zh, en] label (two lines), p4/p32/p128 prompt tok/s, d decode tok/s
+const M=[
+  {k:'llama.cpp\n10-02',p4:274,p32:274,p128:null,d:23.7},
+  {k:'Strata 0.1.38\n10-04',p4:430,p32:722,p128:null,d:54.8},
+  {k:'0.1.39\n10-04',p4:null,p32:723,p128:821,d:60.6},
+  {k:'238abe8\n10-05',p4:853,p32:1616,p128:1823,d:59.0},
+  {k:'61c59fa\n10-05',p4:null,p32:null,p128:1940,d:null},
+  {k:'341922e\n10-06',p4:968,p32:1685,p128:2003,d:74.7},
+  {k:'vision→HIP0\n10-07',p4:null,p32:1652,p128:1874,d:74.0},
+  {k:'q8k ggml\n10-08',p4:975,p32:1711,p128:1957,d:74.3},
+  {k:'0.1.41\n10-08',p4:961,p32:1710,p128:1950,d:74.2},
+  {k:'spec3/0.7+win2\n10-09',p4:961,p32:1710,p128:1950,d:82.2},
+  {k:'0.1.42+MTP batch\n10-10',p4:985,p32:1792,p128:2046,d:81.9},
+  {k:'0.1.43.1+PRs\n10-13',p4:975,p32:1782,p128:2033,d:81.6},
+  {k:['0.1.45+补丁\n10-20','0.1.45+patches\n10-20'],p4:1020,p32:1790,p128:2158,d:79.4},
+  {k:['0.2.3+补丁\n10-23','0.2.3+patches\n10-23'],p4:1008,p32:1800,p128:2171,d:79.4},
+  {k:['0.2.6+补丁\n10-26','0.2.6+patches\n10-26'],p4:1010,p32:1789,p128:null,d:82.2},
+  {k:['0.2.7+补丁\n10-27','0.2.7+patches\n10-27'],p4:1009,p32:1786,p128:null,d:81.1},
+  {k:['0.2.8+补丁\n10-30','0.2.8+patches\n10-30'],p4:1010,p32:1787,p128:null,d:84.3},
+  {k:['GDN+宽解压\n10-30','GDN+wide DQ\n10-30'],p4:1088,p32:1893,p128:null,d:86.1},
+  {k:['内核批\n11-06','kernel batch\n11-06'],p4:1234,p32:2301,p128:2628,d:85.5},
+  {k:['0211fz\n11-13','0211fz\n11-13'],p4:1250,p32:2396,p128:2652,d:103.6},
+  {k:['0217\n11-22','0217\n11-22'],p4:1240,p32:2422,p128:2743,d:103.5},
+  {k:['int8 稠密\n11-29','int8 dense\n11-29'],p4:1330,p32:2778,p128:3237,d:107.3},
+  {k:['RoPE 共享\n11-30','RoPE share\n11-30'],p4:1332,p32:2928,p128:3294,d:104.0},
+];
+const SPEED_SER=[['p4','var(--l-stable)',['4K','4K']],['p32','var(--l-prompt)',['32K–37K','32K–37K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
+
+function tooltip(box){const t=document.createElement('div');t.className='tip';box.append(t);return t;}
+function drawSpeedOn(id,M,SER,PMAX,PTICKS,DMIN,DSPAN,DTICKS){
+  const box=document.getElementById(id);box.innerHTML='';
+  const W=960,L=52,R=70,PT=22,PB=236,DT=270,DB=380,H=452;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':LANG==='en'?'Prompt and decode tok/s at each production state':'各生产状态的读 prompt 与解码速度'});
+  const xs=i=>L+18+(W-L-R-36)*i/(M.length-1);
+  const yp=v=>PT+(PB-PT)*(1-v/PMAX), yd=v=>DT+(DB-DT)*(1-(v-DMIN)/DSPAN);
+  PTICKS.forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yp(v),y2:yp(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-8,y:yp(v)+4,'text-anchor':'end'},fmt(v)));});
+  DTICKS.forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yd(v),y2:yd(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-8,y:yd(v)+4,'text-anchor':'end'},String(v)));});
+  svg.append(el('text',{x:L,y:PT-8,style:'font-size:11.5px'},LANG==='en'?'prompt tok/s':'读 prompt tok/s'));
+  svg.append(el('text',{x:L,y:DT-10,style:'font-size:11.5px'},LANG==='en'?'decode tok/s':'解码 tok/s'));
+  M.forEach((m,i)=>L2(m.k).split('\n').forEach((s,j)=>svg.append(el('text',{x:xs(i),y:DB+20+j*13+(i%2)*30,'text-anchor':'middle',style:'font-size:10px'},s))));
+  SER.forEach(([key,col,name])=>{
+    const y=key==='d'?yd:yp; let last=null, end=null;
+    M.forEach((m,i)=>{const v=m[key]; if(v==null) return;
+      if(last){const at={x1:xs(last.i),y1:y(last.v),x2:xs(i),y2:y(v),stroke:col,'stroke-width':2}; if(i-last.i>1) at['stroke-dasharray']='4 4'; svg.append(el('line',at));}
+      last={i,v}; end={i,v};});
+    M.forEach((m,i)=>{const v=m[key]; if(v==null) return; svg.append(el('circle',{cx:xs(i),cy:y(v),r:3.6,fill:col,stroke:'var(--panel)','stroke-width':1.5}));});
+    svg.append(el('text',{x:xs(end.i)+8,y:y(end.v)+4,style:`fill:${col};font-size:11.5px;font-weight:500`},fmt(end.v)));
+  });
+  const cross=el('line',{x1:0,x2:0,y1:PT,y2:DB,stroke:'var(--muted)','stroke-dasharray':'2 3',visibility:'hidden'});svg.append(cross);
+  box.append(svg);
+  const tip=tooltip(box);
+  M.forEach((m,i)=>{const w=(W-L-R-36)/(M.length-1);
+    const hit=el('rect',{x:xs(i)-w/2,y:PT,width:w,height:DB-PT,fill:'transparent'});
+    const show=ev=>{cross.setAttribute('x1',xs(i));cross.setAttribute('x2',xs(i));cross.setAttribute('visibility','visible');
+      tip.innerHTML=`<b>${L2(m.k).replace('\n',' · ')}</b>`+SER.map(([key,col,name])=>`<span><i class="dot" style="background:${col}"></i>${L2(name)}: ${m[key]==null?(LANG==='en'?'not measured':'没测'):fmt(m[key])}</span>`).join('');
+      tip.style.display='block';const r=box.getBoundingClientRect(),sr=svg.getBoundingClientRect();const px=(xs(i)/W)*sr.width+(sr.left-r.left)+box.scrollLeft;
+      tip.style.left=Math.min(px+12,box.scrollWidth-tip.offsetWidth-4)+'px';tip.style.top='8px';};
+    hit.addEventListener('mouseenter',show);hit.addEventListener('focus',show);
+    hit.addEventListener('mouseleave',()=>{tip.style.display='none';cross.setAttribute('visibility','hidden');});
+    svg.append(hit);});
+}
+
+// one card / helper / split at 32K (E388, E388a): grouped bars, prompt and decode
+function drawSpeed(){drawSpeedOn('speed',M,SPEED_SER,3600,[0,600,1200,1800,2400,3000,3600],20,90,[20,40,60,80,100]);}
+// Qwen4-35B-A3B on the same machine; same fields as M
+const MQ4=[
+  {k:['llama.cpp\n12-04','llama.cpp\n12-04'],p4:2410,p32:2088,p128:1163,d:91},
+  {k:['PR #7774 默认\n12-04','PR #7774 defaults\n12-04'],p4:1289,p32:2341,p128:null,d:72.7},
+  {k:['+ MTP 草稿层\n12-04','+ MTP drafter\n12-04'],p4:1290,p32:2290,p128:null,d:141.0},
+  {k:['生产树 + 交替读\n12-04','production tree + DP\n12-04'],p4:1387,p32:3720,p128:null,d:149.4},
+  {k:['Q4_K down int8\n12-04','Q4_K down int8\n12-04'],p4:2400,p32:4222,p128:4772,d:149},
+  {k:['交替读修复\n12-16','DP read fix\n12-16'],p4:2560,p32:4050,p128:4760,d:null},
+  {k:['Q4_K_S 全 int8\n12-16','Q4_K_S all int8\n12-16'],p4:2782,p32:4657,p128:5258,d:null},
+  {k:['草稿 K/V 两卡\n12-17','draft K/V, 2 cards\n12-17'],p4:2582,p32:4881,p128:5272,d:170},
+  {k:['主卡空槽\n12-18','main-card spare slots\n12-18'],p4:3607,p32:5810,p128:6104,d:168},
+  {k:['双卡读对齐头/借用\n12-19','DP head + loan\n12-19'],p4:3634,p32:6135,p128:6280,d:168},
+];
+const Q4_SER=[['p4','var(--l-stable)',['4K','4K']],['p32','var(--l-prompt)',['32K','32K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
+function drawQ4Speed(){drawSpeedOn('q4speed',MQ4,Q4_SER,7000,[0,1000,2000,3000,4000,5000,6000,7000],60,100,[60,80,100,120,140,160]);}
+function drawModes(){
+  const box=document.getElementById('modes');box.innerHTML='';
+  const MODES=[['单卡','one card'],['helper','helper'],['双卡分层','layer split']];
+  const SER=[['var(--l-drop)',[502,503,767],[48.0,66.5,65.0]],['var(--l-prompt)',[1102,1103,1619],[51.6,74.9,74.6]],['var(--l-engine)',[1174,1173,1714],[50.9,75.2,68.8]],['var(--l-decode)',[null,null,1707],[null,null,82.3]]];
+  const W=900,H=320,T=52,B=34,GAP=48,PW=(W-GAP)/2;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`});
+  function panel(x0,title,idx,max,ticks){
+    const L=x0+46,R=x0+PW-6,y=v=>T+(H-T-B)*(1-v/max);
+    svg.append(el('text',{x:L,y:14,style:'font-size:11.5px'},title));
+    ticks.forEach(v=>{svg.append(el('line',{x1:L,x2:R,y1:y(v),y2:y(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:y(v)+4,'text-anchor':'end'},fmt(v)));});
+    const gw=(R-L)/MODES.length, bw=Math.min(34,(gw-14)/4);
+    MODES.forEach((m,i)=>{
+      const n=SER.filter(s=>(idx===0?s[1]:s[2])[i]!=null).length, x0g=L+gw*i+(gw-n*bw)/2; let j=0;
+      svg.append(el('text',{x:L+gw*i+gw/2,y:H-B+18,'text-anchor':'middle',style:'font-size:11.5px'},L2(m)));
+      SER.forEach(([col,pv,dv])=>{const v=(idx===0?pv:dv)[i]; if(v==null) return;
+        const x=x0g+bw*j++;
+        svg.append(el('rect',{x:x+1,y:y(v),width:bw-2,height:y(0)-y(v),fill:col,rx:2}));
+        const lx=x+bw/2+3.5, ly=y(v)-5;   // values read upwards above each bar, so neighbours never collide
+        svg.append(el('text',{x:lx,y:ly,transform:`rotate(-90 ${lx} ${ly})`,style:`fill:${col};font-size:10.5px`},idx===0?fmt(v):v.toFixed(1)));});
+    });
+  }
+  panel(0,LANG==='en'?'prompt tok/s (32K)':'读 prompt tok/s（32K）',0,2000,[0,500,1000,1500,2000]);
+  panel(PW+GAP,LANG==='en'?'decode tok/s (32K)':'解码 tok/s（32K）',1,90,[0,30,60,90]);
+  box.append(svg);
+}
+
+// one RX 6900 XT under Windows 11, standard benchmark runs of PR #4012: prompt 4K / 16K (upper), decode 4K (lower)
+function drawWin(){
+  const box=document.getElementById('win1x');box.innerHTML='';
+  const W1=[
+    {k:['开箱默认','setup defaults'],p4:452,p16:479,d:28.3},
+    {k:['显示器→核显','monitor → iGPU'],p4:445,p16:470,d:29.1},
+    {k:['保留 1536\n+ KV 常驻','reserve 1536\n+ KV resident'],p4:467,p16:489,d:33.3},
+    {k:['+ 开关组\n（去 SH_STREAM）','+ switches\n(no SH_STREAM)'],p4:591,p16:798,d:35.4},
+    {k:['+ Windows\nrocBLAS 表','+ Windows\nrocBLAS table'],p4:595,p16:799,d:35.5},
+    {k:['pcie-frac 0.2\n+ prefill 8192','pcie-frac 0.2\n+ prefill 8192'],p4:586,p16:1076,d:42.3},
+    {k:['main + #4005\n+ prefill 8192','main + #4005\n+ prefill 8192'],p4:809,p16:1125,d:45.5},
+  ];
+  const W=900,H=470,L=56,R=24,PT=20,PB=250,DT=286,DB=380;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`});
+  const xs=i=>L+40+(W-L-R-80)*i/(W1.length-1);
+  const yp=v=>PT+(PB-PT)*(1-v/1200), yd=v=>DT+(DB-DT)*(1-(v-20)/30);
+  [0,300,600,900,1200].forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yp(v),y2:yp(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:yp(v)+4,'text-anchor':'end'},fmt(v)));});
+  [20,30,40,50].forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yd(v),y2:yd(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:yd(v)+4,'text-anchor':'end'},String(v)));});
+  svg.append(el('text',{x:L,y:PT-6,style:'font-size:11.5px'},LANG==='en'?'prompt tok/s':'读 prompt tok/s'));
+  svg.append(el('text',{x:L,y:DT-8,style:'font-size:11.5px'},LANG==='en'?'decode tok/s':'解码 tok/s'));
+  W1.forEach((m,i)=>L2(m.k).split('\n').forEach((ln,j)=>svg.append(el('text',{x:xs(i),y:DB+24+j*14,'text-anchor':'middle',style:'font-size:11px'},ln))));
+  [['p4','var(--l-stable)',yp,16],['p16','var(--l-prompt)',yp,-9],['d','var(--l-decode)',yd,-9]].forEach(([key,col,y,dy])=>{
+    W1.forEach((m,i)=>{if(i>0){const at={x1:xs(i-1),y1:y(W1[i-1][key]),x2:xs(i),y2:y(m[key]),stroke:col,'stroke-width':2}; if(i===W1.length-1) at['stroke-dasharray']='5 4'; svg.append(el('line',at));}});
+    W1.forEach((m,i)=>{svg.append(el('circle',{cx:xs(i),cy:y(m[key]),r:3.5,fill:col}));
+      svg.append(el('text',{x:xs(i),y:y(m[key])+dy,'text-anchor':'middle',style:`fill:${col};font-size:10.5px`},fmt(m[key])));});
+  });
+  box.append(svg);
+}
+
+const LANES={engine:[['引擎选择','engine'],'var(--l-engine)'],prompt:[['读 prompt','prompt'],'var(--l-prompt)'],decode:[['解码','decode'],'var(--l-decode)'],stable:[['稳定性','stability'],'var(--l-stable)'],drop:[['试过没采用','tried, not adopted'],'var(--l-drop)']};
+// [day, time, lane, [title zh, en], [why zh, en], [[[effect zh, en], up|down|flat]...]]
+const S=[
+ ["09-30", "16:44", "engine", ["llama.cpp 换 IQ3_S + 112 槽专家缓存", "llama.cpp switched to IQ3_S + a 112-slot expert cache"], ["同样的显存装下更多专家，缓存命中更高", "more experts fit in the same VRAM, so the cache hits more often"], [[["20K：pp 274、tg 22.7", "20K: pp 274, tg 22.7"], "up"], [["上线时 UD 版 224 / 17.0", "the UD build at launch: 224 / 17.0"], "flat"]]],
+ ["10-02", "02:06", "decode", ["llama.cpp 官方 MTP 草稿头 + 137 槽", "llama.cpp's official MTP draft head + 137 slots"], ["MTP 草稿 + 更多缓存槽", "MTP drafting + more cache slots"], [[["快 10–18%", "10–18% faster"], "up"]]],
+ ["10-04", "01:05", "engine", ["对比 Strata 与 llama.cpp（E215）", "Strata against llama.cpp (E215)"], ["同一个 IQ3_S，看 Strata 的专家调度在双卡上能不能更快", "the same IQ3_S: can Strata's expert scheduling go faster on two cards?"], [[["37K prompt 274 → 722（2.6×）", "37K prompt 274 → 722 (2.6×)"], "up"], [["解码 23.7 → 54.8（2.3×）", "decode 23.7 → 54.8 (2.3×)"], "up"]]],
+ ["10-04", "02:30", "engine", ["生产切到 Strata（132a522）", "production moved to Strata (132a522)"], ["E215 两项都 2 倍以上", "E215: both more than 2×"], [[["开 strata-split / strata-helper 两个槽", "two slots: strata-split / strata-helper"], "flat"]]],
+ ["10-04", "01:40", "drop", ["副卡参与读 prompt（peer 模式）", "the second card helping to read the prompt (peer mode)"], ["想让第二张卡也帮着算专家", "let the second card compute experts too"], [[["默认会卡死；绕过后比单卡还慢", "hangs by default; worked around, slower than one card"], "down"]]],
+ ["10-04", "17:00", "engine", ["升到 0.1.39（6add1a7）", "upgrade to 0.1.39 (6add1a7)"], ["上游新版", "new upstream release"], [[["32K 723、128K 821，解码 59–61", "32K 723, 128K 821, decode 59–61"], "flat"]]],
+ ["10-04", "19:40", "decode", ["helper 槽 --pcie-frac 0（E241）", "helper slot --pcie-frac 0 (E241)"], ["DECODE_TIMING 拆出来：PCIe 份额把主卡拖慢一倍", "DECODE_TIMING: the PCIe share made the main card twice as slow"], [[["helper 解码 39–41 → 60–68", "helper decode 39–41 → 60–68"], "up"]]],
+ ["10-04", "21:00", "stable", ["关自适应（--adapt-every 100000）", "adaptive swaps off (--adapt-every 100000)"], ["先止住 #884 卡死", "stop the #884 hangs first"], [[["不再卡", "no more hangs"], "up"], [["解码代价 −3~11%", "decode cost −3~11%"], "down"]]],
+ ["10-05", "04:22", "drop", ["专家改走解压 + 稠密 GEMM（MMQ 关）", "experts via dequantize + dense GEMM (MMQ off)"], ["想看 int8 MMQ 是不是瓶颈", "is int8 MMQ the bottleneck?"], [[["−34~−40%，MMQ 保留", "−34~−40%, MMQ stays"], "down"]]],
+ ["10-05", "14:52", "drop", ["spec 3 / min-p 0.7（别人的 +9.5%）", "spec 3 / min-p 0.7 (+9.5% elsewhere)"], ["别的卡上更快", "faster on other cards"], [[["本机持平偏慢 2–3%", "flat to 2–3% slower here"], "flat"]]],
+ ["10-05", "15:32", "prompt", ["238abe8：F16 prompt + attn 内核 + rocBLAS 表（#835 #849 #981）", "238abe8: F16 prompt + attention kernel + rocBLAS table (#835 #849 #981)"], ["gfx1030 没有矩阵核心，rocBLAS 默认选的 kernel 慢 7 倍", "gfx1030 has no matrix cores; rocBLAS's default kernel was 7× slower"], [[["32K 723 → 1,616（2.2×）", "32K 723 → 1,616 (2.2×)"], "up"], [["128K 821 → 1,823", "128K 821 → 1,823"], "up"], [["短 prompt GPU −10~14%", "short prompts GPU −10~14%"], "up"]]],
+ ["10-05", "18:45", "prompt", ["IO_THREADS=128 + PLE 表锁在内存", "IO_THREADS=128 + PLE table locked in RAM"], ["首块等 PLE 行 600 → 306 ms", "the first chunk's wait for PLE rows 600 → 306 ms"], [[["8K prompt +3.6%", "8K prompt +3.6%"], "up"]]],
+ ["10-04", "15:10", "drop", ["张量并行（估算 +35~50%）", "tensor parallel (estimated +35~50%)"], ["把投影切到两张卡", "split the projections across the two cards"], [[["实测只能 +6~8%，不做", "measured only +6~8%, not done"], "flat"]]],
+ ["10-05", "20:25", "prompt", ["61c59fa：QSA select 走 rocBLAS SGEMM（#1007）", "61c59fa: QSA select through rocBLAS SGEMM (#1007)"], ["select 是唯一随上下文增长的项", "select is the only term that grows with the context"], [[["128K 1,818 → 1,940（+6.7%）", "128K 1,818 → 1,940 (+6.7%)"], "up"], [["50K 以下无收益", "no gain below 50K"], "flat"]]],
+ ["10-06", "06:26", "stable", ["找到 #884 的另一半：GFXOFF", "the other half of #884: GFXOFF"], ["关掉 GPU 省电后再测", "measure again with GPU power saving off"], [[["卡死 7/8 → 0/30", "hangs 7/8 → 0/30"], "up"]]],
+ ["10-06", "07:04", "stable", ["GFXOFF 租约 + 重开自适应（E334）", "GFXOFF lease + adaptive swaps back on (E334)"], ["用关省电代替关自适应，拿回解码", "turn power saving off instead of the adaptive cache, and get decode back"], [[["自适应回来，解码恢复", "adaptive back, decode restored"], "up"]]],
+ ["10-06", "13:52", "engine", ["0.1.40.1 对比 0.1.39（E340）", "0.1.40.1 against 0.1.39 (E340)"], ["同一下午，GFXOFF 真开", "the same afternoon, GFXOFF really on"], [[["0.1.39 栈 7/8 卡；0.1.40.1 0/8", "0.1.39 stack hangs 7/8; 0.1.40.1 0/8"], "up"]]],
+ ["10-06", "18:04", "engine", ["生产换 341922e：0.1.40.1 + 我们的 PR + SH_STREAM + F16", "production → 341922e: 0.1.40.1 + our PRs + SH_STREAM + F16"], ["新版不再卡、分叉在本机更快", "the new release no longer hangs; the fork is faster here"], [[["32K 1,685、128K 2,003", "32K 1,685, 128K 2,003"], "up"], [["解码 59 → 70–75", "decode 59 → 70–75"], "up"]]],
+ ["10-06", "19:10", "stable", ["kernel-copy 代替 GFXOFF 租约（E344）", "kernel copy instead of the GFXOFF lease (E344)"], ["128K split 在 GFXOFF 默认下仍停转", "128K split still stalls with GFXOFF at its default"], [[["停转 3/3 → 0/3", "stalls 3/3 → 0/3"], "up"], [["速度不变，省待机功耗", "same speed, lower idle power"], "flat"]]],
+ ["10-06", "20:05", "drop", ["上游 4 个提速 PR（#1120 #1125 #1181 #1240）", "four upstream speed PRs (#1120 #1125 #1181 #1240)"], ["逐个 A/B，各 2 对冷启动", "A/B one by one, 2 cold-start pairs each"], [[["都没有可确认的收益", "no confirmable gain from any"], "flat"]]],
+ ["10-06", "20:20", "decode", ["75d5a78：加 AVX2 量化（#1125）", "75d5a78: AVX2 quantization (#1125)"], ["结果逐字节相同，开着没代价", "byte-identical results, no cost to keep it"], [[["速度不变", "same speed"], "flat"]]],
+ ["10-06", "21:24", "engine", ["只留 split：删 helper 和旧槽", "split only: helper and old slots removed"], ["helper 读 prompt 只有单卡速度", "the helper reads prompts at one card's speed"], [[["llama-swap 剩 5 个槽", "5 slots left in llama-swap"], "flat"]]],
+ ["10-06", "22:20", "engine", ["split 两槽开图片（自编 HIP strata-vision）", "pictures on the two split slots (self-built HIP strata-vision)"], ["用户要图片；官方 AMD 只给 CPU 编码器", "pictures wanted; official AMD builds had only the CPU encoder"], [[["主卡缓存 −11%，32K prompt −3.6%", "main card cache −11%, 32K prompt −3.6%"], "down"], [["640×480 图 3.2 s", "640×480 image 3.2 s"], "flat"]]],
+ ["10-07", "16:54", "prompt", ["4592281：rocBLAS 解存本机缓存（E357）", "4592281: rocBLAS solutions cached on this PC (E357)"], ["select 的解每次启动现测，两卡/两次会挑不同解，文本偶尔变", "select's solutions were re-measured at every start; the two cards / two starts picked different ones and text sometimes changed"], [[["速度持平，解不再随启动变", "same speed, solutions no longer change between starts"], "flat"]]],
+ ["10-07", "21:00", "prompt", ["#1151 改为 SIMT 打分核（上游 65ce329 移植，E358–E360）", "#1151 as a SIMT scoring kernel (port of upstream 65ce329, E358–E360)"], ["FP32 分块核比 rocBLAS SGEMM 快，不要表、不要实测、逐字节一致", "an FP32 tiled kernel beats rocBLAS SGEMM: no table, no measuring, byte-identical"], [[["128K prompt +7.4%", "128K prompt +7.4%"], "up"], [["32K +0.8%", "32K +0.8%"], "flat"]]],
+ ["10-07", "22:10", "prompt", ["图片编码器挪到 HIP0（E362）", "picture encoder moved to HIP0 (E362)"], ["主卡被编码器占显存，另一张卡本来在等", "the encoder took the main card's VRAM while the other card waited"], [[["主卡缓存 5,256 → 6,123 槽", "main card cache 5,256 → 6,123 slots"], "up"], [["32K prompt +2.8~3.8%", "32K prompt +2.8~3.8%"], "up"]]],
+ ["10-08", "01:00", "drop", ["strata-ud-q4 槽：UD-Q4_K_XL 在 HIP 分层跑通（E364–E366）", "strata-ud-q4 slot: UD-Q4_K_XL running on the HIP layer split (E364–E366)"], ["和 IQ3_S 比质量（GSQ 用 xhigh 推理校准）", "compare quality with IQ3_S (GSQ calibrated with xhigh reasoning)"], [[["解码 −38%、32K prompt −3%", "decode −38%, 32K prompt −3%"], "down"], [["只用于比质量", "for quality comparison only"], "flat"]]],
+ ["10-08", "19:25", "prompt", ["q8k-4592281：ggml 换成 llama-q2k（E380）", "q8k-4592281: ggml swapped for llama-q2k (E380)"], ["Strata 的专家 prompt 矩阵乘就是 llama.cpp 的 MMQ；q8_0/iq3_s 的 dot 链头改 VOP3P 省掉清零 mov", "Strata's expert prompt GEMMs are llama.cpp's MMQ; the q8_0/iq3_s dot-chain heads in VOP3P drop a zeroing mov"], [[["iq3_s 内核 +2.6%", "iq3_s kernel +2.6%"], "up"], [["32K prompt +1.4~1.5%，12 条输出逐字相同", "32K prompt +1.4~1.5%, 12 outputs identical"], "up"]]],
+ ["10-08", "20:30", "drop", ["--kv-resident 32K → 16K（E382）", "--kv-resident 32K → 16K (E382)"], ["想把 VRAM 让给专家缓存", "give the VRAM to the expert cache"], [[["专家槽只 +0.7%：Flash-Next 的 KV 常驻才一百多 MB", "expert slots only +0.7%: Flash-Next's resident KV is only ~100 MB"], "flat"], [["32K 解码 −3%", "32K decode −3%"], "down"]]],
+ ["10-08", "21:25", "engine", ["生产升 0.1.41（strata-141-d14ca361，E383）", "production → 0.1.41 (strata-141-d14ca361, E383)"], ["跟上上游 151 个提交；7 个补丁 rebase 无冲突", "catch up 151 upstream commits; 7 patches rebased without conflicts"], [[["12 条输出逐字相同、速度 ±0.5%、0 停转", "12 outputs identical, speed ±0.5%, 0 stalls"], "flat"], [["json 加 gpu_order=as_given 保住卡序", "json gets gpu_order=as_given to keep the card order"], "flat"]]],
+ ["10-08", "21:27", "drop", ["--pipeline-windows 2（E384）", "--pipeline-windows 2 (E384)"], ["第二卡验证本窗时第一卡提前算下一窗", "the first card computes the next window while the second verifies this one"], [[["解码 +1~6%", "decode +1~6%"], "flat"], [["输出跨启动不确定（2/7 同）、4K prompt −1~5%", "output differs between starts (2/7 identical), 4K prompt −1~5%"], "down"]]],
+ ["10-08", "21:50", "drop", ["--spec × --spec-min-p 16 点网格（E385/E385b）", "--spec × --spec-min-p, 16-point grid (E385/E385b)"], ["每窗 33 ms 固定，速度取决于每窗接受数", "each window costs a fixed 33 ms; speed depends on accepted tokens per window"], [[["只有 5/0.6 在 32K +2.5%（单轮）", "only 5/0.6 +2.5% at 32K (one round)"], "flat"], [["其余全负，4/0.5 是峰值", "all others negative; 4/0.5 is the peak"], "down"]]],
+ ["10-08", "23:42", "decode", ["--spec 3 --spec-min-p 0.7 + --pipeline-windows 2（E387）", "--spec 3 --spec-min-p 0.7 + --pipeline-windows 2 (E387)"], ["E384/E385 各自单变量都否定了，但短草稿几乎全接受（83% vs 68%）时，第二窗的推测才命中——两个旋钮有交互", "E384 and E385 each failed alone, but when the short draft is almost always accepted (83% vs 68%), the second window's speculation hits: the two knobs interact"], [[["解码 4K +10~16%、32K +8~11%，三轮确认", "decode 4K +10~16%, 32K +8~11%, three confirmation rounds"], "up"], [["prompt 不变；输出跨启动不确定（基线是确定的）；128K 无编码器配置下 +11%（E388）；10-09 00:16 上生产", "prompt unchanged; output differs between starts (the baseline is deterministic); 128K +11% without the encoder (E388); production 10-09 00:16"], "flat"]]],
+ ["10-08", "22:50", "drop", ["并发批槽（--batch N，0.1.41 的 batch-groups auto）", "concurrent batch slots (--batch N, batch-groups auto in 0.1.41)"], ["两卡流水能不能提总吞吐", "can the two-card pipeline raise total throughput?"], [[["常驻专家 41% < 门槛 50%；槽里不带 MTP", "resident experts 41% < the 50% gate; slots carry no MTP"], "down"], [["单人使用无意义，不测", "pointless for one user, not measured"], "flat"]]],
+ ["10-09", "上午", "drop", ["flag 清单 K1：35 个开关/档位逐个单变量（E395–E401）", "flag list K1: 35 switches/settings one at a time (E395–E401)"], ["把上游 Strix Halo / CUDA 上有效的内核族开关、借槽、缓存、放置、草稿开关在本机各测一遍", "test every kernel-family switch, slot borrowing, cache, placement and draft switch that helped upstream on Strix Halo / CUDA"], [[["单独没有一个超过噪声；17 个明确变慢（SPLIT_OWN / no-prefill-borrow 32K −35%）", "none beats the noise alone; 17 clearly slower (SPLIT_OWN / no-prefill-borrow 32K −35%)"], "down"], [["六个噪声内的叠加解码 +1%，生产里测不出，归档", "the six within noise stacked: decode +1%, not measurable in production, archived"], "flat"]]],
+ ["10-10", "13:40", "drop", ["0.1.42 其余 opt-in（E413）", "the other 0.1.42 opt-ins (E413)"], ["TAIL_SKIP=7 / ROUTE_RESIDENT / aux-cpus / RESIDENT_SORT / PF_FUSED 逐个单变量", "TAIL_SKIP=7 / ROUTE_RESIDENT / aux-cpus / RESIDENT_SORT / PF_FUSED one at a time"], [[["TAIL_SKIP +4/+1% 在 ±6% 噪声内且改答案；ROUTE_RESIDENT 命中 98.7% 却慢 1~3.5%", "TAIL_SKIP +4/+1% within ±6% noise and changes answers; ROUTE_RESIDENT hits 98.7% yet 1~3.5% slower"], "down"], [["RESIDENT_SORT 要整层全常驻、PF_FUSED 只有 gfx11/12：本机空操作", "RESIDENT_SORT needs whole layers resident, PF_FUSED is gfx11/12 only: no-ops here"], "flat"]]],
+ ["10-10", "14:33", "prompt", ["生产升 0.1.42 + STRATA_SPLIT_MTP_BATCH=1（strata-142-cd87f4d2，E413）", "production → 0.1.42 + STRATA_SPLIT_MTP_BATCH=1 (strata-142-cd87f4d2, E413)"], ["分层时草稿层的 prompt K/V 改走 prompt 路径的 MMQ，不再每 8 行一次小批", "on a split, the draft layer's prompt K/V goes through the prompt path's MMQ instead of small 8-row batches"], [[["prompt +4.1 / +6.9 / +2.0%（4K/32K/128K，三轮同向），解码与接受率不变", "prompt +4.1 / +6.9 / +2.0% (4K/32K/128K, three rounds same direction), decode and acceptance unchanged"], "up"], [["0.1.42 本身与 0.1.41 固定协议下逐字相同、速度持平", "0.1.42 itself is identical to 0.1.41 under the fixed protocol, same speed"], "flat"]]],
+ ["10-10", "23:38", "drop", ["llama.cpp RDNA2 MMQ 补丁放进 Strata（E414，对照 PR #1897）", "the llama.cpp RDNA2 MMQ patches inside Strata (E414, against PR #1897)"], ["27B 上值 +5~11% 的补丁能否帮 Strata 的 UD-Q4 专家 GEMM", "patches worth +5~11% on the 27B: do they help Strata's UD-Q4 expert GEMMs?"], [[["prompt ±1%；Q8_K 激活版 8K 解码 −7%", "prompt ±1%; the Q8_K activation version −7% decode at 8K"], "down"], [["专家 GEMM 只占 prompt 34%、行数形状不同；strata_mmq 本来就没编 Q8K 宏", "expert GEMMs are only 34% of the prompt, other row shapes; strata_mmq never compiled the Q8K macros"], "flat"]]],
+ ["10-12", "02:00", "decode", ["strata-ud-q4 补上 E387 解码配置（E422/E423）", "the E387 decode config on strata-ud-q4 too (E422/E423)"], ["E387 上线时只改了 IQ3_S 两个槽；同一机制在 UD-Q4 上是否成立", "E387 went live on the two IQ3_S slots only; does the same mechanism hold on UD-Q4?"], [[["解码 4K / 32K / 128K +13.5 / +9.6 / +5.2%", "decode 4K / 32K / 128K +13.5 / +9.6 / +5.2%"], "up"], [["prompt −0.3%，草稿接受 66 → 79%", "prompt −0.3%, draft acceptance 66 → 79%"], "flat"]]],
+ ["10-11", "01:57", "engine", ["strata-ud-q4 槽升 0.1.42 + KQUANTS + SPLIT_MTP_BATCH（E415，社区报告 #1927）", "strata-ud-q4 → 0.1.42 + KQUANTS + SPLIT_MTP_BATCH (E415, community report #1927)"], ["IQ3_S 与 UD-Q4_K_XL × 单卡/分层 × 原版/PR 八臂", "IQ3_S and UD-Q4_K_XL × one card / split × stock / PRs, eight arms"], [[["UD-Q4 分层 756 / 1,748 / 1,981，解码 45~51（旧槽 715 / 1,640，43~46）", "UD-Q4 split 756 / 1,748 / 1,981, decode 45~51 (old slot 715 / 1,640, 43~46)"], "up"], [["原版 prompt 两格式相同（稠密 FP16 路径是上限）；UD-Q4 解码比 IQ3_S 慢 30~35%", "stock prompt equal for both formats (the dense FP16 path is the limit); UD-Q4 decode 30~35% slower than IQ3_S"], "flat"]]],
+ ["10-12", "14:55", "decode", ["验证器的 hc 读改成一个常驻内核（E424–E427，STRATA_HC_PERSIST=1）", "the verifier's hc read as one persistent kernel (E424–E427, STRATA_HC_PERSIST=1)"], ["每层开头的 hc 读是几个小内核，窗口只有 ≤8 token 时时间耗在发射和同步上；改成 80 块常驻 + 两道网格屏障", "the hc read at each layer was several small kernels; with ≤8 tokens per window the time went to launches and syncs; now 80 resident blocks + two grid barriers"], [[["每个验证窗口 −2.5~2.8%", "each verify window −2.5~2.8%"], "up"], [["非逐位，但离 double 参照更近", "not bitwise, but closer to the double reference"], "flat"]]],
+ ["10-12", "16:51", "drop", ["上游 0.1.43.1 评估（E432/E433）", "upstream 0.1.43.1 evaluated (E432/E433)"], ["跟上上游；看 #2055 的 gfx103x 侧流在 Linux 上有没有用", "keep up with upstream; does #2055's gfx103x side stream help on Linux?"], [[["解码持平、prompt −0.5%；侧流在本机中性", "decode flat, prompt −0.5%; side stream neutral here"], "flat"], [["不升级，补丁 rebase 后留作底座", "not upgraded; patches rebased and kept as a base"], "down"]]],
+ ["10-12", "22:02", "decode", ["常驻 hc 读精简自适应版（strata-142-hcpa-2712fb13，E439）", "persistent hc read, lean adaptive version (strata-142-hcpa-2712fb13, E439)"], ["能不能驻留只靠启动时实跑检查：占用率 API 在 Ubuntu 的 HIP 7.1 下过保守、ROCm 10 下过乐观", "residency decided only by a real launch at start: the occupancy API is too conservative on Ubuntu's HIP 7.1 and too optimistic on ROCm 10"], [[["与上一版逐位相同，每窗再 −0.8~1.4%", "bitwise identical to the previous version, another −0.8~1.4% per window"], "up"]]],
+ ["10-13", "11:30", "engine", ["四个引擎 PR 按上游门槛重测（E448）", "four engine PRs re-measured to the upstream bar (E448)"], ["维护者要的是当前版本 + 10 对交错 A/B 中位数 + gfx103x ctest", "the maintainers want the current release + medians of 10 interleaved A/B pairs + gfx103x ctest"], [[["#2226 每窗 −6.6 / −4.4%；#1167 prompt +13.9 / +12.1%；#1992 解码 +8.0 / +9.5%；全部 10/10", "#2226 per window −6.6 / −4.4%; #1167 prompt +13.9 / +12.1%; #1992 decode +8.0 / +9.5%; all 10/10"], "up"], [["#1151 从 0.1.40 的 +7.4% 缩到 128K +3.2%", "#1151 shrank from +7.4% on 0.1.40 to +3.2% at 128K"], "down"]]],
+ ["10-13", "13:46", "prompt", ["时间分解：原版对比调优后（E449，docs/linux-history 的「时间花在哪」）", "where the time goes: stock against tuned (E449, \"where the time goes\" in docs/linux-history)"], ["同一版本 0.1.43.1 上把两边的 prompt 与解码按阶段拆开", "both sides split into phases, prompt and decode, on the same 0.1.43.1"], [[["prompt ×2.1~2.3（GDN 段 594 → 153 ms/千 token），解码 ×1.23~1.30", "prompt ×2.1~2.3 (GDN 594 → 153 ms per 1K tokens), decode ×1.23~1.30"], "up"], [["调优后专家段成了 prompt 最大的一块", "after tuning, the experts are the largest part of a prompt"], "flat"]]],
+ ["10-13", "15:42", "drop", ["prompt 专家段：MMQ 上限、tile 宽度、原地读（E450–E452）", "prompt experts: MMQ ceiling, tile width, in-place reads (E450–E452)"], ["专家段占调优后 prompt 的 ~37%，看还能不能挖", "the experts are ~37% of a tuned prompt; is there more to dig?"], [[["MMQ 在真实形状上 28–34 TOPS 封顶；换 tile 宽度不省时", "MMQ tops out at 28–34 TOPS on the real shapes; another tile width saves nothing"], "flat"], [["原地读、不再搬运（输出逐位相同）只 +0.5%，不采用", "reading in place instead of gathering (bitwise identical) only +0.5%, not adopted"], "down"]]],
+ ["10-13", "18:29", "drop", ["0.1.44 的 STRATA_HC_Q8 在 gfx1030（E454）", "0.1.44's STRATA_HC_Q8 on gfx1030 (E454)"], ["hc 投影改读 Q8_0，RDNA4 上默认开、解码 +2.5~4%；它会让常驻 hc 读让位", "hc projections read as Q8_0, on by default on RDNA4 with decode +2.5~4%; it displaces the persistent hc read"], [[["每窗 4K +2.4%、32K +1.0%（更慢），prompt −0.7~1%", "per window 4K +2.4%, 32K +1.0% (slower), prompt −0.7~1%"], "down"], [["本机 hc 读受发射限制，不受带宽限制", "the hc read here is launch-bound, not bandwidth-bound"], "flat"]]],
+ ["10-13", "23:40", "prompt", ["#2071 的 SIMT=2 打分在 HIP 上接通（E457）", "#2071's SIMT=2 scorer wired up on HIP (E457)"], ["上游的 =2 只在 CUDA 生效，HIP 上静默退回 warp 核", "upstream's =2 only worked on CUDA and silently fell back to the warp kernel on HIP"], [[["prompt +1%（0.1.44）；0.2.0 上 119K −6.5%（E503，10/10）", "prompt +1% (0.1.44); on 0.2.0 119K −6.5% (E503, 10/10)"], "up"], [["送 PR #3073", "sent as PR #3073"], "flat"]]],
+ ["10-15", "19:30", "decode", ["两路并发 A/B/C（E463–E470，strata-144-pmtp-a380c2c0）", "two parallel requests, A/B/C (E463–E470, strata-144-pmtp-a380c2c0)"], ["parallel 2 下第二个请求要等 12 s；--batch 还关掉了单路的 pipeline-windows", "with parallel 2 a second request waited 12 s; --batch also turned off the solo path's pipeline-windows"], [[["第二请求首字 12 → 0.5 s，长读插短 37 → 8 s，两路 +6%", "second request's first token 12 → 0.5 s, a short read behind a long one 37 → 8 s, two streams +6%"], "up"], [["A = 单路保留 pipeline-windows（PR #3095）", "A = the solo path keeps pipeline-windows (PR #3095)"], "flat"]]],
+ ["10-18", "13:09", "engine", ["生产升 0.1.45（strata-145-acx，E475）", "production → 0.1.45 (strata-145-acx, E475)"], ["原版 0.1.45 缺 A，单路解码 −11~16%；带上 A + C + SIMT2 后持平", "stock 0.1.45 lacks A: solo decode −11~16%; with A + C + SIMT2 it ties"], [[["与旧生产打平，补丁从 9 个减到 3 个", "ties the old production, patches down from 9 to 3"], "flat"]]],
+ ["10-18", "21:10", "decode", ["上游 #2985 流水 MTP 换掉我们的 C（E481）", "upstream #2985 pipelined MTP replaces our C (E481)"], ["JacobSussan 的延迟提交做法：接受后不回填重算", "JacobSussan's deferred commit: no backfill recompute after acceptance"], [[["两路总吞吐 +13%，单路与交接不变，找针 14/14", "two streams +13% total, solo and handover unchanged, needles 14/14"], "up"]]],
+ ["10-19", "02:20", "prompt", ["STRATA_PREFILL_STREAM_MIN=2048（E482–E485）", "STRATA_PREFILL_STREAM_MIN=2048 (E482–E485)"], ["<2K 的短 prompt 有 43–54% 时间在等 PCIe 搬专家", "prompts under 2K spent 43–54% of their time waiting for experts over PCIe"], [[["真实文本 1.1–1.5K −6~17%，≥2048 不变", "real text 1.1–1.5K −6~17%, ≥2048 unchanged"], "up"], [["合成提示词让 3072 看起来更好，真实文本否掉", "synthetic prompts made 3072 look better; real text ruled it out"], "flat"]]],
+ ["10-19", "17:40", "prompt", ["--batch 下也用 CPU 分担（E493/E494，PR #3382）", "CPU share beside --batch too (E493/E494, PR #3382)"], ["上游 batch>0 时直接关掉 CPU 分担", "upstream turned the CPU share off whenever batch > 0"], [[["<2048 token 的读 −20~35%，续写 455 token 1.86 → 1.25 s", "reads under 2,048 tokens −20~35%, a 455-token follow-up 1.86 → 1.25 s"], "up"], [["≥2048 与并发不变", "≥2048 and concurrency unchanged"], "flat"]]],
+ ["10-19", "20:30", "prompt", ["RDNA2 读 prompt 注意力（E495–E498e，PR #3381）", "RDNA2 prompt attention (E495–E498e, PR #3381)"], ["gfx103x 读 prompt 借用解码内核：64 单元切块 + 合并", "gfx103x read prompts with the decode kernel: 64-cell tiles + a merge"], [[["注意力每块 500 → 355 ms，34K / 133K −3.5%", "attention per chunk 500 → 355 ms, 34K / 133K −3.5%"], "up"], [["质量门（8 段对 FP64 注意力参照）不劣", "quality gate (8 segments against an FP64 attention reference) not worse"], "flat"]]],
+ ["10-19", "22:15", "drop", ["SeqMoE 式专家预取的上界（E499）", "upper bound of SeqMoE-style expert prefetch (E499)"], ["26.6 万条真实 agent 路由回放", "266K real agent routing decisions replayed"], [[["现缓存命中 85%，高于全知静态集；完美的 8 窗预测器也不更好", "today's cache hits 85%, above an all-knowing static set; a perfect 8-window predictor is no better"], "down"], [["杠杆是每窗换入量，不是预测", "the lever is swaps per window, not prediction"], "flat"]]],
+ ["10-20", "03:10", "engine", ["两个补丁按上游新规在 0.2.0 上复测并发 PR（E501–E503）", "the patches re-measured on 0.2.0 to the new upstream rules, PRs filed (E501–E503)"], ["setup.py 构建、逐字节默认路径、ctest、10 对交错、FP64 参照质量门、CUDA 13.2 编译", "setup.py build, byte-identical default path, ctest, 10 interleaved pairs, FP64 reference quality gate, CUDA 13.2 build"], [[["#3381 −3.49%（10/10）、#3382 短读 −28.8%（10/10）", "#3381 −3.49% (10/10), #3382 short reads −28.8% (10/10)"], "up"], [["#3073 / #3095 在 0.2.0 上 −6.5% / +12~16%", "#3073 / #3095 on 0.2.0: −6.5% / +12~16%"], "up"]]],
+ ["10-13", "20:10", "engine", ["生产升 0.1.44（strata-144-hcpa-efa52cd1，E454/E455）", "production → 0.1.44 (strata-144-hcpa-efa52cd1, E454/E455)"], ["补丁合入只有 setup.py 一处冲突；用生产配置原样对现生产 A/B", "one conflict (setup.py) in the merge; A/B against production with the production config as is"], [[["32K 每窗 −1.4%（3/3），其余噪声内，0 停转", "32K per window −1.4% (3/3), the rest within noise, 0 stalls"], "up"], [["UD-Q4 槽不升：K-quant prompt 要 STRATA_MMQ_KQ=1，加后解码 −1.2%", "UD-Q4 slot not upgraded: K-quant prompts need STRATA_MMQ_KQ=1, which costs −1.2% decode"], "flat"]]],
+ ["10-20", "16:40", "engine", ["生产升 0.2.1.3（strata-0213-40d9a2dc，E516/E517）", "production → 0.2.1.3 (strata-0213-40d9a2dc, E516/E517)"], ["上游 0.2.1.3 + #2985 移植 + 5 个自有补丁，生产配置原样 3 对 A/B", "upstream 0.2.1.3 + the #2985 port + 5 patches of ours, production config as is, 3 A/B pairs"], [[["读 prompt −0.2~−0.8%、解码在噪声内，0 停转", "prompt −0.2~−0.8%, decode within noise, 0 stalls"], "flat"], [["KL 0.034 / 0.029（旧 0.026）：逐段看是重分布不是变差", "KL 0.034 / 0.029 (old 0.026): segment by segment a redistribution, not worse"], "flat"]]],
+ ["10-21", "10:17", "stable", ["两卡降压 −81 mV @245 W（E522/E523）", "both cards undervolted −81 mV at 245 W (E522/E523)"], ["解码不随频率变（E507–E512），降压换温度和功耗", "decode does not follow the clock (E507–E512); undervolting buys temperature and power"], [[["37 轮 0 次翻转；card1 到 −88 就有翻转", "37 rounds, 0 flipped tokens; card1 flips at −88"], "flat"]]],
+ ["10-22", "18:47", "engine", ["生产升 0.2.2（strata-022-34cd8534，E527）", "production → 0.2.2 (strata-022-34cd8534, E527)"], ["合并 v0.2.2，补丁、ggml、构建选项都不变", "v0.2.2 merged; patches, ggml and build options unchanged"], [[["KL 0.028 / 0.030 对 0.031，持平；8 段里 7 段逐位相同", "KL 0.028 / 0.030 against 0.031, flat; 7 of 8 segments bitwise identical"], "flat"]]],
+ ["10-23", "13:27", "engine", ["生产升 0.2.3（strata-023-b523b933，E533）", "production → 0.2.3 (strata-023-b523b933, E533)"], ["合并 v0.2.3；它把会话缓存改成默认按内存自动开", "v0.2.3 merged; it turns the conversation cache on automatically by memory"], [[["自动缓存让单会话读 prompt −3% / −1.4%，配置钉 --conversation-cache-mib 0", "the automatic cache reads a single session's prompts −3% / −1.4%; the config pins --conversation-cache-mib 0"], "down"], [["钉住后 1,008 / 1,800 / 2,171、解码 75 / 79 / 78，与 022 持平", "pinned: 1,008 / 1,800 / 2,171, decode 75 / 79 / 78, equal to 022"], "flat"]]],
+ ["10-26", "18:4x", "engine", ["生产升 0.2.6（strata-026-5c720e8e，E587）", "production → 0.2.6 (strata-026-5c720e8e, E587)"], ["合并 v0.2.6；补丁、ggml、构建选项不变", "v0.2.6 merged; patches, ggml and build options unchanged"], [[["读 prompt 1,010 / 1,789（4K / 32K），解码 80–85，与 0.2.3 持平", "prompt 1,010 / 1,789 (4K / 32K), decode 80–85, equal to 0.2.3"], "flat"]]],
+ ["10-27", "18:40", "engine", ["生产升 0.2.7（strata-027-9ca7fd21，E596）", "production → 0.2.7 (strata-027-9ca7fd21, E596)"], ["合并 v0.2.7（引擎 0.1.52，Qwen 新默认在 HIP 上全关，本机开关都显式写在配置里）", "v0.2.7 merged (engine 0.1.52; its new Qwen defaults are off on HIP, and this box sets its switches explicitly)"], [[["读 prompt 1,009 / 1,786，解码 78–85，持平", "prompt 1,009 / 1,786, decode 78–85, flat"], "flat"], [["0.2.7 的 STRATA_ROUTE_PRIOR=1.5 解码 +10% 但改答案、KL 门没过，不上（E604）", "0.2.7's STRATA_ROUTE_PRIOR=1.5: decode +10% but it changes answers and failed the KL gate, not taken (E604)"], "down"]]],
+ ["10-29", "05:06", "prompt", ["--prefill-pipe 3072 上生产（E613）", "--prefill-pipe 3072 in production (E613)"], ["两卡分层的读 prompt 是两段流水；把 8K 切成 2×4096、12K 切成 2×6144，第二张卡少空等；1536 也切 16K 但把 4K 切坏", "on a layer split the prompt is a two-stage pipeline; 8K becomes 2×4096 and 12K 2×6144 so the second card waits less; 1536 also splits 16K but breaks 4K"], [[["8K +16%、12K +8%（合成与真实文本同向）", "8K +16%, 12K +8% (synthetic and real text agree)"], "up"], [["4K / 16K / 32K 不动", "4K / 16K / 32K unchanged"], "flat"]]],
+ ["10-29", "05:45", "prompt", ["一张卡上的 SH_STREAM 与 KVA（E615）", "SH_STREAM and KVA on one card (E615)"], ["给单卡用户的数据（社区 #4475）；KVA 只在单卡无 batch 槽时生效，本机生产是两卡分层用不上", "data for one-card users (community #4475); KVA applies to one card without batch slots, so this box's layer split cannot use it"], [[["SH_STREAM 单卡解码 +5~7%", "SH_STREAM: one-card decode +5–7%"], "up"], [["KVA：16K +10%、32K +16% 读 prompt，解码 −2~3.5%，32K 针 3/3；≤8K 不变", "KVA: prompt +10% / +16% at 16K / 32K, decode −2 to −3.5%, 32K needle 3/3; ≤8K unchanged"], "flat"]]],
+ ["10-29", "07:1x", "prompt", ["分块下限上生产（上游 #3821，E617）", "chunk floor in production (upstream #3821, E617)"], ["成本式里每块开销是常数，单个 R 做不到既切 12K/16K 又不把 4K 切坏；#3821 的 STRATA_PREFILL_PIPE_FLOOR=4096 排除两块都小的分法，配 --prefill-pipe 1600", "the cost formula charges every chunk the same, so no single R splits 12K/16K without breaking 4K; #3821's STRATA_PREFILL_PIPE_FLOOR=4096 rules out plans whose chunks are all small, used with --prefill-pipe 1600"], [[["对 3072：7K +8%、12K +3%、14K +4%、16K +5%、20K +2%（真实文本同向）", "against 3072: 7K +8%, 12K +3%, 14K +4%, 16K +5%, 20K +2% (real text agrees)"], "up"], [["4K / 8K 不变", "4K / 8K unchanged"], "flat"]]],
+ ["10-29", "13:01", "prompt", ["稠密权重裁剪上生产（STRATA_STAGE_TRIM=1、分点 27，E618/E619）", "dense-weight trim in production (STRATA_STAGE_TRIM=1, split 27, E618/E619)"], ["分层时每张卡原来装着全部 48 层的稠密权重；裁剪去掉本卡不跑的层（只在显式分点时两卡都裁，所以 json 写死 27，正是 auto 选的值），省下的显存给专家缓存：5,320 / 3,275 → 6,175 / 4,265 槽", "on a layer split each card held all 48 layers' dense weights; the trim drops the layers a card does not run (both cards only with an explicit split, so the json pins 27, the value auto picks) and the freed VRAM goes to the expert cache: 5,320 / 3,275 -> 6,175 / 4,265 slots"], [[["真实文本：读 2K +8%、续读 +1.5~2%、解码 +1.4~3%", "real text: 2K prompt +8%, follow-up +1.5-2%, decode +1.4-3%"], "up"], [["4K–32K 读持平；标准基准 12/12", "4K-32K prompt flat; standard benchmark 12/12"], "flat"]]],
+ ["10-30", "12:1x", "engine", ["生产升 0.2.8（strata-028f-9f207cc2，E620）", "production → 0.2.8 (strata-028f-9f207cc2, E620)"], ["合并 v0.2.8 再挑 #3821；为修复而升：停放的 --batch 槽保留共享前缀、工具调用容错、新引擎等旧引擎还内存", "v0.2.8 merged with #3821 picked again; taken for the fixes: parked --batch slots keep the shared prefix, tool-call tolerance, a new engine waits for the old one's memory"], [[["读 prompt −0.3~1.5%、解码持平（都在 3% 门槛内），12 题门 12/12", "prompt −0.3 to −1.5%, decode flat (both inside the 3% bar), 12-question gate 12/12"], "flat"]]],
+ ["10-30", "22:5x", "prompt", ["GDN 组 + DEQUANT_WIDE 上生产（E621–E625）", "GDN group + DEQUANT_WIDE in production (E621–E625)"], ["先量瓶颈：GDN 递推占读 prompt 6.6%；K-quant 稠密权重先解压成 FP16，Q6_K / IQ4_XS 比 Q4_K 慢 20–30×，占 2K 块的 ~11%", "bottleneck first: the GDN recurrence is 6.6% of a prompt; K-quant dense weights are unpacked to FP16 first, Q6_K / IQ4_XS 20–30× slower than Q4_K, ~11% of a 2K chunk"], [[["GDN 组（quad2c 两步式，寄存器 196 → 142）：读 +2.3~3.8%，逐位相同", "GDN group (two-step quad2c, registers 196 → 142): prompt +2.3~3.8%, bit-identical"], "up"], [["宽解压：≤1.6K +8~12%、4K–16K +4~5%、32K +3%，逐位相同；解码不变", "wide dequant: ≤1.6K +8~12%, 4K–16K +4~5%, 32K +3%, bit-identical; decode unchanged"], "up"]]],
+ ["10-31", "03:4x", "drop", ["0.2.8 的新开关（E627/E628）", "0.2.8's new switches (E627/E628)"], ["读码 161 个，7 个对 HIP 生效，逐个确定性 A/B", "161 read in the source, 7 apply to HIP, deterministic A/B one at a time"], [[["MERGE_V2 + FUSE_HITS + IQ_STAGE_TABLES + PLE_COMPACT/COPY_STREAM 合起来解码 +1.0~1.2%，但门 3/3 次停转，不上", "MERGE_V2 + FUSE_HITS + IQ_STAGE_TABLES + PLE_COMPACT/COPY_STREAM together decode +1.0~1.2%, but stalled the gate 3 times out of 3; not taken"], "down"], [["SCORES_HALVE（改 32K 文本、4K 读 −3.8%）、EXPDEC（−1~3%）、GU_SWIGLU 更慢", "SCORES_HALVE (changes 32K text, 4K prompt −3.8%), EXPDEC (−1~3%), GU_SWIGLU slower"], "down"]]],
+ ["10-31", "16:0x", "engine", ["生产升 0.2.9（strata-029f-05d98279，E631）", "production → 0.2.9 (strata-029f-05d98279, E631)"], ["合并 v0.2.9；它的新默认 STRATA_GR_R2 给 5–8 token 验证窗口换精确 T 内核", "v0.2.9 merged; its new default STRATA_GR_R2 gives 5–8-token verify windows an exact-T kernel"], [[["对 0.2.8 文本逐字相同、速度 ±0.3%；GR_R2 在本机惰性", "output identical to 0.2.8, speed ±0.3%; GR_R2 inert here"], "flat"], [["UD-Q4 槽换 029kq 并用自己的设置（分点 24、--prefill-pipe 3450，E626）：解码 +15~18%", "the UD-Q4 slot moves to 029kq with its own settings (split 24, --prefill-pipe 3450, E626): decode +15~18%"], "up"]]],
+ ["10-31", "16:1x", "stable", ["tool_calls 之后的偶发停转（上游 #267，E632/E633）", "a rare stall after tool_calls (upstream #267, E632/E633)"], ["协议请求是流式 + 采样 + 思考；贪心非流式重放复现不出", "the protocol's requests are streamed + sampled + thinking; greedy non-streamed replays never show it"], [[["跟在 tool_calls 回答后的请求约 1/500 停在 pipelined decode: verify；0.2.8 / 0.2.9 都有，未解决", "a request after a tool_calls answer hangs in pipelined decode: verify about 1 in 500; on 0.2.8 and 0.2.9, open"], "flat"], [["HSA_ENABLE_SDMA=0（治好了 DeepSeek 槽）在这里无效，还让读 prompt 慢 28–32%", "HSA_ENABLE_SDMA=0 (which cured the DeepSeek slot) does not help here and costs 28–32% prompt"], "down"]]],
+ ["11-01", "00:5x", "drop", ["短 prompt 等 PCIe 重测（E634/E636，推翻 E482）", "short prompts and PCIe re-measured (E634/E636, overturns E482)"], ["E482 说 <2K 的 prompt 有 43–54% 时间在等 PCIe；想把拷贝合并", "E482 had prompts under 2K waiting on PCIe 43–54% of the time; would merging the copies help?"], [[["0.2.9 上 100–2K 只等 6–13%（4K 0.8%），合并拷贝省 ≤1%", "on 0.2.9 a 100–2K prompt waits 6–13% (4K 0.8%); merging the copies saves ≤1%"], "down"], [["rocprofv3：收集内核只占 4.4–5.6%；引擎自计时的“19–23%”大多是它自己的事件撑出来的空档", "rocprofv3: the gather kernel is 4.4–5.6%; the engine timing's “19–23%” was mostly gaps its own events created"], "flat"]]],
+ ["11-01", "12:5x", "drop", ["reasoning_loop_recovery: recover（E640/E641）", "reasoning_loop_recovery: recover (E640/E641)"], ["一条 41K token 的真实请求在 abl 模型贪心 + xhigh 下 3/3 打转", "one real 41K-token request loops 3/3 on the abliterated model at greedy + xhigh"], [[["12.8K token 处截住，换低 effort 续写完成（重读 +31 s）：止住打转，不治答错", "caught at 12.8K tokens, finished on a low-effort continuation (+31 s re-read): stops the loop, does not fix the answer"], "flat"], [["正常模型同一请求不打转（3/3），未上生产", "the normal model does not loop on that request (3/3); not in production"], "flat"]]],
+ ["11-02", "03:3x", "stable", ["内核 7.0.0-38 → 7.0.0-42（E642）", "kernel 7.0.0-38 → 7.0.0-42 (E642)"], ["三个稳定版汇总，含 amdgpu / kfd 修复；升级后验证", "three stable roll-ups with amdgpu / kfd fixes; verified after the upgrade"], [[["逐 token 相同、草稿接受相同、读 +3~5%（部分是刚开机）、解码持平，门 12/12", "identical token for token, accepted drafts identical, prompt +3~5% (partly a fresh boot), decode flat, gate 12/12"], "flat"], [["-42 不再加载 simpledrm，GPU 从 card1/2 变 card0/1：按 cardN 找卡的脚本要改按 PCI 地址", "-42 no longer loads simpledrm, so the GPUs moved from card1/2 to card0/1: scripts that use cardN should go by PCI address"], "flat"]]],
+ ["11-02", "03:5x", "decode", ["槽复制三开关上生产（E637–E639）", "the slot-copy switches in production (E637–E639)"], ["两路并发时，插进来的请求要复制槽状态 135–550 ms，长请求的解码被拖住", "with two parallel slots an inserted request copied slot state for 135–550 ms and held up the long request's decode"], [[["SLOT_COPY_DIRECT + BATCHSYNC + SLOT_CKPT_MOVE：复制 → 4–88 ms；64K 长请求被插队时解码 +28%（53.1 → 67.9）", "SLOT_COPY_DIRECT + BATCHSYNC + SLOT_CKPT_MOVE: the copy → 4–88 ms; a 64K request with a short one inserted decodes +28% (53.1 → 67.9)"], "up"], [["单请求不走这条路径；门 12/12，640 条并发重放 0 停转", "one request alone does not use the path; gate 12/12, 640 replayed concurrent requests, 0 stalls"], "flat"]]],
+ ["11-03", "00:5x", "engine", ["生产升 0.2.10（strata-0210f-8113cceb，E645）", "production → 0.2.10 (strata-0210f-8113cceb, E645)"], ["合并 v0.2.10（引擎 0.1.56），5 处冲突；#3073 / #3382 已在上游", "v0.2.10 merged (engine 0.1.56), 5 conflicts; #3073 / #3382 are upstream now"], [[["对 0.2.9 文本相同、速度 ±1.5% 内；门 12/12（4K / 16K 1,122 / 1,753）", "output identical to 0.2.9, speed within ±1.5%; gate 12/12 (4K / 16K 1,122 / 1,753)"], "flat"], [["UD-Q4 槽换 0210kq，同样持平", "the UD-Q4 slot moves to 0210kq, also flat"], "flat"]]],
+ ["11-03", "10:4x", "drop", ["DFlash2 草稿模型（E646–E648）", "the DFlash2 drafter (E646–E648)"], ["0.2.10 起层切分能跑 DFlash2；显存比 MTP 省 0.3–0.5 GB", "from 0.2.10 a layer split can run DFlash2; it needs 0.3–0.5 GB less VRAM than the MTP layer"], [[["双卡穷尽调优后仍不如 MTP + pipeline-windows 2；把草稿置零也只能打平", "two cards: still behind MTP + pipeline-windows 2 after every tuning step; even a zeroed draft only ties"], "down"], [["单卡 +4.4%（弱证据）；gfx103x Q4_0 分档表发成 draft PR #5146", "one card +4.4% (weak evidence); the gfx103x Q4_0 table went up as draft PR #5146"], "flat"]]],
+ ["11-03", "15:4x", "decode", ["STRATA_SIDE_MIXER=2 上生产（E649）", "STRATA_SIDE_MIXER=2 in production (E649)"], ["把混合器里只读本层输入的工作挪到窗口图的分支上，和主链并行；HIP 默认关", "moves the mixer work that only reads the layer input onto a branch of the window graph, beside the main chain; off by default on HIP"], [[["确定性口径解码 +3.0~3.5%，逐字相同；门 12/12", "decode +3.0~3.5% in the deterministic setup, identical text; gate 12/12"], "up"], [["同批 11 个解码开关里只有它有效（GR_Q32_G=2 32K −3.8%）", "the only one of 11 decode switches that helped (GR_Q32_G=2: 32K −3.8%)"], "flat"]]],
+ ["11-03", "22:26", "decode", ["--spec-min-p 0.7 → 0.6（E651）", "--spec-min-p 0.7 → 0.6 (E651)"], ["引擎换了十几个版本后复核草稿参数；窗口耗时拟合给出的门槛 ≈0.61", "the draft settings re-checked after a dozen engine versions; the window-time fit puts the threshold at ≈0.61"], [[["生产口径 +1.5%（两轮同向，弱证据），门 12/12", "+1.5% in the production setup (two rounds, same direction, weak evidence), gate 12/12"], "up"], [["4/0.5 −3.5%：合成文本上 +9~16% 的旁证在生产口径不成立", "4/0.5 −3.5%: its +9~16% on synthetic text does not hold in the production setup"], "flat"]]],
+ ["11-04", "05:3x", "drop", ["pipeline-windows 2 的等待（E653–E658）", "the waits inside pipeline-windows 2 (E653–E658)"], ["两张卡只在推测猜对的 37% 窗口里重叠，其余窗口每卡空等 11–14 ms", "the two cards overlap only in the 37% of windows whose guess is right; in the rest each card idles 11–14 ms"], [[["提前造下下窗 −3.8%、THETA 0 +0.8%、草稿流分区上限 1.3%", "building the window after next early −3.8%, THETA 0 +0.8%, a CU partition for the draft ≤1.3% (bound)"], "down"], [["合并草稿链的图：图间空隙只有 0.046 ms/链，不值得", "merging the draft chain's graphs: the gaps are 0.046 ms a chain, not worth it"], "flat"]]],
+ ["11-05", "12:2x", "drop", ["双卡张量并行（TP，E660–E664）", "tensor parallel on two cards (TP, E660–E664)"], ["社区 fork 在 RDNA3 上用 TP 解码更快；移植到 0.2.10 + gfx1030 读 prompt 内核", "a community fork decodes faster with TP on RDNA3; ported to 0.2.10 with a gfx1030 prompt-path kernel"], [[["解码每窗慢 6–7%：每卡只缓存每层一半专家对，命中 80–85% 对 92–94%；还不能和 parallel 2 共存", "decode 6–7% slower a window: each card caches half of each layer's expert pairs, hit rate 80–85% vs 92–94%; and it cannot run beside parallel 2"], "down"], [["读 prompt 16–32K 比 DP 慢约 35%；当时交换带宽是塌缩状态（见下一步），幅度没在卡醒着时重测", "prompt 16–32K about 35% slower than DP; its card-to-card exchange ran collapsed (next step), not re-measured with the cards awake"], "flat"]]],
+ ["11-05", "13:4x", "stable", ["卡对卡双向拷贝塌缩的两个条件（E578c、E665g、E668）", "the two conditions behind the bidirectional card-to-card collapse (E578c, E665g, E668)"], ["双向同时拷贝时每方向只有 3–4 GB/s（单向 14.2）；10-25 以为是 BIOS，11-05 以为是深睡", "both directions at once ran 3–4 GB/s each (one way 14.2); on 10-25 it looked like the BIOS, on 11-05 like deep sleep"], [[["要同时满足：卡醒着（接显示器或关 5 个 SMU 深睡位）+ BIOS Preferred IO=Manual → 7.5–8.15", "it takes both: the cards awake (a display, or 5 SMU deep-sleep bits cleared) and BIOS Preferred IO = Manual → 7.5–8.15"], "up"], [["只在 GPU 闲着纯拷贝时塌；运行中写 pp_features 让 SMU 挂死、整机重启，别做", "it collapses only while the GPUs idle; writing pp_features at run time hung the SMU and rebooted the box - do not"], "flat"]]],
+ ["11-06", "00:57", "prompt", ["按需双路读 prompt（DP）上生产（strata-0210dp-e6e76570，E663–E676）", "on-demand data-parallel prompt read (DP) in production (strata-0210dp-e6e76570, E663–E676)"], ["分层流水约 40% 的时间有一张卡在等；上游 PR #5002 的 DP 加层裁剪原样在本机只快 ≤5%、长段反慢", "the layer pipeline leaves one card waiting about 40% of the time; upstream PR #5002's DP with stage trim, as is, gained ≤5% here and lost on long prompts"], [[["读 prompt +8~10%：16K 1,858、32K 2,094、128K 2,425；解码持平，门 12/12 两次", "prompt +8~10%: 16K 1,858, 32K 2,094, 128K 2,425; decode flat, gate 12/12 twice"], "up"], [["外来层专家从内存流式拷、小行也暂存进本卡、草稿层补块、读时才借显存；修了一个递归崩溃", "foreign-layer experts streamed from RAM, small rows staged too, the draft layer fed every chunk, VRAM borrowed only for the read; one recursion crash fixed"], "flat"]]],
+ ["11-06", "03:16", "engine", ["生产升 0.2.11（strata-0211dp-7680d258，E678）", "production → 0.2.11 (strata-0211dp-7680d258, E678)"], ["把 v0.2.11 合并进 DP 版（205 个提交，1 处冲突）；后级卡多留 256 MiB", "v0.2.11 merged into the DP build (205 commits, 1 conflict); it reserves 256 MiB more on the later card"], [[["三种口径速度持平（16K–128K ±1%），门 12/12（1,122 / 1,921）", "speed flat in three setups (16K–128K ±1%), gate 12/12 (1,122 / 1,921)"], "flat"], [["输出变了只因卡 1 少 123 个专家槽：加 --vram-reserve-later-mib 444 后与 0.2.10 逐 token 相同，生产就这么跑", "the output changed only because card 1 lost 123 expert slots: with --vram-reserve-later-mib 444 it is token-for-token identical to 0.2.10, so production runs that"], "flat"]]],
+ ["11-06", "09:40", "prompt", ["MMQ 激活按 wave 统一读上生产（ggml GGML_CUDA_MMQ_Y_SCALAR，strata-0211scal-9e10fd77，E679–E685）", "MMQ activations read wave-uniformly in production (ggml GGML_CUDA_MMQ_Y_SCALAR, strata-0211scal-9e10fd77, E679–E685)"], ["上游新版 MMQ 在整模型里并不更快（E682）；内核是 VALU 发射受限，内循环多出来的指令主要是 q8_1 激活的共享内存地址计算和读取", "a newer upstream MMQ was no faster here end to end (E682); the kernels were VALU-issue-bound and the inner loop spent most of its extra instructions on shared-memory addresses and reads of the q8_1 activations"], [[["内核 +9~27%（IQ3_XXS / IQ3_S / IQ4_NL / IQ2_S，真实路由）；读 prompt 4K–128K +2.8~4.9%（32K 2,160、128K 2,507），1–2K 持平，解码持平，门 12/12", "kernels +9~27% (IQ3_XXS / IQ3_S / IQ4_NL / IQ2_S, real routing); prompt 4K–128K +2.8~4.9% (32K 2,160, 128K 2,507), 1–2K flat, decode flat, gate 12/12"], "up"], [["补丁在 patches/llama.cpp/", "patch in patches/llama.cpp/"], "flat"]]],
+ ["11-06", "17:03", "drop", ["五个内核方向实测后关闭（E687/E702、E691、E693c、E694b、E700）", "five kernel ideas measured and closed (E687/E702, E691, E693c, E694b, E700)"], ["都来自逐内核耗时排序或纸面计划", "each came from a per-kernel time ranking or a paper plan"], [[["读 prompt 注意力 dot2 打分：内核 −14%，但输出误差 3e-3 对 2e-6", "prompt attention with dot2 scores: kernel −14% but output error 3e-3 vs 2e-6"], "down"], [["MMQ IQ2_S / Q2_0 压 VGPR：不快", "MMQ IQ2_S / Q2_0 at fewer VGPRs: no faster"], "down"], [["hc 读去屏障：原子单屏障慢 22%，同步每读只 ~4 µs", "hc read without barriers: an atomic barrier was 22% slower, the sync is ~4 µs a read"], "down"], [["int8 hc 读内预取：只省 0.4 µs", "prefetch inside the int8 hc read: −0.4 µs"], "down"], [["奖励 token 押第二假设：命中 31%，但每多一行卡 0 +1.9 ms", "a second guess on the bonus token: q = 31% but every extra row costs card 0 +1.9 ms"], "down"]]],
+ ["11-06", "18:40", "decode", ["合并版内核批验证完（E688–E704；第一版，hc 网格较粗，未上线）", "merged kernel batch verified (E688–E704; first build, coarser hc grid, not shipped)"], ["各项先单独验证过（逐位自检、单核基准或 A/B）：hc / attn_qkv 保持 FP16 不 widen、int8 hc 副本、稠密 GEMV 与专家布局表、HIP 上 SwiGLU+量化融合、上游合并开关、Q4 草稿头", "the changes, each checked alone first (bitwise test, kernel benchmark or A/B): FP16 hc / attn_qkv without widening, int8 hc copies, dense GEMV and expert-layout tables, fused SwiGLU+quantize on HIP, upstream merge switches, Q4 draft head"], [[["读 prompt 8K +4.4%、32K +7.3%；解码整轮 +8.5%（三组插值）；对 double 参照的 KL 不变，top-10 重合 −1.3 个百分点；门 12/12；128K 2,645 / 200K 2,715", "prompt 8K +4.4%, 32K +7.3%; decode whole-run +8.5% (three interpolated pairs); KL to a double reference unchanged, top-10 overlap −1.3 points; gate 12/12; 128K 2,645 / 200K 2,715"], "up"], [["卡 0 装完余量 908 → 452 MiB；带视觉的最坏并发压测 9/9，显存峰值 16.3 GB，无分页", "card 0 keeps 452 MiB free instead of 908; a worst-case concurrent run with vision 9/9, VRAM peak 16.3 GB, no paging"], "flat"]]],
+ ["11-06", "22:30", "decode", ["合并版内核批上生产，int8 hc 副本改用 Q8_0 网格（strata-0211wl2-1a996f63，E705–E708）", "merged kernel batch in production with the int8 hc copies on Q8_0's grid (strata-0211wl2-1a996f63, E705–E708)"], ["第一版的网格较粗，量化误差是 Q8_0 网格（每 32 个值一个 fp16 scale，上游 STRATA_HC_Q8 用的网格）的 1.3–1.6 倍（E708a），所以切生产前把副本改成这个网格", "the first build's coarser grid had 1.3–1.6× the quantisation error of Q8_0's grid (one fp16 scale per 32 values, the grid of upstream's STRATA_HC_Q8; E708a), so the copies were remade on that grid before the switch-over"], [[["读 prompt 曲线 16K 到 256K 比 11-04 生产 +20~24%，128.5K 2,628、256K 2,636，46K 以上每个点都 >2,500；16K 起 DP 对层分 +10~26%；标准基准 4K / 16K 1,234 / 2,124", "prompt curve +20~24% over the 11-04 production from 16K to 256K, 128.5K 2,628, 256K 2,636, every point from 46K up above 2,500; DP over layer split +10~26% from 16K; standard benchmark 4K / 16K 1,234 / 2,124"], "up"], [["Q8_0 网格：自检误差 0.00705 → 0.00497，top-10 重合 −0.7 个百分点（旧 −1.3），解码 +0.3%（噪声），门 12/12", "Q8_0 grid: self-check error 0.00705 → 0.00497, top-10 overlap −0.7 points instead of −1.3, decode +0.3% (noise), gate 12/12"], "flat"], [["单卡：641 MiB 副本让草稿头在两次冷启动里有一次装不下", "one card: the 641 MiB of copies left too little for the draft head in one of two cold starts"], "down"]]],
+ ["11-07", "12:40", "prompt", ["DP 门槛 12,288 → 9,216（E712、E714）", "DP threshold 12,288 → 9,216 (E712, E714)"], ["生产的 STRATA_DP_MIN 从没扫过；在生产二进制上扫，8.7K 走 DP 慢 2%，9.2K 起赢", "production had never swept STRATA_DP_MIN; a sweep on the production binary showed DP losing 2% at 8.7K and winning from 9.2K"], [[["9.2K–12.3K 的 prompt +7~21%（9.2K +7%、11.3K +21%），更短和更长的不变；10.5K 请求 1,816 tok/s（改前 1,631）", "9.2K–12.3K prompts +7~21% (9.2K +7%, 11.3K +21%), shorter and longer unchanged; a 10.5K request 1,816 tok/s (1,631 before)"], "up"], [["读后解码无一致变化；门 12/12、0 停转", "decode after the read: no consistent change; gate 12/12, 0 stalls"], "flat"]]],
+ ["11-07", "21:00", "decode", ["槽会话懒借上生产（STRATA_SLOT_LAZY=1，strata-0211lz-2d7e262a，E716–E717）", "lazy slot sessions in production (STRATA_SLOT_LAZY=1, strata-0211lz-2d7e262a, E716–E717)"], ["--parallel 2 的两个槽会话每卡占了约 530 个专家槽；批 MTP 路径本身不花时间（E716b）", "the two --parallel 2 slot sessions held ~530 expert slots per card; the batch-MTP path itself cost nothing (E716b)"], [[["单请求解码每窗 −4.7%（3/3）", "single-request decode −4.7% per window (3/3)"], "up"], [["门 12/12；两路各 160 请求压测 0 停转", "gate 12/12; two 160-request streams 0 stalls"], "flat"]]],
+ ["11-09", "16:10", "decode", ["0211vx 上生产（patches/strata/0003，E719–E739）", "0211vx in production (patches/strata/0003, E719–E739)"], ["hc 只存 int8、显存账本 + 校准、DP 暂存借槽、VMM 按卡（amdgpu 重映射写坏旧页，TheRock#8744）、弹性看图编码器", "hc int8-only, VRAM ledger + calibration, DP staging borrow, VMM per device (amdgpu remaps wrote to stale pages, TheRock#8744), elastic picture encoder"], [[["开看图：每窗 −5.6%、每 ms token +6.6%、槽 +410 / +1,160", "with pictures: −5.6% per window, tokens/ms +6.6%, slots +410 / +1,160"], "up"], [["空闲 120 s 后第一张图 5.6 s（原约 2 s）", "first picture after 120 s idle 5.6 s (was ~2 s)"], "down"]]],
+ ["11-11", "22:30", "decode", ["解码融合上生产（patches/strata/0004，strata-0211fz-72bb0be6，E759–E772）", "decode fusions in production (patches/strata/0004, strata-0211fz-72bb0be6, E759–E772)"], ["六个 opt-in 融合：路由器写门铃、hc 读自量化、计划等待与拷贝合并、拷贝里改指针、gate/up 并 SwiGLU、GDN 投影 q8_1；每窗图节点 1,056 → 865", "six opt-in fusions: router doorbell, hc read quantising its input, plan wait and copy in one launch, pointers rebased in the copy, gate/up with SwiGLU, GDN projections on q8_1; graph 1,056 → 865 nodes per window"], [[["每窗 −1.3%（三对同向），每 ms token 持平", "−1.3% per window (three pairs), tokens/ms flat"], "up"], [["门 12/12；128K / 250K 读 2,652 / 2,645", "gate 12/12; 128K / 250K prompt 2,652 / 2,645"], "flat"]]],
+ ["11-12", "22:20", "stable", ["看图编码器只用一个硬件队列（GPU_MAX_HW_QUEUES=1，E781–E796）", "picture encoder on one hardware queue (GPU_MAX_HW_QUEUES=1, E781–E796)"], ["#267 停转 = 引擎加编码器在卡 0 上的硬件队列超过调度器槽位（Runlist oversubscribed）；SDMA=0、--adapt-swaps 0 只是碰巧减少了队列数", "the #267 stall = engine plus encoder had more hardware queues on card 0 than the scheduler has slots (runlist oversubscribed); SDMA=0 and --adapt-swaps 0 only happened to lower the queue count"], [[["复现器 2–17 张图必停 → 连续 27 张 0 停转、0 超额，OCR 不变", "reproducer stalled within 2–17 pictures → 27 in a row, 0 stalls, 0 oversubscription, OCR unchanged"], "up"], [["门 12/12；新固件 0x86 修不了（E797）", "gate 12/12; firmware 0x86 does not fix it (E797)"], "flat"]]],
+ ["11-13", "14:00", "drop", ["上游 Foresight 换入区关闭（E803–E820）；引擎硬件队列 5、草稿挪第一张卡也否（E799、E798）", "upstream Foresight swap space closed (E803–E820); engine hardware queues 5 and the draft on the first card closed too (E799, E798)"], ["开 FS 先慢 26–43%：原因是填充线程继承了主机线程的核（release_host_inheritors 只在 PIPED_CONCURRENT 路径执行，FS 把它关了），挪走即恢复（E814）", "FS was 26–43% slower at first: the filler thread inherited the host thread's core (release_host_inheritors only runs on the PIPED_CONCURRENT path, which FS turns off); moving it removed the cost (E814)"], [[["之后 6 组对同时段基线 +0.5% 到 −2.6%；CPU 预测线程有害无益", "then six arms +0.5 to −2.6% against same-session baselines; the CPU look-ahead thread hurt and saved nothing"], "down"], [["重写版纸面估算约 2–3%：槽和专家缓存抢同一块显存", "a rewrite estimated at ~2–3%: the slots compete with the expert cache for VRAM"], "down"], [["引擎队列 5：−4.1%；草稿挪卡：−13.4%", "engine queues 5: −4.1%; draft on the first card: −13.4%"], "down"]]],
+ ["11-14", "00:35", "engine", ["1M 上下文槽（YaRN ×4，E825/E826）", "a 1M-context slot (YaRN ×4, E825/E826)"], ["生产 json + --max-context 1048576 --rope-scaling yarn --rope-scale 4，单路", "production json + --max-context 1048576 --rope-scaling yarn --rope-scale 4, one slot"], [[["1,042,107 token 文档 7.5 分钟读完，深层事实 4/4，门 12/12", "a 1,042,107-token document read in 7.5 min, 4/4 deep facts, gate 12/12"], "up"], [["代价：4K −4% / 32K −13%，所以日常仍走 256k 槽", "cost: 4K −4% / 32K −13%, so everyday chats stay on the 256k slot"], "flat"]]],
+ ["11-21", "21:20", "engine", ["0.2.17 上生产（patches/strata/0005，strata-0217-8f96cfb1，E896–E897）", "0.2.17 in production (patches/strata/0005, strata-0217-8f96cfb1, E896–E897)"], ["0.2.16 起上游去掉 MMQ、专家走 int8；0001–0004 移植过来，加 STRATA_I8_DEFER、STRATA_I8B_VAR=5", "from 0.2.16 upstream dropped MMQ and runs the experts in int8; 0001–0004 ported, plus STRATA_I8_DEFER and STRATA_I8B_VAR=5"], [[["读 prompt 1K +3~5% / 8K +1.5% / 32K 持平，解码每步不慢", "prompt 1K +3~5% / 8K +1.5% / 32K flat, decode per step not slower"], "up"], [["128K 2,742；看图 OCR 18/21；门 12/12", "128K 2,742; picture OCR 18/21; gate 12/12"], "flat"]]],
+ ["11-22", "01:56", "prompt", ["rocBLAS 调优表重做（E907b，176 行）", "re-tuned rocBLAS table (E907b, 176 rows)"], ["旧表漏了 gate@16384 和 alpha/beta ldy96 这些读 prompt 形状", "the old table missed prompt shapes such as gate@16384 and alpha/beta with ldy 96"], [[["读 prompt 32K / 98K / 128K 时间 −3.5~4.4%", "prompt 32K / 98K / 128K time −3.5~4.4%"], "up"]]],
+ ["11-27", "21:02", "stable", ["撤掉降压：两卡回到 0 mV（E941）", "undervolt removed: both cards back at 0 mV (E941)"], ["qwen38-tp 的 32K 针测在降压下偶发输出 \"////\"；从 −35 到 −81 mV 每一档都会出错", "qwen38-tp's 32K needle test sometimes printed \"////\" under undervolt; every setting from −35 to −81 mV failed"], [[["0 mV 42/42 次正确", "0 mV: 42/42 correct"], "up"], [["降压只换来频率 +1.5~2.3%，读 prompt 没有收益", "undervolting only bought +1.5~2.3% clock, no prompt gain"], "flat"]]],
+ ["11-29", "12:30", "prompt", ["稠密读 prompt 改 W8A8 int8 上生产（patches/strata/0006，strata-0217i8，E947–E958）", "dense prompt GEMMs as W8A8 int8 in production (patches/strata/0006, strata-0217i8, E947–E958)"], ["RDNA2 没有矩阵核，v_dot4 的 int8 速率约是 FP16 的两倍；unixyo 的 int8 核比调好的 rocBLAS FP16 快 1.6–1.9 倍，Hadamard 旋转压住离群值", "RDNA2 has no matrix cores and v_dot4 runs int8 at about twice the FP16 rate; unixyo's int8 kernel is 1.6–1.9x the tuned rocBLAS FP16, a Hadamard rotation tames the outliers"], [[["读 prompt 4K +7% / 32K +14.6% / 128K +18.0%（3,237）", "prompt 4K +7% / 32K +14.6% / 128K +18.0% (3,237)"], "up"], [["解码在噪声内；门 12/12；KL 0.0330 对 0.0382；上游 draft #7519", "decode within noise; gate 12/12; KL 0.0330 vs 0.0382; upstream draft #7519"], "flat"]]],
+ ["11-30", "10:38", "prompt", ["双卡读 prompt 共享 RoPE 表上生产（patches/strata/0007，strata-0217i8r，E966–E970）", "two-card prompt read shares the RoPE table, in production (patches/strata/0007, strata-0217i8r, E966–E970)"], ["双卡每次读 prompt 约 2 s 固定开销里，0.59 s 是对卡借用会话在主机上重建两张 262K 位置的 RoPE 表", "of the ~2 s fixed cost per two-card read, 0.59 s was the borrowed session rebuilding two 262K-position RoPE tables on the host"], [[["读 prompt 16K +8.5~9.9% / 32K +4.5~5.3% / 128K +1.1~1.6%（3,294）", "prompt 16K +8.5~9.9% / 32K +4.5~5.3% / 128K +1.1~1.6% (3,294)"], "up"], [["4K 不变；文本逐字相同；顺带修掉钉页缓冲泄漏", "4K unchanged; text byte-identical; a pinned-buffer leak fixed"], "flat"]]],
+ ["12-02", "01:59", "decode", ["解码批上生产：mode 9 专家核 + GDN 前置步融合 + 查找窗口 8 + LOOKUP_RUN（patches/strata/0008，strata-0217dec，E975–E996）", "decode batch in production: mode 9 expert kernels + fused GDN pre-step + lookup windows of 8 + LOOKUP_RUN (patches/strata/0008, strata-0217dec, E975–E996)"], ["改写类回复大段照抄 prompt，查找草稿一次能猜中很多 token；窗口从 5 加到 8、整窗接受后不等草稿链直接提下一窗；两个内核改动逐位不变", "edit-style replies copy long stretches of the prompt, so lookup drafts can guess many tokens at once; windows grow from 5 to 8 and a fully accepted window proposes the next one without waiting for the draft chain; the two kernel changes are bitwise"], [[["改写类解码 +31.7%（142.5 → 187.7，两对，文本逐字同）", "edit-style decode +31.7% (142.5 → 187.7, two pairs, texts identical)"], "up"], [["真实请求 +1.6%；读 prompt 不变；门 12/12、0 停转", "real requests +1.6%; prompt reading unchanged; gate 12/12, 0 stalls"], "flat"]]]
+];
+// Qwen4-35B-A3B on the same machine; same fields as S
+const SQ=[
+ ["12-03", "23:28", "engine", ["先用 llama.cpp 跑起来（E999）", "first run on llama.cpp (E999)"], ["权重 12-03 开源；Strata 0.2.24 自编 q4_lite 跑不通（文件内 MTP 层等 6 处），主线 llama.cpp 已支持", "the weights were released on 12-03; a self-built Strata 0.2.24 q4_lite did not load the model (in-file MTP layers and five more), mainline llama.cpp did"], [[["UD-IQ4_XS 双卡：解码无 MTP 约 63，MTP 深度 2 为 80–102", "UD-IQ4_XS on two cards: decode about 63 without MTP, 80–102 with MTP depth 2"], "flat"], [["12 题门 11/12；不比 Flash-Next 生产槽快", "sanity set 11 of 12; not faster than the Flash-Next production slot"], "flat"]]],
+ ["12-04", "00:59", "engine", ["上游 PR #7774 在 gfx1030 上跑通（E1000）", "upstream PR #7774 runs on gfx1030 (E1000)"], ["saatvik-viniak 的 q4_lite 支持；只能用上游默认开关：我们自己的常驻 HC 内核写死了 Flash-Next 的形状，在 2048 宽上越界", "saatvik-viniak's q4_lite support; upstream switches only, because our own persistent HC kernel hardcoded Flash-Next's shape and ran out of bounds at width 2048"], [[["读 4K 1,290 / 32K 2,345，解码约 71（无草稿层）", "prompt 4K 1,290 / 32K 2,345, decode about 71 (no drafter)"], "flat"], [["HC_PERSIST 按 hc_lr 推导后修复（上游 #7854）", "HC_PERSIST fixed by deriving from hc_lr (upstream #7854)"], "up"]]],
+ ["12-04", "01:40", "decode", ["草稿层 + 流水线窗口 + 草稿词表（E1001 / E1002）", "drafter + pipelined windows + draft vocabulary (E1001 / E1002)"], ["mtp_qwen4_rt.py 转出草稿头；两个模型词表逐 id 相同，直接用 Flash-Next 的 draft_vocab.bin", "mtp_qwen4_rt.py converts the draft head; the two models' vocabularies match id by id, so Flash-Next's draft_vocab.bin is used as is"], [[["解码 72 → 84（调度开关）→ 121（草稿层 + 流水线）→ 126（HC_PERSIST）→ 141（草稿词表）", "decode 72 → 84 (scheduling switches) → 121 (drafter + pipeline) → 126 (HC_PERSIST) → 141 (draft vocabulary)"], "up"], [["草稿层放第一张卡反而 −11%", "the drafter on the first card: −11%"], "down"]]],
+ ["12-04", "02:30", "prompt", ["移植到生产树：交替读 + int8 稠密乘法（E1004）", "ported onto the production tree: data-parallel read + int8 dense GEMMs (E1004)"], ["生产的 67 个开关全开；两处本地内核按几何推导而不是写死 Flash-Next 形状", "all 67 production switches on; two local kernels now derive their shapes from the geometry"], [[["32K 读 2,290 → 3,720", "32K prompt 2,290 → 3,720"], "up"], [["解码 149 / 142，门 11/12", "decode 149 / 142, sanity set 11 of 12"], "up"]]],
+ ["12-04", "09:45", "prompt", ["Q4_K down 走 int8 专家核，槽换成 Strata（E1006–E1009）", "Q4_K down layers on the int8 expert kernels; the slot moves to Strata (E1006–E1009)"], ["UD-IQ4_XS 的 down 层是 Q4_K，int8 专家核不收，读 prompt 掉到 FP16 路径慢 4–6 倍；和上游 #7617 是同一改动", "UD-IQ4_XS has Q4_K down layers, which the int8 expert kernels refused, so the prompt read fell to the FP16 path, 4–6x slower; the same change as upstream #7617"], [[["读 4K 1,387 → 2,405，32K 4,222，128K 4,772", "prompt 4K 1,387 → 2,405, 32K 4,222, 128K 4,772"], "up"], [["同一批请求对 llama.cpp：读 1.0 / 2.0 / 4.1 倍，解码 1.65–2.7 倍，真实请求快 2.3–3.6 倍", "against llama.cpp on the same requests: prompt 1.0 / 2.0 / 4.1x, decode 1.65–2.7x, real requests 2.3–3.6x sooner"], "up"], [["原文 NLL 同档（int8 路径改精度，先量了才上线）", "mean NLL in the same tier (the int8 path changes precision; measured before going live)"], "flat"]]],
+ ["12-04", "11:10", "engine", ["1M 上下文 + 看图（E1011）", "1M context + pictures (E1011)"], ["原生 1M 窗口；图片编码器与 Flash-Next 同结构，引擎不用改", "the native 1M window; the picture encoder has Flash-Next's structure, no engine change"], [[["1M 冷读 281 秒，深处解码 145，4/4 处事实答对", "1M cold read in 281 s, decode 145 deep in, 4 of 4 facts right"], "up"], [["短 prompt −1.5~3%，多锁 7.7 GB 内存", "short prompts −1.5~3%, 7.7 GB more locked RAM"], "down"]]],
+ ["12-04", "13:41", "drop", ["拿 Qwen4 读小票（E1013–E1017）", "Qwen4 for reading receipts (E1013–E1017)"], ["同像素密度下比较两个模型的看图", "the two models' picture reading at the same pixel density"], [[["细小字形 Flash-Next 每种条件都更好；识图任务留给 Flash-Next 槽", "Flash-Next was better at small print in every condition; picture tasks stay on the Flash-Next slot"], "down"]]],
+ ["12-06", "13:20", "stable", ["两路并发时验证超时：流水线窗口发错图（E1037）", "verify timeouts with two slots: pipelined windows launched the wrong graph (E1037)"], ["GPU 跑的是零门铃图，主机却按门铃图服务，互相等；读 prompt 借槽把专家挤出显存就会触发", "the GPU ran the zero-doorbell graph while the host served the doorbell one, each waiting for the other; a prompt read borrowing slots triggered it"], [[["STRATA_PL_AR_FIX=1：4K 两路并发从全失败到 0 停转", "STRATA_PL_AR_FIX=1: two concurrent 4K requests went from all failing to 0 stalls"], "up"]]],
+ ["12-06", "20:13", "engine", ["1M × 4 槽：槽间共用 RoPE 表，层切分 23/17（E1042–E1045）", "1M × 4 slots: slots share the RoPE table, layer split 23/17 (E1042–E1045)"], ["1M 槽每个会话 1.08 GiB，草稿层那张卡装不下、专家掉出全驻留；挪层 + 共用表后两卡全驻留", "a 1M slot's session takes 1.08 GiB, the drafter's card overflowed and experts fell out of residency; moving layers and sharing the table keeps both cards fully resident"], [[["两路合计 150 → 226–242，四路 296–313 tok/s", "two slots together 150 → 226–242, four slots 296–313 tok/s"], "up"], [["会话快照崩溃用 GPU_PINNED_MIN_XFER_SIZE 修掉（同上游 #4591）", "the conversation-snapshot crash fixed with GPU_PINNED_MIN_XFER_SIZE (as upstream #4591)"], "up"]]],
+ ["12-07", "14:10", "prompt", ["热序专家画像 + 并发读小块借槽（E1047 / E1050）", "hot-first expert profile + small loans for concurrent reads (E1047 / E1050)"], ["有槽在解码时，读 prompt 借走大块专家槽会拖慢批解码；路由统计显示最热 20% 的专家对占六成", "while a slot decodes, a prompt read borrowing a large block of expert slots slows the batch; routing counts show the hottest 20% of expert pairs take about 60%"], [[["四路 agent 负载：英文 +12.6%，中文（样本外）+20.4%", "four-way agent load: English +12.6%, Chinese (out of sample) +20.4%"], "up"], [["会话缓存 8 条：六路轮转 +6.5%；单读不变", "conversation cache of 8: six rotating sessions +6.5%; single reads unchanged"], "up"]]],
+ ["12-08", "22:20", "decode", ["换 12-07 的新草稿头（E1051）", "the new draft head of 12-07 (E1051)"], ["Unsloth 12-07 嫁接了新 MTP；只换草稿头，主权重不动", "Unsloth grafted a new MTP on 12-07; only the draft head changes, not the main weights"], [[["解码：代码 +28%，长文 +11~22%，中文 +5~9%", "decode: code +28%, long text +11~22%, Chinese +5~9%"], "up"]]],
+ ["12-09", "21:27", "stable", ["会话缓存存 SSD，跨重启保留（E1054–E1057）", "the conversation cache on SSD, kept across restarts (E1054–E1057)"], ["生产树的 SSD 层在层切分下被整块跳过；移植上游 #6538 / #6288 / #6937（退出写盘、闲时写盘）", "the production tree skipped the SSD tier on a layer split; ports of upstream #6538 / #6288 / #6937 (writes on stop and when idle)"], [[["54 万 token 的会话，重启后首 token 127 秒 → 10 秒", "a 543K-token chat after a restart: first token in 10 s instead of 127 s"], "up"], [["闲 30 分钟写盘；写盘期间到达的请求要等", "written after 30 idle minutes; a request arriving during the write waits"], "flat"]]],
+ ["12-12", "21:53", "prompt", ["短 prompt 切块：--prefill-pipe 768 + 下限 512（E1084 / E1085）", "chunking for short prompts: --prefill-pipe 768 + floor 512 (E1084 / E1085)"], ["4K–8K 的读在层流水里块太大，第二张卡空等", "at 4K–8K the layer pipeline's chunks were too large and the second card idled"], [[["读 4K +8.6%，8K +3.7%，16K 以上持平", "prompt 4K +8.6%, 8K +3.7%, 16K and up unchanged"], "up"], [["切块改变输出位（不逐位），原文 NLL 同档", "chunking changes output bits (not bitwise); mean NLL in the same tier"], "flat"]]],
+ ["12-13", "12:25", "engine", ["权重换 UD-Q4_K_XL + Q8_0 n-gram 表压缩上传（E1086–E1088）", "weights to UD-Q4_K_XL + compact upload of the Q8_0 n-gram table (E1086–E1088)"], ["用速度换精度，由机器主人决定", "speed traded for precision, the owner's decision"], [[["原文 NLL −0.10（置信区间不跨 0）", "mean NLL −0.10 (confidence interval excludes 0)"], "up"], [["解码 −9~15%，读 −1.5~6%", "decode −9~15%, prompt −1.5~6%"], "down"]]],
+ ["12-16", "11:49", "stable", ["交替读留下旧 K/V：STRATA_DP_KV_RESET=2（E1092–E1097）", "the data-parallel read left stale K/V: STRATA_DP_KV_RESET=2 (E1092–E1097)"], ["请求复用上一条的前缀时，层主人显存里还留着上一条的 K/V，而这些块刚由另一张卡读过；来源 PR #5002 里也有", "when a request reuses a prefix, the layer owner kept the previous request's K/V for blocks the other card had just read; also present in the PR it came from, #5002"], [[["16K 检索答错 12–15/30 → 0/30，读速不变", "16K retrieval wrong answers 12–15 of 30 → 0 of 30, read speed unchanged"], "up"]]],
+ ["12-16", "12:30", "engine", ["对上游自己的 RDNA2 路径（E1098）", "against upstream's own RDNA2 path (E1098)"], ["同一窗口同一批请求，上游 main 开 STRATA_RDNA23=1", "the same window and requests, upstream main with STRATA_RDNA23=1"], [[["读 4K / 8K / 16K / 32K 快 4 / 14 / 45 / 33%，解码快 6–22%", "prompt at 4K / 8K / 16K / 32K 4 / 14 / 45 / 33% faster, decode 6–22% faster"], "up"], [["准确度同档：两边 16K 检索都 0 错", "accuracy in the same tier: 0 wrong on 16K retrieval on both"], "flat"]]],
+ ["12-16", "21:13", "prompt", ["Q4_K_S 全 int8 读 prompt 专家 + 宽组草稿 + 加深暂存环（E1100–E1111）", "Q4_K_S with every prompt expert layer on int8, wide draft groups, a deeper staging ring (E1100–E1111)"], ["Q4_K_XL 有一部分专家层走不了 int8；交替读沿用层切分的 96 槽环，计算流在等拷贝", "part of Q4_K_XL's expert layers could not take int8; the data-parallel read reused the layer split's 96-slot ring and the compute stream waited on copies"], [[["读 4K / 16K / 32K / 128K 约 2,560 / 3,880 / 4,050 / 4,760 → 2,782 / 4,402 / 4,657 / 5,258", "prompt at 4K / 16K / 32K / 128K about 2,560 / 3,880 / 4,050 / 4,760 → 2,782 / 4,402 / 4,657 / 5,258"], "up"], [["准确度同档（NLL 4.285 对 4.235–4.267，噪声 0.06）；12 题门 10 → 8", "accuracy in the same tier (NLL 4.285 against 4.235–4.267, noise 0.06); sanity set 10 → 8 of 12"], "flat"]]],
+ ["12-17", "10:58", "drop", ["另一张卡的块交给草稿层那条线程（E1117–E1120）", "handing the other card's chunks to the drafter's thread (E1117–E1120)"], ["想让批量草稿 K/V 也覆盖另一张卡的块", "to let the batched draft K/V cover the other card's chunks too"], [[["每个块边界草稿层那张卡都要等：128K −2.6%", "the drafter's card waits at every chunk boundary: 128K −2.6%"], "down"], [["第一版还在别的线程上调回调，两路崩溃；我一度把它算到上游头上", "the first version also called the callback from another thread and crashed with two slots; I first blamed upstream for it"], "down"]]],
+ ["12-17", "11:43", "drop", ["另一张卡的块干脆不给草稿层（E1121）", "leaving the other card's chunks out of the drafter (E1121)"], ["STRATA_DP_MTP_ALL=0：读最快，但草稿层少看一半 prompt", "STRATA_DP_MTP_ALL=0: the fastest read, but the drafter sees half of the prompt"], [[["32K 读 +8.8%，草稿接受率 83.5% → 81.1%，解码变慢", "32K prompt +8.8%, drafts accepted 83.5% → 81.1%, slower decode"], "down"]]],
+ ["12-17", "12:40", "drop", ["旁边有槽在生成时的读也走批量草稿 K/V（E1119 / E1122）", "batched draft K/V for a read beside a generating slot (E1119 / E1122)"], ["先预留缓冲再走批量路径", "reserve the buffers first, then take the batched path"], [[["稳定，但测不出收益：那些块只有 256–512 行", "stable, no gain measured: those chunks are 256–512 rows"], "flat"]]],
+ ["12-17", "16:13", "prompt", ["草稿层的 prompt K/V 两张卡各自批量算（patches/strata/0011，E1123–E1126）", "the draft layer's prompt K/V batched on both cards (patches/strata/0011, E1123–E1126)"], ["另一张卡那些块的草稿缓存原先压在草稿层那张卡上，和它自己读块重叠；改为另一张卡用权重副本（18.7 MiB）自己算，再把行送过去。想法来自机器主人", "the other card's chunks had their draft cache built on the drafter's card, beside its own chunk; now the other card builds it from copies of the weights (18.7 MiB) and sends the rows over. The idea was the owner's"], [[["32K 读 +8.0%（4,604 → 4,972），生成前的 16K / 32K 读 +6.3%", "32K prompt +8.0% (4,604 → 4,972), 16K / 32K reads before a generation +6.3%"], "up"], [["128K +0.8%（5,319）；主模型 logits 逐字节同，草稿接受率同档", "128K +0.8% (5,319); target logits byte-identical, drafts accepted at the same rate"], "flat"]]],
+ ["12-17", "16:44", "stable", ["一张卡的 SMU 挂了一天才发现（E1127 / E1128）", "one card's SMU had hung for a day before it was noticed (E1127 / E1128)"], ["温度读不出、风扇不受控；查冷启动首读偶发变慢时在内核日志里看到", "its temperature was unreadable and its fan uncontrolled; found in the kernel log while chasing an occasionally slow first read"], [[["重启后稳态读速不变（差 <1%），之前的数字有效", "after a reboot the steady reads are unchanged (within 1%), the earlier numbers stand"], "flat"], [["冷启动首读：挂死期间 6 次里 2 次慢 12–35%，重启后 6 次一致", "first read after a cold start: 2 of 6 slower by 12–35% during the hang, 6 of 6 alike after the reboot"], "up"]]],
+ ["12-17", "17:24", "decode", ["现生产按基准口径重测（E1130）", "the live build in the benchmark protocol (E1130)"], ["解码自 12-04 起没有按 benchmark.py 重测过，中间换了草稿头、量化和二进制", "decode had not been measured with benchmark.py since 12-04; the draft head, the quant and the binary changed in between"], [[["读 4K / 16K / 32K / 128K 2,582 / 4,358 / 4,881 / 5,272", "prompt at 4K / 16K / 32K / 128K 2,582 / 4,358 / 4,881 / 5,272"], "flat"], [["解码 170 / 166 / 155 / 142（12-04：149 / — / 136 / 128）", "decode 170 / 166 / 155 / 142 (12-04: 149 / — / 136 / 128)"], "up"], [["现状测量，不是 A/B", "a measurement of the current state, not an A/B"], "flat"]]],
+ ["12-18", "14:25", "prompt", ["读 prompt 注意力换成上游 PR #10118 的排布，误差压回 FP32 级（patches/strata/0012，E1153–E1169）", "prompt attention on upstream PR #10118's layout at FP32-level error (patches/strata/0012, E1153–E1169)"], ["他的内核每个 lane 一个缓存格子、用 dot2，比原来快 3 倍，但 q 和 p 各有一次 FP16 舍入；把这两处拆成两段存，误差回到 FP32 级", "his kernel puts one cache cell per lane and uses dot2, 3x the old one, but rounds q and p to FP16 once each; storing both in two parts brings the error back to FP32 level"], [[["读 prompt 4K / 16K / 32K +4.6% / +6.8% / +8.1%（32K 4,864 → 5,258）", "prompt +4.6% / +6.8% / +8.1% at 4K / 16K / 32K (32K 4,864 → 5,258)"], "up"], [["解码不变；NLL / KL 与只改 FP32 求和顺序同档", "decode unchanged; NLL / KL the same tier as an FP32 summation-order change"], "flat"]]],
+ ["12-18", "22:50", "prompt", ["短 prompt 读完不再等专家回填，另加三处读 prompt 内核（patches/strata/0013，E1171–E1187）", "short prompts no longer wait for the expert refill, plus three prompt-path kernels (patches/strata/0013, E1171–E1187)"], ["读 prompt 借专家缓存槽做缓冲，读完要从 PCIe 回填（4K 189 ms）；stage 卡早有空槽，主卡没有。给主卡同样的空槽规则，再加 hyper-connection 读融合与稠密 int8 split-K", "a prompt read borrows expert-cache slots and refills them over PCIe afterwards (189 ms at 4K); the stage card had spare slots, the main card none. The main card now gets the same rule, plus a fused hyper-connection read and dense int8 split-K"], [[["读 prompt 4K / 16K / 32K / 128K 3,607 / 5,268 / 5,810 / 6,104（对 12-17 +40% / +21% / +19% / +16%）", "prompt at 4K / 16K / 32K / 128K 3,607 / 5,268 / 5,810 / 6,104 (+40% / +21% / +19% / +16% vs 12-17)"], "up"], [["解码不变；空槽与 split-K 逐位不变，读融合 NLL 在噪声地板内", "decode unchanged; spare slots and split-K bit-identical, the fused read's NLL inside the noise floor"], "flat"]]],
+ ["12-19", "15:51", "prompt", ["双卡读对齐头走验证窗、按计划块借用，空闲预停放（patches/strata/0014，E1198–E1216）", "the data-parallel read's alignment head through the verify windows, per-chunk loan, idle park (patches/strata/0014, E1198–E1216)"], ["双卡读每段开头 1~3 个 token 原先单独走一个层流水块（约 200 ms），借缓冲按 --prefill 而不是实际块大小；另外切换对话前的停放（100~170 ms）落在首 token 路径上", "each card's part of a two-card read began with 1-3 tokens read as a pipelined chunk of their own (~200 ms), and its loan was sized for --prefill, not its chunks; the park before a conversation switch (100-170 ms) sat on the first token's path"], [[["读 prompt 4K / 16K / 32K / 128K 3,634 / 5,907 / 6,135 / 6,280（对 12-18 夜 +1% / +12% / +6% / +3%）", "prompt at 4K / 16K / 32K / 128K 3,634 / 5,907 / 6,135 / 6,280 (+1% / +12% / +6% / +3% vs 12-18 night)"], "up"], [["切换 / 续接首 token 早 80~190 ms，文本逐字同；重启后从 SSD 读回 32K 首 token 0.8 s", "switch / continue first token 80-190 ms sooner, texts identical; after a restart a 32K prompt read back from the SSD starts in 0.8 s"], "up"], [["层切分 21/19、20/20 试过没采用：8K / 16K 反慢 1~4%", "layer split 21/19 and 20/20 tried and dropped: 8K / 16K 1-4% slower"], "flat"]]],
+];
+const on=new Set(Object.keys(LANES));
+// grouped bars: groups = [[zh,en]...]; series = [[[zh,en] name, colour, prompt[], decode[]]...]; panels = [[title zh/en, 'p'|'d', max, ticks]...]
+function drawBars(id,groups,series,panels){
+  const box=document.getElementById(id);box.innerHTML='';
+  const W=900,H=320,T=52,B=34,GAP=48,PW=(W-GAP*(panels.length-1))/panels.length;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`});
+  panels.forEach(([title,key,max,ticks],pi)=>{
+    const x0=pi*(PW+GAP),L=x0+46,R=x0+PW-6,y=v=>T+(H-T-B)*(1-v/max);
+    svg.append(el('text',{x:L,y:14,style:'font-size:11.5px'},L2(title)));
+    ticks.forEach(v=>{svg.append(el('line',{x1:L,x2:R,y1:y(v),y2:y(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:y(v)+4,'text-anchor':'end'},fmt(v)));});
+    const gw=(R-L)/groups.length, bw=Math.min(30,(gw-10)/series.length);
+    groups.forEach((g,i)=>{
+      const vals=series.map(s=>(key==='p'?s[2]:s[3])[i]); const n=vals.filter(v=>v!=null).length, xg=L+gw*i+(gw-n*bw)/2; let j=0;
+      L2(g).split('\n').forEach((t,li)=>svg.append(el('text',{x:L+gw*i+gw/2,y:H-B+16+li*13,'text-anchor':'middle',style:'font-size:11px'},t)));
+      series.forEach(([nm,col],si)=>{const v=vals[si]; if(v==null) return; const x=xg+bw*j++;
+        svg.append(el('rect',{x:x+1,y:y(v),width:bw-2,height:y(0)-y(v),fill:col,rx:2}));
+        const lx=x+bw/2+3.5, ly=y(v)-5;
+        svg.append(el('text',{x:lx,y:ly,transform:`rotate(-90 ${lx} ${ly})`,style:`fill:${col};font-size:10.5px`},key==='p'?fmt(v):v.toFixed(1)));});
+    });
+  });
+  box.append(svg);
+}
+function drawPipe(){drawBars('pipe',['4K','7K','8K','12K','14K','16K','20K','32K'],
+  [[['不设','off'],'var(--l-drop)',[1049,null,1158,1343,null,1519,null,1794],[]],['1536','var(--l-stable)',[806,null,1342,1501,null,1591,null,1794],[]],['3072','var(--l-prompt)',[1059,1145,1349,1467,1495,1522,1646,1791],[]],[['1600 + 下限 4096','1600 + floor 4096'],'var(--l-decode)',[1053,1237,1342,1516,1551,1589,1681,null],[]]],
+  [[['读 prompt tok/s（两卡分层，E613 / E617）','prompt tok/s (layer split, E613 / E617)'],'p',2000,[0,500,1000,1500,2000]]]);}
+function drawOne(){drawBars('one',['4K','8K','16K','32K'],
+  [[['去 SH_STREAM','no SH_STREAM'],'var(--l-drop)',[1056,1227,1240,1238],[50.1,50.2,49.2,49.5]],[['生产开关组','production'],'var(--l-prompt)',[1057,1224,1240,1240],[53.8,54.0,52.5,52.1]],['+ KVA','var(--l-decode)',[1055,1226,1363,1434],[53.8,54.2,51.5,50.4]]],
+  [[['读 prompt tok/s（一张卡）','prompt tok/s (one card)'],'p',1600,[0,400,800,1200,1600]],[['解码 tok/s（一张卡）','decode tok/s (one card)'],'d',60,[0,20,40,60]]]);}
+
+function drawStd(){const G=[['开箱\n两卡','default\ntwo cards'],['原版包\n两卡','release\ntwo cards'],['补丁\n两卡','patched\ntwo cards'],['补丁+裁剪\n两卡','patched+trim\ntwo cards'],['开箱\n一卡','default\none card'],['原版包\n一卡','release\none card'],['补丁\n一卡','patched\none card'],['补丁+KVA\n一卡','patched+KVA\none card']],S=[['4K','var(--l-stable)',[462,829,1021,1032,476,859,1023,1026],[54.4,66.0,72.4,79.0,42.5,47.5,44.9,43.6]],['16K','var(--l-prompt)',[644,1356,1585,1606,505,1100,1232,1345],[56.7,74.0,73.2,71.9,41.4,45.1,49.1,45.5]]];
+  drawBars('std',G,S,[[['读 prompt tok/s','prompt tok/s'],'p',1800,[0,600,1200,1800]]]);
+  drawBars('std2',G,S,[[['解码 tok/s（采样）','decode tok/s (sampled)'],'d',90,[0,30,60,90]]]);}
+
+function drawFilters(){
+  const F=document.getElementById('filters');F.innerHTML='';
+  Object.entries(LANES).forEach(([k,[name,col]])=>{const b=document.createElement('button');b.type='button';b.setAttribute('aria-pressed',on.has(k));
+    b.innerHTML=`<i class="dot" style="background:${col}"></i>${L2(name)}`;b.onclick=()=>{on.has(k)?on.delete(k):on.add(k);b.setAttribute('aria-pressed',on.has(k));drawSteps();};F.append(b);});
+}
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+function drawSteps(){drawStepsOn('tl',S);drawStepsOn('tl-q4',SQ);}
+function drawStepsOn(id,S){
+  const tl=document.getElementById(id);if(!tl)return;tl.innerHTML='';let day=null;
+  S.filter(s=>on.has(s[2])).sort((a,b)=>(a[0]+a[1]).localeCompare(b[0]+b[1])).forEach(([d,t,lane,title,why,res])=>{
+    if(d!==day){day=d;const h=document.createElement('div');h.className='day';h.textContent=d;tl.append(h);}
+    const [ln,col]=LANES[lane];
+    const time=(t==='上午'&&LANG==='en')?'morning':t;
+    const row=document.createElement('div');row.className='step';
+    row.innerHTML=`<div class="t">${time}</div><div class="rail"><i style="background:${col}"></i></div>`+
+      `<div class="card${lane==='drop'?' drop':''}"><h3><span class="lane" style="background:${col}">${L2(ln)}</span>${esc(L2(title))}</h3>`+
+      `<div class="why">${esc(L2(why))}</div><div class="res">${res.map(([x,dir])=>`<span class="pill ${dir}">${esc(L2(x))}</span>`).join('')}</div></div>`;
+    tl.append(row);});
+}
+
+function setLang(l,remember){
+  LANG=l==='en'?'en':'zh';
+  document.documentElement.setAttribute('data-lang',LANG);
+  document.documentElement.lang=LANG==='en'?'en':'zh-CN';
+  document.title=LANG==='en'?(window.PAGE_TITLE||['',''])[1]||document.title:(window.PAGE_TITLE||['',''])[0]||document.title;
+  document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
+  document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
+  if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
+  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
+}
+(function(){
+  let l=window.PAGE_LANG||new URLSearchParams(location.search).get('lang');
+  if(!l){try{l=localStorage.getItem('lang');}catch(e){}}
+  if(!l) l=(navigator.language||'').toLowerCase().startsWith('zh')?'zh':'en';
+  document.getElementById('lang-zh').onclick=()=>setLang('zh',true);
+  document.getElementById('lang-en').onclick=()=>setLang('en',true);
+  setLang(l,false);
+})();
+</script>
+</body>
+</html>

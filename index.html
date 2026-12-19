@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Flash-Next 与 Qwen4 调优时间线 · Flash-Next and Qwen4 tuning timeline</title>
+<title>Flash-Next 调优时间线 · Qwen3.8-Flash-Next tuning timeline · 2× RX 6900 XT</title>
 <meta name="description" content="Measured tuning of Qwen3.8-Flash-Next (IQ3_S) and Qwen4-35B-A3B on 2x AMD RX 6900 XT with Strata: speed at every step, what helped and what did not. Chinese / English.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -93,24 +93,23 @@ nav a:hover{color:var(--ink)}
 .foot{font-size:12.5px;color:var(--muted)}
 code{font-family:var(--f-data);font-size:.92em}
 @media (max-width:520px){.step{grid-template-columns:44px 18px minmax(0,1fr)}.layout{padding-inline:16px}}
+.pages{display:flex;gap:6px;margin:10px 0 12px}.pages a{flex:1;text-align:center;padding:6px 8px;border:1px solid var(--rule);border-radius:6px;color:var(--muted);text-decoration:none;font-size:13.5px}.pages a[aria-current]{color:var(--ink);border-color:var(--ink);font-weight:600}
 </style>
 </head>
 <body>
 <div class="layout">
 <aside>
-  <div class="eyebrow">AiBox · 2× RX 6900 XT · Qwen3.8-Flash-Next IQ3_S · Qwen4-35B-A3B · 09-30 → 12-17</div>
-  <h1><span class="zh">Flash-Next 与 Qwen4 调优时间线</span><span class="en">Flash-Next and Qwen4 tuning timeline</span></h1>
-  <p class="lede"><span class="zh">同一个模型（IQ3_S）在这台机器上从 llama.cpp 换到 Strata，再一步步叠加改动。每一步写了当时为什么这么做和实测效果；虚线框是试过但没采用的方向。速度一律指双卡 layer split。12-04 起同一台机器还跑第二个模型 Qwen4-35B-A3B，它有自己的"现在"、速度图和时间线。</span><span class="en">One model (IQ3_S) on one machine, from llama.cpp to Strata, one change at a time. Each step says why it was tried and what it measured; dashed cards are directions tried and not adopted. Speeds are the two-card layer split unless noted. Since 12-04 the same machine also runs a second model, Qwen4-35B-A3B, with its own Now card, speed chart and timeline.</span></p>
+  <div class="eyebrow">AiBox · 2× RX 6900 XT · Qwen3.8-Flash-Next IQ3_S · 09-30 → 12-02</div>
+  <h1><span class="zh">Flash-Next 调优时间线</span><span class="en">Flash-Next tuning timeline</span></h1>
+  <div class="pages"><a href="./" aria-current="page">Flash-Next</a><a href="qwen4.html">Qwen4-35B-A3B</a></div>
+  <p class="lede"><span class="zh">同一个模型（IQ3_S）在这台机器上从 llama.cpp 换到 Strata，再一步步叠加改动。每一步写了当时为什么这么做和实测效果；虚线框是试过但没采用的方向。速度一律指双卡 layer split。12-03 起优化转到 Qwen4-35B-A3B，它有单独的页面（上面的切换）。</span><span class="en">One model (IQ3_S) on one machine, from llama.cpp to Strata, one change at a time. Each step says why it was tried and what it measured; dashed cards are directions tried and not adopted. Speeds are two-card layer split. From 12-03 the work moved to Qwen4-35B-A3B, which has its own page (switch above).</span></p>
   <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
   <nav aria-label="Sections">
     <a href="#now"><span class="zh">现在</span><span class="en">Now</span></a>
-    <a href="#now-q4"><span class="zh">现在 · Qwen4</span><span class="en">Now · Qwen4</span></a>
     <a href="#speed-sec"><span class="zh">速度一步步</span><span class="en">Speed, step by step</span></a>
     <a href="#modes-sec"><span class="zh">单卡、helper、分层</span><span class="en">One card, helper, split</span></a>
     <a href="#win1x-sec"><span class="zh">Windows 单卡</span><span class="en">One card on Windows</span></a>
-    <a href="#q4speed-sec"><span class="zh">Qwen4 速度一步步</span><span class="en">Qwen4 speed, step by step</span></a>
     <a href="#steps"><span class="zh">每一步</span><span class="en">Every step</span></a>
-    <a href="#steps-q4"><span class="zh">Qwen4 每一步</span><span class="en">Qwen4, every step</span></a>
     <a href="#closed"><span class="zh">已经到底的方向</span><span class="en">Closed directions</span></a>
     <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning">GitHub ↗</a>
   </nav>
@@ -130,18 +129,6 @@ code{font-family:var(--f-data);font-size:.92em}
   <details class="now-more"><summary><span class="zh">生产配置细节</span><span class="en">Production configuration</span></summary><p class="foot"><span class="zh">生产（12-02 01:5x 起，strata-0217dec-10260374 = 0217i8r + 0008 + --lookup-max-t 8 + STRATA_PIPELINE_LOOKUP_RUN=1 + STRATA_EXP_TABLE=4 + STRATA_GDN_FUSE_PRE=2；11-30 起 strata-0217i8r-a404e076 = 0217i8 + 0007；之前 11-29 起 strata-0217i8-e9d69da0、11-21 起 strata-0217-8f96cfb1、11-11 起 0211fz）= Strata 上游 0.2.17 + 自有补丁 patches/strata/0005（0001–0004 的移植：按需双路读 prompt、11-06 内核批、槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图、解码融合；加 STRATA_I8_DEFER=1、STRATA_I8B_VAR=5）+ 0006（STRATA_DENSE_I8=1 + _ROT / _QV2 / _ROT64 / _F32O / _UPMIX，上游 draft #7519）；0007（STRATA_DP_ROOM_ROPE_SHARE=1）；STRATA_NORM_ROPE=1；rocBLAS 调优表 E907b（11-22）；layer_split 27 + STRATA_STAGE_TRIM=1；STRATA_DEQUANT_WIDE=1；--spec 3 --spec-min-p 0.6；DP_MIN=9216；看图编码器 GPU_MAX_HW_QUEUES=1（修 #267 停转）。两路并发（parallel 2）；两卡 0 mV @245 W（11-27 E941：任何降压都会让长 prompt 偶发静默算错）；内核 7.0.0-44；BIOS Preferred IO=Manual。分支：Vop3p/Strata:prod/0217dec。</span><span class="en">Production (since 12-02 01:5x, strata-0217dec-10260374 = 0217i8r + 0008 + --lookup-max-t 8 + STRATA_PIPELINE_LOOKUP_RUN=1 + STRATA_EXP_TABLE=4 + STRATA_GDN_FUSE_PRE=2; strata-0217i8r-a404e076 = 0217i8 + 0007 from 11-30; strata-0217i8-e9d69da0 from 11-29, strata-0217-8f96cfb1 from 11-21, 0211fz from 11-11) = Strata upstream 0.2.17 + own patches patches/strata/0005 (0001–0004 ported: on-demand DP prompt read, the 11-06 kernel batch, lazy slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions; plus STRATA_I8_DEFER=1, STRATA_I8B_VAR=5) + 0006 (STRATA_DENSE_I8=1 + _ROT / _QV2 / _ROT64 / _F32O / _UPMIX, upstream draft #7519); 0007 (STRATA_DP_ROOM_ROPE_SHARE=1); STRATA_NORM_ROPE=1; the E907b rocBLAS table (11-22); layer_split 27 with STRATA_STAGE_TRIM=1; STRATA_DEQUANT_WIDE=1; --spec 3 --spec-min-p 0.6; DP_MIN=9216; the picture encoder with GPU_MAX_HW_QUEUES=1 (fixes the #267 stall). Two parallel slots; both cards at 0 mV, 245 W (11-27 E941: any undervolt made long prompts silently miscompute now and then); kernel 7.0.0-44; BIOS Preferred IO = Manual. Branch: Vop3p/Strata:prod/0217dec.</span></p></details>
 </section>
 
-<section id="now-q4">
-  <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Qwen4-35B-A3B Q4_K_S</h2>
-  <p class="now-sub"><span class="zh">Strata 0.2.17 生产树 + 补丁 0009（上游 PR #7774 的 Qwen4 支持移植）+ 0010（SSD 会话层、Q8_0 PLE 表压缩上传、交替读 K/V 修复）+ 0011（K 量化 / i 量化专家走 int8、整数刻度折叠、草稿层宽组、交替读加深暂存环、草稿层 prompt K/V 两张卡各自批量算）+ 0012（读 prompt 注意力用 #10118 排布、误差 FP32 级）+ 0013（主卡空槽免回填、hyper-connection 读融合、稠密 int8 split-K）+ 0014（双卡读对齐头走验证窗、按块借用、恢复点检查点、空闲预停放）· GSQ-RCO Q4_K_S，层切分 23/17，1M 上下文 · 12-19 实测（E1216）</span><span class="en">Strata 0.2.17 production tree + patch 0009 (port of upstream PR #7774's Qwen4 support) + 0010 (SSD conversation tier, compact upload of the Q8_0 PLE table, data-parallel K/V fix) + 0011 (K-quant / i-quant experts on int8, integer scale folding, wide draft-layer groups, a deeper staging ring for the data-parallel read, draft-layer prompt K/V batched on both cards) + 0012 (prompt attention on #10118's layout at FP32-level error) + 0013 (spare slots on the main card so short reads skip the refill, fused hyper-connection read, dense int8 split-K) + 0014 (data-parallel alignment head through the verify windows, per-chunk loan, checkpoint at restore, idle park) · GSQ-RCO Q4_K_S, layer split 23/17, 1M context · measured 12-19 (E1216)</span></p>
-  <div class="now2">
-    <div class="grp"><span class="lbl"><span class="zh">读 prompt tok/s</span><span class="en">prompt tok/s</span></span>
-      <div class="row"><div><b>3,634</b><small>4K</small></div><div><b>5,907</b><small>16K</small></div><div><b>6,135</b><small>32K</small></div><div><b>6,280</b><small>128K</small></div></div></div>
-    <div class="grp"><span class="lbl"><span class="zh">解码 tok/s</span><span class="en">decode tok/s</span></span>
-      <div class="row"><div><b>168</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>162</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div><div><b>152</b><small><span class="zh">32K 之后</span><span class="en">after 32K</span></small></div><div><b>145</b><small><span class="zh">128K 之后</span><span class="en">after 128K</span></small></div></div></div>
-  </div>
-  <p class="foot now-src"><span class="zh">和上面 Flash-Next 卡片同一个口径（benchmark.py：合成 prompt、每条生成 256 token、parallel 1），12-19 实测（E1216）：两次冷启动 × 每档两次，取中位数；0 停转。范围：读 3,623–3,647 / 5,867–5,956 / 6,130–6,149 / 6,272–6,297，解码 158–179 / 151–173 / 152 / 144–145；草稿接受率 74%。12-18 夜同口径（E1187）是读 3,607 / 5,268 / 5,810 / 6,104，16K 涨 12% 来自双卡读的对齐头和按块借用；12-17（E1130）是 2,582 / 4,358 / 4,881 / 5,272。重启后同一 prompt 从 SSD 读回：32K 首 token 0.8 s（冷读 5.5 s）。128K 每次启动里第二遍都比第一遍慢约 2%，原因没查。同一版读纯文档（E1124）32K 4,972、128K 5,319，文本不同所以略高。同口径 12-04 的数（UD-IQ4_XS）是读 2,398 / 4,222 / 4,772、解码 149 / 136 / 128；中间换过量化、草稿头和二进制，差值不能归到某一项。准确度：对 UD-Q4_K_XL 同档，不是更准（4,051 个位置平均 NLL 4.285 对 4.235–4.267，噪声地板 0.06）；16K 检索 30 题 0 错；12 题门 8–9/12，没过的是值对但包在代码块里。</span><span class="en">The same protocol as the Flash-Next card above (benchmark.py: synthetic prompts, 256 tokens generated per request, parallel 1), measured 12-19 (E1216): two cold starts × two runs each, medians; 0 stalls. Ranges: prompt 3,623–3,647 / 5,867–5,956 / 6,130–6,149 / 6,272–6,297, decode 158–179 / 151–173 / 152 / 144–145; drafts accepted 74%. The same protocol on 12-18 night (E1187): 3,607 / 5,268 / 5,810 / 6,104, the 12% at 16K coming from the data-parallel read's alignment head and per-chunk loan; on 12-17 (E1130): 2,582 / 4,358 / 4,881 / 5,272. The same prompt read back from the SSD after a restart: first token at 32K in 0.8 s (5.5 s cold). At 128K the second run of each start was about 2% slower than the first; not investigated. Plain document reads on the same build (E1124): 4,972 at 32K, 5,319 at 128K, slightly higher because the text differs. The same protocol on 12-04 (UD-IQ4_XS): prompt 2,398 / 4,222 / 4,772, decode 149 / 136 / 128; the quant, the draft head and the binary changed in between, so the difference cannot be assigned to one of them. Accuracy: the same tier as UD-Q4_K_XL, not better (mean NLL 4.285 against 4.235–4.267 on 4,051 positions, noise floor 0.06); 16K retrieval 0 wrong of 30; sanity set 8–9 of 12, the misses being right values inside a code fence.</span></p>
-</section>
-
 <section id="speed-sec">
   <h2><span class="zh">速度怎么一步步上来的</span><span class="en">How the speed got here, step by step</span></h2>
   <div class="legend">
@@ -152,18 +139,6 @@ code{font-family:var(--f-data);font-size:.92em}
   </div>
   <div class="panel"><div class="chart" id="speed"></div><p class="swipe"><span class="zh">← 图可以左右滑动 →</span><span class="en">← the chart scrolls sideways →</span></p>
   <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。各点来自不同实验，条件不完全相同：4K 线的前两点是 5K prompt（E215），238abe8 / 341922e 的 4K 来自两份社区报告的 split 臂；spec3/0.7+win2 那点的 prompt 三档取 E383/E387 的生产臂（解码配置不改 prompt，E388 ±0.7%）；llama.cpp 和 132a522 是 37K（E215）；0.1.39 和 238abe8 来自 10-05 社区报告，当时自适应关着；61c59fa 只测了 128K（E300）；341922e 来自 E342；10-07 起的点来自 E362 / E380 / E382 / E383 的 P 臂（生产配置、图片编码器在 HIP0）；0.1.42+MTP batch 那点是 E415（社区报告 #1927 的 iq3s-split-prs 臂，无图片编码器）；0.1.43.1+PRs 那点是社区报告 #2237 的 prs 臂（不是生产二进制）；0.1.45+补丁 是 E504，0.2.3+补丁 是 E533（同 E415 的负载与配置，无图片编码器）；0.2.6 / 0.2.7 / 0.2.8 / GDN+宽解压 是 E587 / E596 / E620 / E623 的新臂（parallel 1，无图片编码器，生产 json）。最后两点的解码 84 / 86 比 0.2.7 的 81 高，是 pipeline-windows 2 下合成负载的跨运行波动（E620 同场 027f 对照 82.8；真实文本解码各版都是 79–80），不是提速。0.2.9（10-31）没有这一口径的数：确定性 A/B 与 0.2.8 逐字相同、±0.3%（E631）；槽复制（11-02）只在两路并发时起作用。虚线跨过没测这个指标的步骤。最后两点口径不同：0.2.11+内核批（11-06）的 4K 读与解码是 strata bench run 标准基准（E707，解码取 16K），32K 是 31K 代码语料、128K 是 128.5K（E705，并发配置）；0211fz（11-13）的 4K / 32K 读与 32K 解码是 bench/benchmark.py 三次冷启动的中位（E799，生产 json，配置里有两个槽和看图编码器但负载里没有图），128K 是 E772。10-30 → 11-13 的解码增长与期间各步的实测增益连乘相符（内核批 +8.5%、槽懒借 +4.7%、0211vx +5.9%、解码融合 +1.3%，合计约 ×1.22）。最后两点（11-22、11-29）来自同一次 E958：同一个 strata-0217i8 二进制、生产 256k json（开看图）、parallel 1、bench/benchmark.py，每档两次 × 两次冷启动的中位；11-22 那点是关掉 0006 开关的臂（= 0217 + rocBLAS 表），11-29 是全开；解码取 32K。0211fz → 0217 那一步（11-21）本身对读 prompt 是 1K +3~5% / 8K +1.5% / 32K 持平（E897），图上 32K 的小幅上升主要来自 11-22 的 rocBLAS 表（E907b）。纵轴上限从 3,000 放到 3,600。最后一点（11-30）是 E970：同一 strata-0217i8r 二进制、同样口径，开 0007（关掉时 4K / 32K / 128K 1,336 / 2,792 / 3,250，与 E958 的 11-29 点相差 <1%）；解码取 32K，104 与 11-29 的 107 之差在跨运行波动内。</span><span class="en">Hover a step for all its numbers. Points come from different experiments under slightly different conditions: the first two 4K points are 5K prompts (E215); the 4K of 238abe8 / 341922e comes from the split arms of two community reports; the spec3/0.7+win2 prompt numbers are the production arms of E383/E387 (the decode config does not change prompts, E388 ±0.7%); llama.cpp and 132a522 are 37K (E215); 0.1.39 and 238abe8 come from the 10-05 community report, adaptive swaps off at the time; 61c59fa measured 128K only (E300); 341922e is E342; from 10-07 the points are the P arms of E362 / E380 / E382 / E383 (production config, picture encoder on HIP0); 0.1.42+MTP batch is E415 (the iq3s-split-prs arm of community report #1927, no encoder); 0.1.43.1+PRs is the prs arm of community report #2237 (not the production binary); 0.1.45+patches is E504 and 0.2.3+patches E533 (the E415 load and config, no encoder); 0.2.6 / 0.2.7 / 0.2.8 / GDN+wide dequant are the new arms of E587 / E596 / E620 / E623 (parallel 1, no encoder, production json). The last two decode points (84 / 86 against 0.2.7's 81) are run-to-run swing of the synthetic load at pipeline-windows 2 (the same-session 027f control in E620 read 82.8; real-text decode is 79-80 on every version), not a speed-up. 0.2.9 (10-31) has no number on this protocol: its deterministic A/B against 0.2.8 is output-identical and ±0.3% (E631); slot copy (11-02) only acts on two concurrent requests. A dashed segment bridges steps where that metric was not measured. The last two points use other protocols: 0.2.11+kernel batch (11-06) has 4K prompt and decode from the strata bench run standard benchmark (E707, decode at 16K), 32K from the 31K code corpus and 128K at 128.5K (E705, concurrent config); 0211fz (11-13) has 4K / 32K prompt and 32K decode as the median of three bench/benchmark.py cold starts (E799, production json with two slots and the picture encoder configured, no pictures in the load) and 128K from E772. The decode rise from 10-30 to 11-13 matches the measured gains of the steps in between multiplied together (kernel batch +8.5%, lazy slots +4.7%, 0211vx +5.9%, decode fusions +1.3%: about ×1.22). The last two points (11-22, 11-29) come from one run, E958: the same strata-0217i8 binary, production 256k json (pictures on), parallel 1, bench/benchmark.py, median of two runs × two cold starts; the 11-22 point is the arm with 0006's switches off (= 0217 + the rocBLAS table), 11-29 has them on; decode at 32K. The 0211fz → 0217 step itself (11-21) was prompt 1K +3~5% / 8K +1.5% / 32K flat (E897); the small 32K rise on the chart comes mostly from the 11-22 rocBLAS table (E907b). The prompt axis now goes to 3,600. The last point (11-30) is E970: the same strata-0217i8r binary and protocol with 0007 on (off: 4K / 32K / 128K 1,336 / 2,792 / 3,250, within 1% of E958's 11-29 point); decode at 32K, 104 against 107 on 11-29 is run-to-run swing.</span></p></div>
-</section>
-
-<section id="q4speed-sec">
-  <h2><span class="zh">Qwen4-35B-A3B：速度怎么一步步上来的</span><span class="en">Qwen4-35B-A3B: how the speed got here, step by step</span></h2>
-  <div class="legend">
-    <span><i class="dot" style="background:var(--l-stable)"></i><span class="zh">读 prompt，4K</span><span class="en">prompt, 4K</span></span>
-    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">读 prompt，32K</span><span class="en">prompt, 32K</span></span>
-    <span><i class="dot" style="background:var(--l-engine)"></i><span class="zh">读 prompt，128K</span><span class="en">prompt, 128K</span></span>
-    <span><i class="dot" style="background:var(--l-decode)"></i><span class="zh">解码（下图）</span><span class="en">decode (lower panel)</span></span>
-  </div>
-  <div class="panel"><div class="chart" id="q4speed"></div><p class="swipe"><span class="zh">← 图可以左右滑动 →</span><span class="en">← the chart scrolls sideways →</span></p>
-  <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。各点来自不同实验，条件不完全相同：llama.cpp 是 12-04 同一批请求的对照（E1009，MTP 深度 2）；前四个 Strata 点是 12-04 逐级加开关的实验臂（E1001 / E1002 / E1004，UD-IQ4_XS，没测 128K）；"Q4_K down int8"是 12-04 上线的槽（E1009）；"交替读修复"是 12-16 中午的生产（UD-Q4_K_XL，E1110 的对照值，约数）；"Q4_K_S 全 int8"是 E1110；最后一点是 E1130（benchmark.py，和 12-04 那几点同口径；同一版读纯文档是 4,972 / 5,319，所以 32K 这条线最后一段的涨幅比实际 A/B 的 +8% 小）。解码取 4K 之后的值；12-04 到 12-17 之间没有按同一口径测过，虚线和空点表示没测，不表示不变。</span><span class="en">Hover a step for all of its numbers. The points come from different experiments under different conditions: llama.cpp is the 12-04 comparison on the same requests (E1009, MTP depth 2); the first four Strata points are the 12-04 arms that add switches one group at a time (E1001 / E1002 / E1004, UD-IQ4_XS, 128K not measured); "Q4_K down int8" is the slot that went live on 12-04 (E1009); "DP read fix" is production at noon on 12-16 (UD-Q4_K_XL, the reference values of E1110, approximate); "Q4_K_S all int8" is E1110; the last point is E1130 (benchmark.py, the protocol of the 12-04 points; plain document reads on the same build give 4,972 / 5,319, so the last segment of the 32K line shows less than the +8% of the actual A/B). Decode is the value after 4K; it was not measured in this protocol between 12-04 and 12-17, and a dashed line or a gap means not measured, not unchanged.</span></p></div>
 </section>
 
 <section id="modes-sec">
@@ -228,12 +203,6 @@ code{font-family:var(--f-data);font-size:.92em}
   <div class="tl" id="tl"></div>
 </section>
 
-<section id="steps-q4">
-  <h2><span class="zh">Qwen4-35B-A3B：每一步</span><span class="en">Qwen4-35B-A3B: every step</span></h2>
-  <p class="foot"><span class="zh">上面的筛选按钮对这一组同样生效。</span><span class="en">The filter buttons above apply to this list too.</span></p>
-  <div class="tl" id="tl-q4"></div>
-</section>
-
 <section id="closed">
   <h2><span class="zh">已经到底的方向（别再试）</span><span class="en">Closed directions (do not retry)</span></h2>
   <ul class="closed zh">
@@ -263,6 +232,7 @@ code{font-family:var(--f-data);font-size:.92em}
 </div>
 
 <script>
+window.PAGE_TITLE=["Flash-Next 调优时间线 · 2× RX 6900 XT","Flash-Next tuning timeline · 2x RX 6900 XT"];
 const NS="http://www.w3.org/2000/svg";
 function el(t,a,txt){const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
 const fmt=v=>v>=1000?v.toLocaleString('en-US'):String(v);
@@ -579,7 +549,7 @@ function drawFilters(){
 const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
 function drawSteps(){drawStepsOn('tl',S);drawStepsOn('tl-q4',SQ);}
 function drawStepsOn(id,S){
-  const tl=document.getElementById(id);tl.innerHTML='';let day=null;
+  const tl=document.getElementById(id);if(!tl)return;tl.innerHTML='';let day=null;
   S.filter(s=>on.has(s[2])).sort((a,b)=>(a[0]+a[1]).localeCompare(b[0]+b[1])).forEach(([d,t,lane,title,why,res])=>{
     if(d!==day){day=d;const h=document.createElement('div');h.className='day';h.textContent=d;tl.append(h);}
     const [ln,col]=LANES[lane];
@@ -595,11 +565,11 @@ function setLang(l,remember){
   LANG=l==='en'?'en':'zh';
   document.documentElement.setAttribute('data-lang',LANG);
   document.documentElement.lang=LANG==='en'?'en':'zh-CN';
-  document.title=LANG==='en'?'Flash-Next and Qwen4 tuning timeline · 2x RX 6900 XT':'Flash-Next 与 Qwen4 调优时间线 · 2× RX 6900 XT';
+  document.title=LANG==='en'?(window.PAGE_TITLE||['',''])[1]||document.title:(window.PAGE_TITLE||['',''])[0]||document.title;
   document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
   document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
   if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
-  drawSpeed();drawQ4Speed();drawModes();drawWin();drawPipe();drawOne();drawStd();drawFilters();drawSteps();
+  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
 }
 (function(){
   let l=window.PAGE_LANG||new URLSearchParams(location.search).get('lang');
