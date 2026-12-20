@@ -1,0 +1,5 @@
+prompt_tokens,prompt_read,prompt_ms,prompt_tok_s,output_tokens,decode_tok_s,drafts_accepted,drafts_offered,decode_expert_hit
+4096,4083,1449.3,2817,256,121.3,133,176,0.955
+16384,16371,5031.7,3254,256,128.3,137,176,0.975
+32768,32755,9891.4,3311,256,122.9,132,168,0.977
+65536,65523,19539.9,3353,256,121.8,132,163,0.980

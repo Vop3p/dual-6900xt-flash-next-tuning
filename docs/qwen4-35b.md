@@ -15,6 +15,21 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-20): one card
+
+**Result:** the same build on **one** RX 6900 XT (16 GB) reads a prompt at **2,817 / 3,254 / 3,311 / 3,353 tok/s** at 4K / 16K / 32K / 64K and decodes at **121–128 tok/s**. That is 54% of the two-card read at 32K and 72–81% of the two-card decode.
+
+| Q4_K_S, one card | 4K | 16K | 32K | 64K |
+|---|--:|--:|--:|--:|
+| prompt tok/s | 2,817 | 3,254 | 3,311 | 3,353 |
+| decode tok/s | 121 | 128 | 123 | 122 |
+| decode expert-cache hit | 95.5% | 97.5% | 97.7% | 98.0% |
+| two cards, prompt / decode (E1216) | 3,634 / 168 | 5,907 / 162 | 6,135 / 152 | — |
+
+One card holds 6,463 of the 10,240 experts (63%), placed by the same hot-expert profile; the prompt read borrows 3,381 cache slots (5.2 GiB) and refills them after. The read gains from the second card because the data-parallel read splits the prompt between the cards. Decode gains less, because on a layer split one card waits while the other runs its layers; the second card mostly removes the 2–4.5% expert misses.
+
+**Setup:** the current production build (patch 0014 plus two later local commits), the two-card config with these changes: one card, no data-parallel switches, parallel 1, no vision, no conversation cache, 217,088-token context. Same protocol as the cards above (benchmark.py, synthetic prompts, 256 generated tokens), **one run per length** on 12-20 (E1251), 0 stalls. Host: Ryzen 5 5600X, DDR4-3200. Data: [`data/qwen4-35b-single-card-e1251.csv`](../data/qwen4-35b-single-card-e1251.csv).
+
 ## Update (2026-12-19): the two-card read's head and loan, idle park, conversation cache across a restart
 
 **Result:** a 16K prompt now reads at **5,907 tok/s** (was 5,268, **+12%**), 32K at 6,135 (+5.6%) and 128K at 6,280 (+2.9%); 4K is unchanged at 3,634 and decode is the same tier. In daily use a conversation turn that switches or continues starts **80-190 ms sooner** at 27K because the previous conversation is parked while the engine waits, and a conversation read back from the SSD after a restart answers a 32K prompt in **0.8 s instead of 5.5 s**.
