@@ -1,0 +1,1009 @@
+From 41a2bf0e9054a84c885434c3d1446e85c2a25b0a Mon Sep 17 00:00:00 2001
+From: Vop3p <69450118+Vop3p@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:38:07 -0500
+Subject: [PATCH] a2fn (12-20 Flash-Next production): the Qwen4 tree built for
+ Flash-Next, plus SSD read-back pool, loan sizing, QV3 for any K, prompt
+ attention mode 10 (all opt-in)
+
+Since patch 0014 (all opt-in, default paths unchanged):
+- STRATA_SPILL_READ_GAIN / _READ_PAR / _READ_POOL (+ _READ_NOZERO, _READ_AHEAD): read a
+  conversation back from the SSD tier only when that beats re-reading it; per-stage parts
+  read in parallel; read into the park pools' resident memory. Qwen4 128K restart first
+  token ~2.1 s -> 1.15 s.
+- STRATA_LOAN_FIT=1: the K/V staging pool and the DP foreign session are sized for the
+  read's end, not --max-context. Qwen4 first token 16K -3.4%, 32K -3.0%, bitwise.
+- STRATA_FP16_LAZY=1: the FP16 expert path's buffers stay out of the prompt loan.
+- STRATA_PF_HC_REGION_SKEW / _AT / _HOLD: placement experiments and a diagnostic (E1237).
+- STRATA_DENSE_I8_QV3 for any K % 128 (waves x blocks per row): covers Flash-Next's
+  K 2560 / 6144 / 10240 / 640; bitwise to v2.
+- STRATA_PROMPT_ATTN_RDNA2=10: mode 8 with q's low part as one int8 digit on v_dot4.
+  Single kernel -18% at 16K/32K, error 2.4-3.0x the old kernel's (inside the parity
+  test's 4x bound), not bitwise. Built in, not enabled in production.
+
+Flash-Next production since 2026-12-20 runs this tree built with STRATA_GEOMETRY=flash_next
+and -DSTRATA_I8_FOLD=ON, with STRATA_DP_KV_RESET=2, the loan switches, STRATA_HC_QF,
+STRATA_DENSE_I8_SPLITK / _QV3, STRATA_PROMPT_ATTN_RDNA2=8 and STRATA_MTP_PREFILL_WIDE=128:
+prompt 4K / 16K / 32K +6% / +14% / +11% against the 12-02 build on the same day,
+decode the same, NLL lower by 0.22 (from prompt attention mode 1 -> 8).
+---
+ .../include/strata/core/conversation_file.hpp |   4 +
+ .../strata/core/conversation_spill.hpp        |  14 +-
+ engine/include/strata/prefill/prefill.hpp     |   7 +
+ engine/src/core/conversation_file.cpp         | 119 +++++++++++++--
+ engine/src/core/conversation_file_test.cpp    |  47 ++++++
+ engine/src/core/conversation_spill_test.cpp   |  10 ++
+ engine/src/kernels/cuda/qsa_decode_attn.cu    |  46 ++++--
+ engine/src/prefill/dense_i8.cu                |  37 +++--
+ engine/src/prefill/prefill.cpp                | 136 ++++++++++++++++--
+ engine/src/program/generate.cpp               |  86 +++++++++--
+ 10 files changed, 454 insertions(+), 52 deletions(-)
+
+diff --git a/engine/include/strata/core/conversation_file.hpp b/engine/include/strata/core/conversation_file.hpp
+index fd516faf2..5bbbaaad1 100644
+--- a/engine/include/strata/core/conversation_file.hpp
++++ b/engine/include/strata/core/conversation_file.hpp
+@@ -244,6 +244,10 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
+ bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
+                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
+                        SessionStatus* status = nullptr);
++// [claude] E1218: STRATA_SPILL_TRACE=1 - where this thread's last session_file_read spent its time (ms): waiting on
++// the file (read syscalls), copying out of the read block, hashing.  Zero when the trace is off.
++struct SessionReadTiming { double disk_ms = 0, copy_ms = 0, hash_ms = 0, alloc_ms = 0; };   // alloc: sizing the K/V buffers
++SessionReadTiming session_last_read_timing();
+ 
+ // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
+ // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
+diff --git a/engine/include/strata/core/conversation_spill.hpp b/engine/include/strata/core/conversation_spill.hpp
+index e93bd6fc5..1ed3b71d7 100644
+--- a/engine/include/strata/core/conversation_spill.hpp
++++ b/engine/include/strata/core/conversation_spill.hpp
+@@ -163,6 +163,11 @@ struct SpillCost {
+     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
+     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
+     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
++    /// STRATA_SPILL_READ_GAIN: the read side of the same rule.  An entry gives `gain` tokens more than the best start RAM has;
++    /// reading its `bytes` back must cost less than re-reading those tokens (a 30-token request once read a 131K conversation,
++    /// 1.9 s, to use 13 of its tokens).  The image is read whole, so its cost is all of its bytes, not the gain's share.
++    double read_ms(uint64_t bytes) const { return (double) bytes / read_bytes_per_ms; }
++    bool read_worth(int64_t gain, uint64_t bytes) const { return gain > 0 && reread_ms(gain) > kMargin * read_ms(bytes); }
+ };
+ 
+ /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
+@@ -451,11 +456,13 @@ public:
+         std::vector<double> ms(e.parts, 0.0);
+         std::vector<std::string> errs(e.parts);
+         std::vector<char> oks(e.parts, 0);
++        std::vector<SessionReadTiming> split(e.parts);
+         const auto t_all = std::chrono::steady_clock::now();
+         auto read_part = [&](size_t k) {
+             const auto t0 = std::chrono::steady_clock::now();
+             oks[k] = session_file_read(ns_.file_for(serial, k).string(), id, parts[k], got[k], errs[k], k ? stage_limits : limits) ? 1 : 0;
+             ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            split[k] = session_last_read_timing();   // (this thread's: read_part may run on its own thread)
+         };
+         if (rpar && e.parts > 1) {
+             std::vector<std::thread> th;
+@@ -473,9 +480,10 @@ public:
+         if (rtrace) {
+             std::string each;
+             for (size_t k = 0; k < e.parts; ++k) {
+-                char b[96];
+-                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s)%s;", k, got[k] >> 20, ms[k],
+-                              ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, oks[k] ? "" : " FAILED");
++                char b[224];
++                std::snprintf(b, sizeof b, " part %zu: %zu MiB in %.1f ms (%.2f GB/s; disk %.1f, copy %.1f, hash %.1f, alloc %.1f)%s;", k,
++                              got[k] >> 20, ms[k], ms[k] > 0 ? (double) got[k] / ms[k] / 1e6 : 0.0, split[k].disk_ms,
++                              split[k].copy_ms, split[k].hash_ms, split[k].alloc_ms, oks[k] ? "" : " FAILED");
+                 each += b;
+             }
+             std::fprintf(stderr, "strata spilltrace: read serial %llu, %zu parts%s in %.1f ms:%s\n", (unsigned long long) serial,
+diff --git a/engine/include/strata/prefill/prefill.hpp b/engine/include/strata/prefill/prefill.hpp
+index 3fd43dcf7..7848e9bfc 100644
+--- a/engine/include/strata/prefill/prefill.hpp
++++ b/engine/include/strata/prefill/prefill.hpp
+@@ -360,6 +360,13 @@ public:
+     /// carve take them last); run_dp calls `prepare` with the room at the start of every DP read (the session is laid
+     /// out again there: what an earlier read left in it is never used).
+     static void set_dp_room(const core::SessionState* owner, uint64_t bytes);
++    /// [claude] E1231 STRATA_LOAN_FIT=1 (opt-in): the read about to be lent ends at prompt position `end` (0: unknown).
++    /// The K/V staging pool holds one layer's cells [0, end) rounded up to 16384 (loan_fit_cells), not --max-context's
++    /// (1M cells: ~1.1 GiB a card, a 32K read touches 3% of it); bytes_needed and carve read the same value.  A read
++    /// past the layout's cells is refused at the door (run_impl), a multi-prompt read declined (the usual read then).
++    static void set_loan_fit_end(int64_t end);
++    static int64_t loan_fit_cells();   // 0: off, or no read set
++    int64_t layout_fit_cells() const;  // the value the layout in place was carved with (0: full)
+     bool dp_room_ready() const;   // [claude] STRATA_DP_LAZY: this layout holds the room (carve took it)
+     /// [claude] E722: the DP weight staging ring (STRATA_DP_STAGE_W) as a second room after the session's, out of the same
+     /// borrowed cache slots, instead of a cudaMalloc at every DP read.  `dpw_stage_bytes` plans the ring (0: no staging);
+diff --git a/engine/src/core/conversation_file.cpp b/engine/src/core/conversation_file.cpp
+index eef1c34e2..209637e26 100644
+--- a/engine/src/core/conversation_file.cpp
++++ b/engine/src/core/conversation_file.cpp
+@@ -17,6 +17,9 @@
+ #include <random>
+ #include <string>
+ #include <system_error>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ 
+ // [claude] E1057: STRATA_SPILL_TRACE=1 - one stderr line per session file written: where the time went (temp file, payload =
+ // write syscalls + hash/copy, flush, publish).  Read-only timing; the default path is unchanged.
+@@ -24,6 +27,11 @@ static bool spill_trace_on() {
+     static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_TRACE"); return v != nullptr && v[0] == '1'; }();
+     return on;
+ }
++// [claude] E1218: the read side of the trace, per thread (each GPU stage's file may be read on its own thread)
++static thread_local strata::core::SessionReadTiming g_read_timing;
++static double trace_ms_since(std::chrono::steady_clock::time_point t0) {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++}
+ #ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -601,18 +609,48 @@ private:
+     uint64_t total_ = 0;
+ };
+ 
++// [claude] E1220: STRATA_SPILL_READ_AHEAD=1 - a reader thread fills the next 16 MiB block while this thread copies and
++// hashes the current one (two blocks, strictly in file order; the bytes and every check are the same).  E1218: of 840 ms
++// for an 856 MiB part the file took 338, all of it serial with the copy, hash and buffer sizing.
++static bool read_ahead_on() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_READ_AHEAD"); return v != nullptr && v[0] == '1'; }();
++    return on;
++}
+ class FileSource {
+ public:
+-    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
++    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {
++        if (buf_ && read_ahead_on()) {
++            next_ = aligned_block();
++            if (next_) {
++                try { reader_ = std::thread([this] { reader(); }); ahead_ = true; } catch (...) { next_.reset(); }
++            }
++        }
++    }
++    ~FileSource() {
++        if (!ahead_) return;
++        { std::lock_guard<std::mutex> lk(m_); stop_ = true; }
++        cv_.notify_all();
++        reader_.join();
++    }
++    FileSource(const FileSource&) = delete;
++    FileSource& operator=(const FileSource&) = delete;
+     bool ok() const { return buf_ != nullptr; }
+     std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
+     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
+     bool read(void* p, size_t n) {
+         uint8_t* d = static_cast<uint8_t*>(p);
++        const bool tr = spill_trace_on();
+         while (n) {
+-            if (at_ == have_ && !fill()) return false;
++            if (at_ == have_) {
++                const auto t0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++                const bool ok = fill();
++                if (tr) g_read_timing.disk_ms += trace_ms_since(t0);
++                if (!ok) return false;
++            }
+             const size_t c = std::min(n, have_ - at_);
++            const auto t1 = tr && c >= 65536 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+             std::memcpy(d, buf_.get() + at_, c);
++            if (tr && c >= 65536) g_read_timing.copy_ms += trace_ms_since(t1);
+             at_ += c; d += c; n -= c;
+         }
+         return true;
+@@ -620,24 +658,67 @@ public:
+     std::optional<Ticker> progress;
+     uint64_t expected = 0;
+ private:
+-    bool fill() {
+-        at_ = have_ = 0;
+-        while (have_ < kBlock) {
+-            const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
++    // one block from the file into `b`: its length (0 at the end), false on an error (RawFile keeps the message)
++    bool read_block(uint8_t* b, size_t& have) {
++        have = 0;
++        while (have < kBlock) {
++            const long long r = f_.read_some(b + have, kBlock - have);
+             if (r < 0) return false;
+             if (r == 0) break;
+-            have_ += (size_t) r;
+-            if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
++            have += (size_t) r;
++            if (f_.direct() && have % kAlign) break;   // short aligned read: end of file
++        }
++        return true;
++    }
++    // the reader thread: fills `next_` whenever the consumer has handed it back, until the end, an error or stop
++    void reader() {
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lk(m_);
++                cv_.wait(lk, [&] { return stop_ || !next_full_; });
++                if (stop_) return;
++            }
++            size_t have = 0;
++            const bool ok = read_block(next_.get(), have);   // (the consumer never touches next_ or the file meanwhile)
++            {
++                std::lock_guard<std::mutex> lk(m_);
++                next_have_ = have; next_ok_ = ok; next_full_ = true;
++            }
++            cv_.notify_all();
++            if (!ok || have == 0) return;   // nothing after an error or the end
++        }
++    }
++    bool fill() {
++        at_ = have_ = 0;
++        if (ahead_) {
++            std::unique_lock<std::mutex> lk(m_);
++            cv_.wait(lk, [&] { return next_full_; });
++            // the reader has stopped after an error or the end: that state stays, so a later call answers the same at once
++            // (as the direct read does) instead of waiting for a block that never comes; f_'s error is safe to read
++            if (!next_ok_ || next_have_ == 0) return false;
++            std::swap(buf_, next_);
++            have_ = next_have_;
++            next_full_ = false;
++            lk.unlock();
++            cv_.notify_all();   // the reader fills the block just handed back
++        } else if (!read_block(buf_.get(), have_)) {
++            return false;
+         }
+         const uint64_t before = total_;
+         total_ += have_;
+         if (progress && total_ > before) (*progress)(total_, expected);
+         return have_ > 0;
+     }
+-    Aligned buf_;
++    Aligned buf_, next_;
+     RawFile& f_;
+     size_t at_ = 0, have_ = 0;
+     uint64_t total_ = 0;
++    bool ahead_ = false;
++    std::thread reader_;
++    std::mutex m_;
++    std::condition_variable cv_;
++    bool stop_ = false, next_full_ = false, next_ok_ = true;
++    size_t next_have_ = 0;
+ };
+ 
+ // ---- serialization: the same walk counts (f == nullptr) and writes
+@@ -735,7 +816,13 @@ struct In {
+     bool raw(void* p, size_t c) {
+         if (c > left) return fail("payload ends early");
+         if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
+-        hash.update(p, c);
++        if (c >= 65536 && spill_trace_on()) {
++            const auto t0 = std::chrono::steady_clock::now();
++            hash.update(p, c);
++            g_read_timing.hash_ms += trace_ms_since(t0);
++        } else {
++            hash.update(p, c);
++        }
+         left -= c;
+         return true;
+     }
+@@ -761,7 +848,14 @@ struct In {
+         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
+         if (!count(n, 1, limit)) return false;
+         b = {};
+-        b.resize((size_t) n);
++        // [claude] E1219: STRATA_SPILL_READ_NOZERO=1 - the buffer is not zero-filled first: every byte is read into it below, and
++        // a read that fails discards the whole parsed image (session_file_read leaves `image` unchanged)
++        static const bool nozero = [] { const char* v = std::getenv("STRATA_SPILL_READ_NOZERO"); return v != nullptr && v[0] == '1'; }();
++        const bool tr = spill_trace_on();
++        const auto t0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        if (nozero) b.resize_for_overwrite((size_t) n);
++        else b.resize((size_t) n);
++        if (tr) g_read_timing.alloc_ms += trace_ms_since(t0);
+         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
+     }
+ };
+@@ -1330,6 +1424,7 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
+                        size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus* status) {
+     SessionStatus st;
+     bool ok = false;
++    g_read_timing = {};
+     try {
+         ok = read_impl(path, id, image, bytes, error, limits, st);
+     } catch (const std::bad_alloc&) {
+@@ -1341,4 +1436,6 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
+     return ok;
+ }
+ 
++SessionReadTiming session_last_read_timing() { return g_read_timing; }
++
+ } // namespace strata::core
+diff --git a/engine/src/core/conversation_file_test.cpp b/engine/src/core/conversation_file_test.cpp
+index f6ec4776a..fc0b24fc9 100644
+--- a/engine/src/core/conversation_file_test.cpp
++++ b/engine/src/core/conversation_file_test.cpp
+@@ -151,6 +151,30 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
+ } // namespace
+ 
+ int main() {
++    // [claude] E1220 bench (off unless STRATA_SESSION_BENCH_MIB is set): write one session of that many MiB in
++    // $STRATA_SESSION_BENCH_DIR and time reading it back 5 times (O_DIRECT where the filesystem takes it: no page cache)
++    if (const char* mib = std::getenv("STRATA_SESSION_BENCH_MIB")) {
++        const char* bd = std::getenv("STRATA_SESSION_BENCH_DIR");
++        const fs::path p = fs::path(bd ? bd : ".") / "bench-session.bin";
++        const SessionFileIdentity bid{1, 2};
++        SavedConversation big = sample();
++        big.kv[0].v = pattern((size_t) std::atoll(mib) << 20, 77);
++        size_t w = 0;
++        std::string err;
++        if (!fs::exists(p) && !session_file_write(p.string(), big, bid, w, err)) { std::fprintf(stderr, "bench write: %s\n", err.c_str()); return 1; }
++        big = {};
++        for (int i = 0; i < 5; ++i) {
++            SavedConversation back;
++            size_t r = 0;
++            const auto t0 = std::chrono::steady_clock::now();
++            const bool ok = session_file_read(p.string(), bid, back, r, err);
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            const auto t = session_last_read_timing();
++            std::printf("bench read %d: %s %zu MiB in %.1f ms (%.2f GB/s; disk %.1f copy %.1f hash %.1f alloc %.1f)\n", i, ok ? "ok" : err.c_str(),
++                        r >> 20, ms, ms > 0 ? r / ms / 1e6 : 0.0, t.disk_ms, t.copy_ms, t.hash_ms, t.alloc_ms);
++        }
++        return 0;
++    }
+     const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
+         std::chrono::steady_clock::now().time_since_epoch().count()));
+     fs::create_directories(dir);
+@@ -190,6 +214,29 @@ int main() {
+         check(read == written, "read reports the file size");
+         check(same(original, back), "round trip is identical");
+     }
++    // [claude] E1220: a file of seven 16 MiB blocks reads back the same, and one cut in the middle fails (never hangs),
++    // whichever reader runs (STRATA_SPILL_READ_AHEAD / STRATA_SPILL_READ_NOZERO are read from the environment)
++    {
++        SavedConversation big = original;
++        big.kv[0].v = pattern((100u << 20) + 3, 77);
++        const fs::path bp = dir / "big.bin";
++        size_t bw = 0, br = 0;
++        check(session_file_write(bp.string(), big, id, bw, error), "big: write");
++        SavedConversation back;
++        check(session_file_read(bp.string(), id, back, br, error) && br == bw && same(big, back), "big: seven blocks read back the same");
++        std::vector<char> d = slurp(bp);
++        d.resize(d.size() / 2);
++        const fs::path cut = dir / "big-cut.bin";
++        spit(cut, d);
++        check(rejects(cut, id), "big: a file cut in half is refused");
++        for (size_t at : {size_t(40u << 20), d.size() - 100}) {   // a flipped byte in a later block: the payload hash catches it
++            std::vector<char> e = slurp(bp);
++            e[at] ^= 0x5a;
++            const fs::path bad = dir / "big-bad.bin";
++            spit(bad, e);
++            check(rejects(bad, id), "big: a flipped byte in a later block is refused");
++        }
++    }
+     // writing twice produces the same bytes (deterministic format)
+     {
+         const fs::path again = dir / "again.bin";
+diff --git a/engine/src/core/conversation_spill_test.cpp b/engine/src/core/conversation_spill_test.cpp
+index 2eda3fa99..41266db6c 100644
+--- a/engine/src/core/conversation_spill_test.cpp
++++ b/engine/src/core/conversation_spill_test.cpp
+@@ -244,6 +244,16 @@ int main() {
+         for (int i = 0; i < 40; ++i) { slow.saw_prompt(2000, 2000.0); slow.saw_write(264000000, 130.0); slow.saw_read(264000000, 250.0); }
+         check(slow.worth(2000, 264000000), "on a slower card a 2K conversation is worth the disk");
+         check(!c.worth(0, 1) && !slow.worth(0, 1), "an empty conversation never is");
++        // STRATA_SPILL_READ_GAIN: the read side, with this machine's E1216 speeds (6,000 prompt tokens per ms read at 6 tokens
++        // per ms; a 131K image of 1,808 MiB read back in 1,785 ms, a 4K one of 243 MiB in 258 ms)
++        SpillCost r;
++        for (int i = 0; i < 40; ++i) { r.saw_prompt(32768, 5461.0); r.saw_read(1895825408ull, 1785.0); }
++        check(r.read_ms(1895825408ull) > 1784.0 && r.read_ms(1895825408ull) < 1786.0, "the read time converges to the measured one");
++        check(!r.read_worth(13, 1895825408ull), "13 more tokens are not worth reading a 131K image (2 ms against 1.8 s)");
++        check(!r.read_worth(4000, 1895825408ull), "4K more are not either (670 ms against 1.25 x 1.8 s)");
++        check(r.read_worth(131067, 1895825408ull), "the whole 131K is (21.8 s against 1.8 s)");
++        check(r.read_worth(4091, 254803968ull), "a 4K image for its 4K is (680 ms against 1.25 x 240 ms)");
++        check(!r.read_worth(0, 1) && !r.read_worth(-5, 1), "no gain never is");
+     }
+     {   // 2c: the background writer
+         using namespace std::chrono_literals;
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index 68044c7cb..2d9faef71 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -1778,10 +1778,20 @@ __device__ __forceinline__ int r2_idot(uint32_t a, uint32_t b, int c) {
+     return c;
+ #endif
+ }
++// [claude] E1248 (mode 10): v_dot4_i32_i8 on four signed int8 pairs (q's int8 low digit x the raw K codes)
++__device__ __forceinline__ int r2_idot4(uint32_t a, uint32_t b, int c) {
++#if STRATA_PA_RDNA2
++    return __builtin_amdgcn_sdot4((int) a, (int) b, c, false);
++#else
++    __builtin_trap();
++    return c;
++#endif
++}
+ // q [n_q][n_head][256] f32 -> int16 (same layout), per (query, head) times 2^(15 - e), max|q| < 2^e (E1156)
+ // E1167: with q16lo, also the rounding remainder times 2^15 (|lo| <= 2^14): q = (hi + lo 2^-15) 2^(e - 15) to ~2^-30
+ __global__ void __launch_bounds__(256) q_to_i16_rdna2_kernel(const float* __restrict__ q, int16_t* __restrict__ q16,
+-                                                             int n_kv_heads, int16_t* __restrict__ q16lo = nullptr) {
++                                                             int n_kv_heads, int16_t* __restrict__ q16lo = nullptr,
++                                                             bool lo8 = false) {   // [claude] E1248: lo as int8 x 2^7 (mode 10)
+     __shared__ float wmax[G][8];
+     const size_t off = ((size_t) blockIdx.x * n_kv_heads + blockIdx.y) * G * HD;
+     q += off;
+@@ -1806,7 +1816,10 @@ __global__ void __launch_bounds__(256) q_to_i16_rdna2_kernel(const float* __rest
+         const float x = v[i] * ldexpf(1.0f, 15 - e);
+         const int hi = r2_qi16(x);
+         q16[i * HD + t] = (int16_t) hi;
+-        if (q16lo != nullptr) q16lo[i * HD + t] = (int16_t) __float2int_rn((x - (float) hi) * 32768.0f);   // x - hi exact (Sterbenz)
++        if (q16lo != nullptr && lo8)   // [claude] E1248: |x - hi| <= 1/2 (or the clamp's excess): one int8 digit of 2^-7
++            reinterpret_cast<int8_t*>(q16lo - off)[off + i * HD + t] =   // byte layout: element index = byte index
++                (int8_t) min(max(__float2int_rn((x - (float) hi) * 128.0f), -127), 127);
++        else if (q16lo != nullptr) q16lo[i * HD + t] = (int16_t) __float2int_rn((x - (float) hi) * 32768.0f);   // x - hi exact (Sterbenz)
+     }
+ }
+ 
+@@ -1837,7 +1850,9 @@ __global__ void __launch_bounds__(256) q_to_f16_rdna2_kernel(const float* __rest
+ // subnormal weights; the sum carries the same factor); 2 = v exact codes, the V scale folded into p in FP32 and rounded
+ // once (p x scale x 2^10), the sum in FP32; E1165 PV 3 = PV 2 with p x scale split into an FP16 high and low part, a
+ // second dot2 for the low part (p's rounding nearly gone: the measure of what p's FP16 rounding costs)
+-template <bool QI16 = false, int PV = 0, bool QLO = false>   // E1167 QLO: q's int16 low part, a second sdot2 set
++// [claude] E1248 LO8 (mode 10): QLO's low part as one int8 digit of 2^-7 (q to ~2^-23 of its head's max, PA_DOT4's
++// precision), summed by v_dot4_i32_i8 straight on the raw K codes: 2 dot4 per 8 dims instead of 4 sdot2
++template <bool QI16 = false, int PV = 0, bool QLO = false, bool LO8 = false>   // E1167 QLO: q's int16 low part, a second sdot2 set
+ // E1156: QI16 held to 5 waves per SIMD (<= 204 VGPRs); mode 3 (QI16 false) keeps no such bound
+ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ? 5 : 1))) prompt_attn_rdna2_kernel(const float* __restrict__ q,
+                                                                 const uint32_t* __restrict__ q16, QsaAttnPools p,
+@@ -1858,6 +1873,8 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
+     q16 += qoff / 2;
+     // E1167: the low parts follow all the high parts in the same buffer (n_q = gridDim.x)
+     const uint32_t* q16lo = q16 - qoff / 2 + ((size_t) gridDim.x * n_kv_heads * G * HD) / 2 + qoff / 2;
++    // [claude] E1248: LO8's low digits, one byte per element, at the same element offsets
++    const int8_t* q8lo = reinterpret_cast<const int8_t*>(q16 - qoff / 2 + ((size_t) gridDim.x * n_kv_heads * G * HD) / 2) + qoff;
+     attn += qoff;
+     ids += (size_t) qi * cap;
+     const int n = steps[(size_t) qi * kStepCount + kStepWidth];
+@@ -1987,7 +2004,13 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
+                         a = r2_idot(qv.z, k2, a);
+                         a = r2_idot(qv.w, k3, a);
+                         ip[h] = a;
+-                        if constexpr (QLO) {
++                        if constexpr (QLO && LO8) {   // [claude] E1248: raw signed K codes x int8 low digits
++                            const uint2 ql = *reinterpret_cast<const uint2*>(q8lo + h * HD + d0);
++                            int b = il[h];
++                            b = r2_idot4(ql.x, kw.x, b);
++                            b = r2_idot4(ql.y, kw.y, b);
++                            il[h] = b;
++                        } else if constexpr (QLO) {
+                             const uint4 ql = *reinterpret_cast<const uint4*>(q16lo + h * (HD / 2) + d0 / 2);
+                             int b = il[h];
+                             b = r2_idot(ql.x, k0, b);
+@@ -2002,7 +2025,7 @@ __global__ void __launch_bounds__(RCH) __attribute__((amdgpu_waves_per_eu(QI16 ?
+                 const float ksi = __half2float(__ushort_as_half((unsigned short) (sbi & 0xffffu)));
+ #pragma unroll
+                 for (int h = 0; h < G; ++h) {
+-                    if constexpr (QLO) sc[h] = fmaf(fmaf((float) il[h], 1.0f / 32768.0f, (float) ip[h]), ksi, sc[h]);
++                    if constexpr (QLO) sc[h] = fmaf(fmaf((float) il[h], LO8 ? 1.0f / 128.0f : 1.0f / 32768.0f, (float) ip[h]), ksi, sc[h]);
+                     else sc[h] = fmaf((float) ip[h], ksi, sc[h]);
+                 }
+             } else {
+@@ -2213,9 +2236,9 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
+                            size_t q16_bytes) {
+ #if defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
+     static const int mode = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); return v == nullptr ? 0 : std::atoi(v); }();
+-    if ((mode < 1 || mode > 9) || n_q <= 0 || !pre75_attn()) {
++    if ((mode < 1 || mode > 10) || n_q <= 0 || !pre75_attn()) {
+         static bool said0 = false;   // S6-A: the dot4 switch is nested in this one
+-        if (!said0 && pa_dot4::g_force < 0 && pa_dot4::env_on() && (mode < 1 || mode > 9)) {
++        if (!said0 && pa_dot4::g_force < 0 && pa_dot4::env_on() && (mode < 1 || mode > 10)) {
+             said0 = true;
+             std::fprintf(stderr, "strata prefill: STRATA_PA_DOT4=1 ignored: it replaces STRATA_PROMPT_ATTN_RDNA2=1's kernel, which is off\n");
+         }
+@@ -2255,14 +2278,17 @@ bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int3
+         if (mode >= 5 && !said4) std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=%d: mode 4 plus E1157 (5 = p x 2^14 before FP16, 6 = V scale folded into p, exact V codes; E1165 7 = 6 with p x scale as FP16 high + low parts; E1167 8 = 7 with q as two int16 parts, 9 = 6 with q as two int16 parts)\n", mode);
+         if (mode >= 4 && !said4) { said4 = true; std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=4: mode 3's kernel with q as int16 per (query, head) and q.k on v_dot2_i32_i16 (E1156; FP16-rounded p and v, not bitwise)\n"); }
+         if (mode >= 4) {
+-            const bool qlo = mode >= 8;   // E1167
++            const bool qlo = mode >= 8;   // E1167 (E1248: 10 too, as int8)
+             pa_w32::q_to_i16_rdna2_kernel<<<grid3, 256, 0, (cudaStream_t) stream>>>(
+-                q, (int16_t*) buf, (int) s.n_head_kv, qlo ? (int16_t*) buf + (size_t) n_q * s.n_head * HD : nullptr);
++                q, (int16_t*) buf, (int) s.n_head_kv, qlo ? (int16_t*) buf + (size_t) n_q * s.n_head * HD : nullptr, mode == 10);
+             auto* kern = mode == 5 ? pa_w32::prompt_attn_rdna2_kernel<true, 1>
+                        : mode == 6 ? pa_w32::prompt_attn_rdna2_kernel<true, 2>
+                        : mode == 7 ? pa_w32::prompt_attn_rdna2_kernel<true, 3>
+                        : mode == 8 ? pa_w32::prompt_attn_rdna2_kernel<true, 3, true>
+-                       : mode == 9 ? pa_w32::prompt_attn_rdna2_kernel<true, 2, true> : pa_w32::prompt_attn_rdna2_kernel<true, 0>;
++                       : mode == 9 ? pa_w32::prompt_attn_rdna2_kernel<true, 2, true>
++                       : mode == 10 ? pa_w32::prompt_attn_rdna2_kernel<true, 3, true, true> : pa_w32::prompt_attn_rdna2_kernel<true, 0>;
++            static bool said10 = false;   // [claude] E1248
++            if (mode == 10 && !said10) { said10 = true; std::fprintf(stderr, "strata prefill: STRATA_PROMPT_ATTN_RDNA2=10: mode 8 with q's low part as one int8 digit on v_dot4_i32_i8 (E1248; q to ~2^-23, not bitwise)\n"); }
+             kern<<<grid3, pa_w32::RCH, 0, (cudaStream_t) stream>>>(
+                 q, (const uint32_t*) buf, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                 1.4426950408889634f / sqrtf((float) HD), attn, (int) cap);
+diff --git a/engine/src/prefill/dense_i8.cu b/engine/src/prefill/dense_i8.cu
+index d22159d44..9488fc6f7 100644
+--- a/engine/src/prefill/dense_i8.cu
++++ b/engine/src/prefill/dense_i8.cu
+@@ -493,10 +493,11 @@ __global__ __launch_bounds__(256) void quant_rows_v2(const __half* src, int64_t
+ // per row: wave w rotates blocks w*PW .. w*PW+PW-1 with the same rot_block and keeps them in registers, so the row is read
+ // once instead of twice (v2 re-reads it after the max).  The max is taken over the same values (max is order-free), the
+ // scale and pack4 are v2's expressions: the same bytes and scales as v2.  K = 1024 * PW.
+-template <int HB, int PW>
+-__global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
++// [claude] E1242: NW waves per row (block NW * 32 threads), K = NW * PW * HB; NW = 8 is E1176's kernel unchanged.
++template <int HB, int PW, int NW = 8>
++__global__ __launch_bounds__(NW * 32) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
+     constexpr int E = HB / 32;
+-    __shared__ float red[8];
++    __shared__ float red[NW];
+     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+     const int64_t r = blockIdx.x;
+     if (r >= rows) return;   // the whole block
+@@ -514,7 +515,7 @@ __global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t
+     __syncthreads();
+     m = red[0];
+ #pragma unroll
+-    for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
++    for (int i = 1; i < NW; ++i) m = fmaxf(m, red[i]);
+     const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+     if (threadIdx.x == 0) scale[r] = m / 127.0f;
+     int8_t* d = dst + r * ldd;
+@@ -832,21 +833,39 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+         const int64_t m = std::min(R, T - t0);
+         hipEvent_t t_top = tim.mark();
+         const bool x_side = !pre && side_run((const __half*) (X + t0 * K), m);
+-        const int pw3 = v2 && hb == 128 && !clip && dense_i8_qv3() && K % 1024 == 0 ? (int) (K / 1024) : 0;
++        // [claude] E1242: (waves, blocks per wave) for any K % 128 == 0 - 8 waves where K % 1024 == 0 (E1176's shapes, plus
++        // PW 6 / 10), else 4 waves (K 2560 = 4 x 5 blocks), else one wave for a short row (K 640 = 5 blocks); 0: v2
++        int nw3 = 0, pw3 = 0;
++        if (v2 && hb == 128 && !clip && dense_i8_qv3() && K % 128 == 0) {
++            const int nb = (int) (K / 128);
++            auto ok8 = [](int p) { return p == 1 || p == 2 || p == 4 || p == 6 || p == 8 || p == 10 || p == 12; };
++            if (nb % 8 == 0 && ok8(nb / 8)) { nw3 = 8; pw3 = nb / 8; }
++            else if (nb % 4 == 0 && (nb / 4 == 3 || nb / 4 == 5 || nb / 4 == 7)) { nw3 = 4; pw3 = nb / 4; }
++            else if (nb == 3 || nb == 5 || nb == 6 || nb == 7) { nw3 = 1; pw3 = nb; }
++        }
+         if (pre) {   // E1178: rotated and quantized by the caller (quant_rows_v2's bytes); X is not read
+             static std::atomic<bool> said_pre{false};
+             if (!said_pre.exchange(true))
+                 std::fprintf(stderr, "prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by the caller "
+                                      "(first T=%lld N=%lld K=%lld)\n", (long long) T, (long long) N, (long long) K);
+-        } else if (pw3 == 1 || pw3 == 2 || pw3 == 4 || pw3 == 8 || pw3 == 12) {
++        } else if (nw3 > 0) {
+             static std::atomic<bool> said_v3{false};
+             if (!said_v3.exchange(true))
+                 std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3=1: the activations' rotated quantization runs a block per row "
+                                      "and reads it once (first K=%lld)\n", (long long) K);
+             const __half* xs = (const __half*) (X + t0 * K);
+-            const auto k3 = pw3 == 1 ? quant_rows_v3<128, 1> : pw3 == 2 ? quant_rows_v3<128, 2> : pw3 == 4 ? quant_rows_v3<128, 4>
+-                          : pw3 == 8 ? quant_rows_v3<128, 8> : quant_rows_v3<128, 12>;
+-            hipLaunchKernelGGL(k3, dim3((unsigned) m), dim3(256), 0, st, xs, K, buf.xq, K, buf.sx, (int) m);
++            static std::atomic<int> said_k3{0};   // [claude] E1242: each new (waves, blocks) shape once
++            if (said_k3.fetch_add(1) < 6)
++                std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV3: K=%lld as %d wave(s) x %d block(s) of 128\n", (long long) K, nw3, pw3);
++            using K3 = void (*)(const __half*, int64_t, int8_t*, int64_t, float*, int);
++            K3 k3 = nullptr;
++            if (nw3 == 8) k3 = pw3 == 1 ? quant_rows_v3<128, 1> : pw3 == 2 ? quant_rows_v3<128, 2> : pw3 == 4 ? quant_rows_v3<128, 4>
++                             : pw3 == 6 ? quant_rows_v3<128, 6> : pw3 == 8 ? quant_rows_v3<128, 8> : pw3 == 10 ? quant_rows_v3<128, 10>
++                             : quant_rows_v3<128, 12>;
++            else if (nw3 == 4) k3 = pw3 == 3 ? quant_rows_v3<128, 3, 4> : pw3 == 5 ? quant_rows_v3<128, 5, 4> : quant_rows_v3<128, 7, 4>;
++            else k3 = pw3 == 3 ? quant_rows_v3<128, 3, 1> : pw3 == 5 ? quant_rows_v3<128, 5, 1> : pw3 == 6 ? quant_rows_v3<128, 6, 1>
++                    : quant_rows_v3<128, 7, 1>;
++            hipLaunchKernelGGL(k3, dim3((unsigned) m), dim3((unsigned) (nw3 * 32)), 0, st, xs, K, buf.xq, K, buf.sx, (int) m);
+             // STRATA_DENSE_I8_QV3_CHECK=N: the first N slices also through v2 into a side buffer, compared byte for byte on the card
+             static std::atomic<int> v3_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_QV3_CHECK"); return e ? std::atoi(e) : 0; }()};
+             if (v3_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * K + m * 4 + 64, st)) {
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 3a4db63a4..95ad51689 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -1089,7 +1089,7 @@ inline bool cvec_fuse() {
+ // gate_attn reads after the attention.
+ inline int pa_q16_needed() {   // halves of T x kQW to keep: 0, 1, or 2 (E1167)
+ #if defined(STRATA_USE_HIP)
+-    static const int v = [] { const char* e = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); const int m = e ? std::atoi(e) : 0; return m >= 2 && m <= 9 ? (m >= 8 ? 2 : 1) : 0; }();   // E1167: 8 / 9 add q's int16 low parts
++    static const int v = [] { const char* e = std::getenv("STRATA_PROMPT_ATTN_RDNA2"); const int m = e ? std::atoi(e) : 0; return m >= 2 && m <= 10 ? (m >= 8 ? 2 : 1) : 0; }();   // E1167: 8 / 9 add q's int16 low parts ([claude] E1248: 10 its int8 ones)
+     return v;
+ #else
+     return false;
+@@ -1646,6 +1646,8 @@ struct Prefill::Impl {
+           *shared = nullptr, *sg = nullptr;
+     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
+     uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
++    void* fp16_lazy_buf = nullptr;        // [claude] E1236 STRATA_FP16_LAZY: Xs + Hh of its own (T_max rows), only once a layer needs them
++    int64_t fp16_lazy_rows = 0;
+     float* Xr = nullptr;   // APR: Hadamard-rotated copy of `mixed` for the MMQ path
+     // step 2b (MMQ): the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
+     // row map, the group bounds, the group buffers of gathered experts
+@@ -1767,6 +1769,8 @@ struct Prefill::Impl {
+     PrefillStats* stats = nullptr;
+     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
+     strata::kernels::KvHostPools stage;
++    int64_t stage_cells = INT64_MAX;     // [claude] E1231: the cells `stage` holds (INT64_MAX: no staging pool)
++    int64_t fit_cells = 0;               // [claude] E1231: loan_fit_cells() when the layout was carved
+     int32_t* ident_table = nullptr;
+     cudaStream_t kv_copy = nullptr;
+     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
+@@ -1822,15 +1826,33 @@ namespace {
+ // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
+ // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
+ bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
++// [claude] E1231 STRATA_LOAN_FIT=1: the read's end (Prefill::set_loan_fit_end), read by take_stage through loan_fit_cells
++int64_t g_loan_fit_end = 0;
++bool loan_fit_on() {
++    static const bool v = [] {
++        const char* e = std::getenv("STRATA_LOAN_FIT");
++        const bool on = e != nullptr && e[0] == '1';
++        if (on) std::fprintf(stderr, "strata prefill: STRATA_LOAN_FIT=1: the K/V staging pool (and the DP foreign session) "
++                                     "are sized for the read's end, not --max-context\n");
++        return on;
++    }();
++    return v;
++}
+ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
+-                strata::kernels::KvHostPools& st, bool& ok) {
++                strata::kernels::KvHostPools& st, bool& ok, int64_t* cells_out = nullptr) {
+     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+     if (q0.kv_mode != 1) return;
+     if (stage_own() && o_borrowed.count_only) return;
+     Alloc own;
+     own.owned = o_borrowed.owned;
+     Alloc& o = stage_own() ? own : o_borrowed;
+-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
++    // [claude] E1231: the pages [0, fit) of the identity layout only (page i -> slot i: a read up to its end touches no
++    // page past it).  STRATA_KV_STAGE_OWN keeps its full pool (its own allocation, not in the loan).
++    int64_t pages = q0.n_pages;
++    if (const int64_t fit = stage_own() ? 0 : Prefill::loan_fit_cells(); fit > 0)
++        pages = std::min<int64_t>(pages, (fit + s.page_size - 1) / s.page_size);
++    if (cells_out != nullptr) *cells_out = pages * s.page_size;
++    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
+     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
+         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
+         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+@@ -1923,6 +1945,7 @@ void Prefill::release() {
+     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
+     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
++    if (impl_->fp16_lazy_buf) { cudaFree(impl_->fp16_lazy_buf); impl_->fp16_lazy_buf = nullptr; impl_->fp16_lazy_rows = 0; }
+     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
+     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
+     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+@@ -2258,7 +2281,24 @@ const MmqPlan& mmq_plan() {
+     return plan;
+ }
+ // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
+-bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
++// [claude] E1236 STRATA_FP16_LAZY=1 (opt-in): a build without MMQ (STRATA_PF_OWN_ONLY) whose layers all take the int8 expert groups
++// never touches the FP16 expert path's Xs / Hh, yet the loan carries them for a whole chunk (16384 tokens: 640 MiB a card).  Then
++// they are left out of the loan and a layer that does take the FP16 path gets its own pair at that point (cudaMalloc, T_max rows;
++// a failed one ends the read with an error).  The same kernels on the same values: the bits do not change.
++bool fp16_lazy() {
++#if defined(STRATA_PF_OWN_ONLY)
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_FP16_LAZY");
++        const bool r = v != nullptr && v[0] == '1';
++        if (r) std::fprintf(stderr, "strata prefill: STRATA_FP16_LAZY=1: the FP16 expert path's buffers are not in the loan (allocated if a layer needs them)\n");
++        return r;
++    }();
++    return on;
++#else
++    return false;
++#endif
++}
++bool fp16_bufs(const MmqPlan& mp) { return (mp.fallback || pf_wmma()) && !fp16_lazy(); }
+ // OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
+ // has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
+ // which carve and bytes_needed then take on their own.
+@@ -2321,7 +2361,31 @@ bool pf_hc_region() {
+     static const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
+     return on && !gr_unfused();
+ }
+-uint64_t hc_set_bytes(size_t T, bool f16_io) {
++// E1237 (opt-in, with STRATA_PF_HC_REGION): where in the region the hyper-connection read's set starts.
++// STRATA_PF_HC_REGION_SKEW=<KiB>: that many KiB past the region's start (the region grows by as much when the set is its
++// largest user); STRATA_PF_HC_REGION_AT=end: at the region's end (256-byte aligned).  Same kernels, same values: only the
++// set's addresses move (E1236: at the region's start its two kernels ran 12 - 15 % slower).
++uint64_t pf_hc_region_skew() {
++    static const uint64_t v = [] {
++        const char* e = std::getenv("STRATA_PF_HC_REGION_SKEW");
++        const uint64_t b = e ? (uint64_t) std::max(0ll, std::atoll(e)) * 1024ull : 0;
++        return (b + 255) & ~255ull;
++    }();
++    return v;
++}
++bool pf_hc_region_at_end() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_REGION_AT"); return e != nullptr && std::strcmp(e, "end") == 0; }();
++    return v;
++}
++uint64_t hc_set_bytes_raw(size_t T, bool f16_io);
++// E1237 (diagnostic, with STRATA_PF_HC_REGION): STRATA_PF_HC_REGION_HOLD=1 keeps an unused hold of the set's bytes where the
++// set sat outside the region, so the buffers taken after it (inj, mixed, ...) keep their addresses; it saves nothing.
++bool pf_hc_region_hold() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_REGION_HOLD"); return e != nullptr && std::atoi(e) != 0; }();
++    return v;
++}
++uint64_t hc_set_bytes(size_t T, bool f16_io) { return hc_set_bytes_raw(T, f16_io) + (pf_hc_region_at_end() ? 0 : pf_hc_region_skew()); }
++uint64_t hc_set_bytes_raw(size_t T, bool f16_io) {
+     Alloc a; a.count_only = true; bool ok = true;
+     a.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
+     a.take<float>(T * D, ok);
+@@ -2822,6 +2886,8 @@ bool Prefill::carve(size_t T, void* alloc) {
+     if (!hcr) {
+         m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
+         m.gated = o.take<float>(T * D, ok);
++    } else if (pf_hc_region_hold()) {
++        o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); o.take<float>(T * LR, ok); o.take<uint16_t>(T * LR, ok); o.take<float>(T * D, ok);
+     }
+     m.inj = o.take<float>(T * HC, ok);
+     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
+@@ -2829,6 +2895,7 @@ bool Prefill::carve(size_t T, void* alloc) {
+     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
+     m.bo = m.emb;
+     if (!hcr && bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
++    if (hcr && pf_hc_region_hold() && bf16x2_hc(m.f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
+     if (bf16x2(m.f16_io)) m.mixed_bf_lo = o.take<uint16_t>(T * N, ok);
+     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
+     strata::kernels::QsaShapes s = core::qsa_shapes(g);
+@@ -2869,8 +2936,10 @@ bool Prefill::carve(size_t T, void* alloc) {
+         const MmqPlan& mp = mmq_plan();
+         const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
+         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
++        if (m.Xs == nullptr && m.fp16_lazy_buf != nullptr) m.Xs = (uint16_t*) m.fp16_lazy_buf;   // [claude] E1236: the pair of its own stays
+         m.GU = c.take<float>(mb.gu, ok);
+         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
++        if (m.Hh == nullptr && m.fp16_lazy_buf != nullptr) m.Hh = (uint16_t*) m.fp16_lazy_buf + (size_t) m.fp16_lazy_rows * K * N;
+         m.Dm = c.take<float>(T * K * N, ok);
+         m.sgate = c.take<float>(T * kFF, ok); m.sup = c.take<float>(T * kFF, ok); m.sh_h = c.take<uint16_t>(T * kFF, ok);
+         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+@@ -2887,7 +2956,15 @@ bool Prefill::carve(size_t T, void* alloc) {
+         }
+         if (hcr) {   // STRATA_PF_HC_REGION: the hyper-connection read's set, from the region's start like the others
+             Alloc h;
+-            h.base = base; h.cap = region; h.owned = &m.owned;
++            const uint64_t hb = hc_set_bytes_raw(T, m.f16_io);
++            const uint64_t off = pf_hc_region_at_end() ? ((region - hb) & ~255ull) : pf_hc_region_skew();
++            h.base = base + off; h.cap = region - off; h.owned = &m.owned;
++            static bool said = false;
++            if (!said && (off != 0 || pf_hc_region_at_end())) {
++                said = true;
++                std::fprintf(stderr, "strata prefill: STRATA_PF_HC_REGION placement: the hyper-connection read's set at region offset %llu KiB of %llu MiB (%s)\n",
++                             (unsigned long long) (off >> 10), (unsigned long long) (region >> 20), pf_hc_region_at_end() ? "at the end" : "skew");
++            }
+             m.xn16 = h.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = h.take<float>(T * LR, ok);
+             m.lo16 = h.take<uint16_t>(T * LR, ok); m.gated = h.take<float>(T * D, ok);
+             if (bf16x2_hc(m.f16_io)) { m.xn16_lo = h.take<uint16_t>(T * D, ok); m.lo16_lo = h.take<uint16_t>(T * LR, ok); }
+@@ -2961,7 +3038,9 @@ bool Prefill::carve(size_t T, void* alloc) {
+     }
+     m.ple_emb = o.take<float>(T * N, ok);
+     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
+-    take_stage(o, ss, s, m.stage, ok);
++    m.stage_cells = INT64_MAX;
++    m.fit_cells = loan_fit_cells();
++    take_stage(o, ss, s, m.stage, ok, &m.stage_cells);
+     {   // [claude] STRATA_DP_LAZY: the foreign session's room, last (bytes_needed_impl takes it last too)
+         const uint64_t room = dp_room_of(&ss);
+         m.dp_room = room > 0 ? (void*) o.take<uint8_t>((size_t) room, ok) : nullptr;
+@@ -3021,6 +3100,13 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
+ 
+ int64_t Prefill::chunk() const { return impl_->T; }
+ int64_t Prefill::layout_tail() const { return impl_->tail_req; }
++void Prefill::set_loan_fit_end(int64_t end) { g_loan_fit_end = end > 0 ? end : 0; }
++int64_t Prefill::loan_fit_cells() {
++    if (!loan_fit_on() || g_loan_fit_end <= 0) return 0;
++    constexpr int64_t kStep = 16384;   // nearby lengths keep one layout (no relayout between them)
++    return (g_loan_fit_end + kStep - 1) / kStep * kStep;
++}
++int64_t Prefill::layout_fit_cells() const { return impl_ ? impl_->fit_cells : 0; }
+ int64_t Prefill::tail_room() const {
+     const Impl& m = *impl_;
+     if (!m.fused_bufs) return std::numeric_limits<int64_t>::max();   // MMQ-sized buffers: any chunk the layout has
+@@ -3895,11 +3981,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
+     }
+     lmark();   // 0: scratch + emb/R/grs
+     const bool hcr = pf_hc_region();
+-    if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
++    if (!hcr || pf_hc_region_hold()) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
+     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
+     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
+-    if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
++    if ((!hcr || pf_hc_region_hold()) && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
+     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
+     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
+     lmark();   // 1: the per-token rows
+@@ -4519,6 +4605,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
+     const core::ModelGeometry& g = *m.g;
+     core::SessionState& ss = *m.ss;
++    if (m.stage.present() && pos0 + n > m.stage_cells) {   // [claude] E1231 STRATA_LOAN_FIT: never past the staged cells
++        err = "prefill: STRATA_LOAN_FIT: the read [" + std::to_string(pos0) + ", " + std::to_string(pos0 + n) +
++              ") passes the K/V staging pool's " + std::to_string(m.stage_cells) + " cells (lend with its end first)";
++        return false;
++    }
+     const auto t_start = Clock::now();
+     const int64_t LB = stage_lb_, LE = stage_le_;
+     // DP (run_dp): every layer here, every other chunk; the state of a layer this GPU does not own lives in
+@@ -6783,6 +6874,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             }
+                             fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                         }
++                        if (!i8_l && fp16_lazy() && (m.Xs == nullptr || m.fp16_lazy_rows < (int64_t) T) && m.fp16_lazy_rows == 0) {
++                            // [claude] E1236 STRATA_FP16_LAZY: this layer takes the FP16 path - its Xs / Hh of its own, now
++                            const int64_t rows = std::max<int64_t>(m.T_max, (int64_t) T);
++                            void* buf = nullptr;
++                            if (cudaMalloc(&buf, (size_t) rows * K * ((size_t) N + (size_t) kFF) * 2) != cudaSuccess) {
++                                (void) cudaGetLastError();
++                                err = "prefill: STRATA_FP16_LAZY: layer " + std::to_string(l) + " takes the FP16 expert path and its buffers could not be allocated";
++                                return false;
++                            }
++                            m.fp16_lazy_buf = buf;
++                            m.fp16_lazy_rows = rows;
++                            m.Xs = (uint16_t*) buf;
++                            m.Hh = (uint16_t*) buf + (size_t) rows * K * N;
++                            std::fprintf(stderr, "strata prefill: STRATA_FP16_LAZY: layer %lld takes the FP16 expert path: %.0f MiB of its own\n",
++                                         (long long) l, (double) rows * K * (N + kFF) * 2 / 1048576.0);
++                        }
+                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
+                             if (static bool said = false; !said) {
+                                 said = true;
+@@ -8771,6 +8878,12 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
+     std::string why;
+     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
+     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
++    for (const Seg& sg : segs)   // [claude] E1231 STRATA_LOAN_FIT: a segment past a staging pool's cells: the usual read
++        for (Prefill* q = this; q != nullptr; q = q->next_)
++            if (q->impl_ && q->impl_->stage.present() && sg.pos0 + sg.n > q->impl_->stage_cells) {
++                err = "prefill: multi-prompt read declined (STRATA_LOAN_FIT: a segment passes the K/V staging pool)";
++                return false;
++            }
+     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
+     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
+     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
+@@ -8788,6 +8901,11 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
+ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
+     err.clear();
+     Impl& m = *impl_;
++    for (const Seg& sg : segs)   // [claude] E1231 STRATA_LOAN_FIT: never past the staged cells (run_impl's door)
++        if (m.stage.present() && sg.pos0 + sg.n > m.stage_cells) {
++            err = "prefill: STRATA_LOAN_FIT: a segment passes the K/V staging pool's " + std::to_string(m.stage_cells) + " cells";
++            return false;
++        }
+     const core::OnDevice on_device(m.device);
+     const core::ModelGeometry& g = *m.g;
+     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 3e2fab86e..72b1847ad 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -7948,6 +7948,7 @@ int main(int argc, char** argv) {
+     // [claude] STRATA_DP_LAZY=1: the foreign sessions are laid out at every DP read in a room the prompt paths borrow
+     // with their own buffers (Prefill::set_dp_room), not held in VRAM of their own - the expert cache keeps those bytes
+     uint64_t dp_room_bytes[2] = {0, 0};
++    int64_t dp_room_cells[2] = {0, 0};   // [claude] E1231 STRATA_LOAN_FIT: this read's foreign-session cells (0: --max-context)
+     void* dp_buf[2] = {nullptr, nullptr};
+     static const bool dp_lazy = [] { const char* v = std::getenv("STRATA_DP_LAZY"); return v != nullptr && v[0] == '1'; }();
+     bool dp_on = false;
+@@ -13388,7 +13389,9 @@ int main(int argc, char** argv) {
+                             // That read is synchronized (run_dp_ex syncs both streams before it returns), so nothing holds them.
+                             strata::core::QsaState* const old_q = rope_share ? dp_ss[i].qsa_states : nullptr;
+                             const int64_t old_q0 = dp_ss[i].qsa_ord0, old_qn = dp_ss[i].qsa_alloc;
+-                            if (strata::core::session_init(g, o.max_context, K, room, dp_ss[i], lo, hi, /*kv_host=*/false,
++                            // [claude] E1231: the cells lend sized the room for (set_dp_room); 0: --max-context
++                            const int64_t cells = dp_room_cells[i] > 0 ? dp_room_cells[i] : o.max_context;
++                            if (strata::core::session_init(g, cells, K, room, dp_ss[i], lo, hi, /*kv_host=*/false,
+                                                            rope_from) == 0) {
+                                 pe = "session_init failed";
+                                 return false;
+@@ -20498,7 +20501,28 @@ int main(int argc, char** argv) {
+             if (!from_ssd && spill.enabled() && spill.size() > 0) {
+                 const auto sp = spill.best(ids, req_imgs, want_cvec);
+                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
+-                if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
++                // STRATA_SPILL_READ_GAIN=1: read it back only when that costs less than re-reading the tokens it adds
++                // (SpillCost::read_worth); otherwise the entry stays on the SSD tier and the prompt is read as without it
++                static const bool read_gain = [] {
++                    const char* v = std::getenv("STRATA_SPILL_READ_GAIN");
++                    const bool on = v != nullptr && v[0] == '1';
++                    if (on) std::fprintf(stderr, "strata serve: STRATA_SPILL_READ_GAIN=1: a conversation is read back from the SSD tier "
++                                                 "only when that costs less than re-reading the tokens it adds\n");
++                    return on;
++                }();
++                const int64_t sp_floor = std::max({resume, slot_tokens, parked.tokens});
++                bool sp_worth = true;
++                if (read_gain && sp_entry && sp.tokens > sp_floor) {
++                    std::lock_guard<std::mutex> lk(spill_cost_mu);
++                    sp_worth = spill_cost.read_worth(sp.tokens - sp_floor, sp_entry->bytes);
++                    if (!sp_worth)
++                        std::fprintf(stderr, "strata serve: conversation cache: not reading %zu tokens back from the SSD tier for "
++                                             "%lld more (re-read ~%.1f ms, read back ~%.1f ms for %llu MiB); it stays there\n",
++                                     sp_entry->live.ids.size(), (long long) (sp.tokens - sp_floor),
++                                     spill_cost.reread_ms(sp.tokens - sp_floor), spill_cost.read_ms(sp_entry->bytes),
++                                     (unsigned long long) (sp_entry->bytes >> 20));
++                }
++                if (sp_entry && sp_worth && sp.tokens > sp_floor && spill_id) {
+                     const auto t0 = Clock::now();
+                     const size_t sp_tokens = sp_entry->live.ids.size();
+                     const uint64_t sp_bytes = sp_entry->bytes;
+@@ -20507,11 +20531,23 @@ int main(int argc, char** argv) {
+                     try {
+                         strata::core::SessionReadLimits limits;
+                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+-                        pools_budget.shrink((size_t) -1);
+-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
+-                            const auto mem = strata::core::sample_host_memory();
+-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+-                                                                        need, floor)) return true;
++                        // [claude] E1220: STRATA_SPILL_READ_POOL=1 - the park pools keep their idle, already resident memory for this
++                        // read (the image's K/V buffers come from the segment pool: no first touch of fresh pages, ~0.4 ms per MB) and
++                        // go back only when the RAM check would fail without them, as at a park (above); unset: given back first, as before
++                        static const bool read_pool = [] { const char* v = std::getenv("STRATA_SPILL_READ_POOL"); return v != nullptr && v[0] == '1'; }();
++                        if (!read_pool) pools_budget.shrink((size_t) -1);
++                        limits.admit = [floor, &o, &pools_budget](uint64_t need, std::string& w) {
++                            auto mem = strata::core::sample_host_memory();
++                            auto fits = [&] {
++                                return strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
++                                                                               need, floor);
++                            };
++                            if (fits()) return true;
++                            if (read_pool && pools_budget.idle_bytes() > 0) {
++                                pools_budget.shrink((size_t) -1);
++                                mem = strata::core::sample_host_memory();
++                                if (fits()) return true;
++                            }
+                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                             return false;
+@@ -21633,8 +21669,36 @@ int main(int argc, char** argv) {
+                 bool dp_room_want = false;
+                 if (dp_on && dp_lazy) {
+                     dp_room_want = !batch_on() && dp_takes(tokens, o.prefill_chunk);
+-                    strata::prefill::Prefill::set_dp_room(&ss, dp_room_want ? dp_room_bytes[0] : 0);
+-                    strata::prefill::Prefill::set_dp_room(&stages[0]->ss, dp_room_want ? dp_room_bytes[1] : 0);
++                    uint64_t room_b[2] = {dp_room_bytes[0], dp_room_bytes[1]};
++                    dp_room_cells[0] = dp_room_cells[1] = 0;
++                    // [claude] E1231 STRATA_LOAN_FIT=1: the foreign session lives only through this read (laid out and zeroed
++                    // at its start, handing on only the rows of its chunks), so it is sized for the read's end, not
++                    // --max-context (~1 GiB a card at 1M).  Floor: above the resident window, or kv_plan would make it
++                    // fully resident (mode 0: no streamed K/V, no appends to the shared host copy).  With
++                    // STRATA_DP_ROOM_ROPE_SHARE the room no longer counts the RoPE table the session does not build.
++                    if (const int64_t fit = strata::prefill::Prefill::loan_fit_cells(); fit > 0 && dp_room_want) {
++                        static const bool rope_share_on = [] { const char* v = std::getenv("STRATA_DP_ROOM_ROPE_SHARE"); return v != nullptr && v[0] == '1'; }();
++                        const int64_t win = std::max<int64_t>(o.kv_resident, strata::core::qsa_kv_resident_min());
++                        const int64_t floor_c = (win / 16384 + 1) * 16384;
++                        const int64_t cells = std::min<int64_t>(o.max_context, std::max(fit, floor_c));
++                        for (int i = 0; i < 2; ++i) {
++                            const int64_t lo = i == 0 ? split_at[0] : 0, hi = i == 0 ? g.n_layers : split_at[0];
++                            strata::core::SessionState& same_dev = i == 0 ? ss : stages[0]->ss;   // as the prepare's rope_from
++                            const bool shared = rope_share_on && same_dev.qsa_states != nullptr && same_dev.qsa_alloc > 0 &&
++                                                same_dev.qsa_states[same_dev.qsa_primary()].cos_tab != nullptr;
++                            dp_room_cells[i] = cells;
++                            room_b[i] = strata::core::session_bytes(g, cells, K, lo, hi, shared);
++                        }
++                        static int said = 2;
++                        if (said > 0) {
++                            --said;
++                            std::fprintf(stderr, "strata serve: STRATA_LOAN_FIT: DP foreign sessions for %lld cells: %.0f + %.0f MiB "
++                                                 "(--max-context: %.0f + %.0f)\n", (long long) cells, room_b[0] / 1048576.0,
++                                         room_b[1] / 1048576.0, dp_room_bytes[0] / 1048576.0, dp_room_bytes[1] / 1048576.0);
++                        }
++                    }
++                    strata::prefill::Prefill::set_dp_room(&ss, dp_room_want ? room_b[0] : 0);
++                    strata::prefill::Prefill::set_dp_room(&stages[0]->ss, dp_room_want ? room_b[1] : 0);
+                     // [claude] E722: each path's DP weight staging ring in the same loan (STRATA_DP_STAGE_W), not a cudaMalloc per read
+                     static const bool dpw_borrow = [] { const char* v = std::getenv("STRATA_DPW_BORROW"); return v == nullptr || v[0] != '0'; }();
+                     strata::prefill::Prefill::set_dpw_room(&ss, dp_room_want && dpw_borrow ? sp.dpw_stage_bytes() : 0);
+@@ -21799,7 +21863,8 @@ int main(int argc, char** argv) {
+                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
+                         first = (int32_t) (p.cache->slots() - need_p);
+                     }
+-                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
++                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
++                        p.sp->layout_fit_cells() != strata::prefill::Prefill::loan_fit_cells()) {   // [claude] E1231
+                         const auto t_rl = Clock::now();
+                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p)) return false;
+                         p.first_now = first;
+@@ -22920,6 +22985,7 @@ int main(int argc, char** argv) {
+                 }
+                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
+                                               ? resume_plan.lend : 0;
++                strata::prefill::Prefill::set_loan_fit_end(to);   // [claude] E1231 STRATA_LOAN_FIT (no-op without it)
+                 if (!win && !lend(to - at, err, plan_lend)) {
+                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                     return 1;
+-- 
+2.53.0
+

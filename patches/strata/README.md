@@ -242,3 +242,18 @@ Same build options as `0011`. Numbers: [`docs/qwen4-35b.md`](../../docs/qwen4-35
 
 All opt-in; unset, the default path is unchanged.
 
+## `0015-a2fn-flash-next-2x6900xt.patch` - Flash-Next production since 12-20 (and the Qwen4 tree's later switches)
+
+One commit on top of `0014`; the tip of [`Vop3p/Strata:prod/a2fn`](https://github.com/Vop3p/Strata/tree/prod/a2fn) (it also carries `prod/q4dec-readpool`'s SSD read-back switches). Build as `0011`, and for Flash-Next add `-DSTRATA_GEOMETRY=flash_next -DSTRATA_I8_FOLD=ON`. Numbers: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md).
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_SPILL_READ_GAIN` / `_READ_POOL` (+ `_READ_NOZERO`, `_READ_AHEAD`) | read a conversation back from the SSD tier only when that beats re-reading it; read into the park pools' resident memory | Qwen4 128K restart first token ~2.1 → 1.15 s |
+| `STRATA_LOAN_FIT=1` | the K/V staging pool and the data-parallel foreign session sized for the read's end, not `--max-context` | Qwen4 first token 16K −3.4%, 32K −3.0%, bit-identical |
+| `STRATA_FP16_LAZY=1` | the FP16 expert path's buffers stay out of the prompt loan | part of the loan group |
+| `STRATA_DENSE_I8_QV3` (any K % 128) | the one-read rotated activation quantization now covers Flash-Next's K 2,560 / 6,144 / 10,240 / 640 | bitwise to v2 |
+| `STRATA_PROMPT_ATTN_RDNA2=10` | mode 8 with q's low part as one int8 digit on `v_dot4` | single kernel −18%, read +1.1–1.9%; not bitwise; not enabled |
+| `STRATA_PF_HC_REGION_SKEW` / `_AT` / `_HOLD` | placement experiments and a diagnostic | not used |
+
+All opt-in; unset, the default path is unchanged.
+

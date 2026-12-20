@@ -9,6 +9,24 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
+## Update (2026-12-20): the Qwen4 tree, built for Flash-Next
+
+**Result:** prompt **1,354 / 2,929 / 3,184 tok/s** at 4K / 16K / 32K, **+6% / +14% / +11%** against the 12-02 build measured the same day with the same protocol (1,275 / 2,560 / 2,868). Decode is unchanged (88 / 94 / 93 against 89 / 94 / 90). Mean NLL on 8 chats (4,067 positions) is 0.22 lower; 16K retrieval 30/30; 0 stalls.
+
+The prompt-path work of the last two weeks was done on Qwen4-35B-A3B (see [docs/qwen4-35b.md](qwen4-35b.md)) and written for its shapes. Generalising the one-read activation quantization (QV3) to any K made the whole tree build for Flash-Next (`-DSTRATA_GEOMETRY=flash_next -DSTRATA_I8_FOLD=ON`). Splitting the gain by switch:
+
+| Step | Effect |
+|---|---|
+| stale K/V fix for the two-card read (`STRATA_DP_KV_RESET=2`) | byte-identical here |
+| loan group (`CONC_READ_CHUNK`, `DP_LOAN_STEP`, `LOAN_FIT`, `FP16_LAZY`, `EMB_REUSE_ACCOUNT`) | faster reads, byte-identical |
+| int8 group (`HC_QF`, `DENSE_I8_SPLITK`, `DENSE_I8_QV3`) | faster reads; NLL +0.16, not significant |
+| prompt attention mode 1 → 8 (`STRATA_PROMPT_ATTN_RDNA2=8`) | faster reads; **NLL −0.36, all 8 chats better (t −4.4)** |
+| wide draft-layer groups (`STRATA_MTP_PREFILL_WIDE=128`) | +3.5–4.1%, main output byte-identical |
+
+The NLL gain from mode 8 is a surprise: on the synthetic parity test mode 1's error against FP64 is the smaller one (2.2e-6 against 5.4e-6), yet on real text mode 8 is better on every chat. Not explained yet. Mode 10 (q's low part as one int8 digit on `v_dot4`, single kernel −18%, whole read +1.1–1.9%) is built in but not enabled: its NLL against mode 8 (+0.17, t 0.75) is inside this protocol's resolution on Flash-Next (±0.2–0.4).
+
+**Setup:** branch [`Vop3p/Strata:prod/a2fn`](https://github.com/Vop3p/Strata/tree/prod/a2fn), patch [`0015`](../patches/strata/README.md); config = the 12-02 production json plus the switches above. Protocol: bench/benchmark.py, synthetic prompts, production 256k json (pictures on), two runs × two cold starts, medians (E1249; data [`data/flash-next-a2fn-e1249.csv`](../data/flash-next-a2fn-e1249.csv)). 128K and the edit-style replies were not run this time.
+
 ## Now (2026-12-02)
 
 | | |

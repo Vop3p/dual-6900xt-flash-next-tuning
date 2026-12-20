@@ -9,6 +9,24 @@
   <img alt="每一版生产的读 prompt 与解码速度" src="speed-chart-light.png" width="100%">
 </picture>
 
+## 更新（2026-12-20）：Qwen4 那棵树按 Flash-Next 编译
+
+**结果：** 读 prompt 4K / 16K / 32K **1,354 / 2,929 / 3,184 tok/s**，对同一天同口径测的 12-02 版（1,275 / 2,560 / 2,868）**+6% / +14% / +11%**。解码不变（88 / 94 / 93 对 89 / 94 / 90）。8 段对话 4,067 个位置的平均 NLL 低 0.22；16K 检索 30/30；0 停转。
+
+最近两周读 prompt 的改动都是在 Qwen4-35B-A3B 上做的（见 [docs/qwen4-35b.zh-CN.md](qwen4-35b.zh-CN.md)），按它的形状写。把单遍激活量化（QV3）推广到任意 K 之后，整棵树就能按 Flash-Next 编译（`-DSTRATA_GEOMETRY=flash_next -DSTRATA_I8_FOLD=ON`）。按开关拆开：
+
+| 步骤 | 效果 |
+|---|---|
+| 双卡读旧 K/V 修复（`STRATA_DP_KV_RESET=2`） | 这里逐字节不变 |
+| 借用组（`CONC_READ_CHUNK`、`DP_LOAN_STEP`、`LOAN_FIT`、`FP16_LAZY`、`EMB_REUSE_ACCOUNT`） | 读更快，逐字节不变 |
+| int8 组（`HC_QF`、`DENSE_I8_SPLITK`、`DENSE_I8_QV3`） | 读更快；NLL +0.16，不显著 |
+| 读 prompt 注意力模式 1 → 8（`STRATA_PROMPT_ATTN_RDNA2=8`） | 读更快；**NLL −0.36，8 段全部变好（t −4.4）** |
+| 草稿层宽组（`STRATA_MTP_PREFILL_WIDE=128`） | +3.5~4.1%，主输出逐字节不变 |
+
+模式 8 带来的 NLL 改善出乎意料：合成单测里模式 1 对 FP64 的误差反而更小（2.2e-6 对 5.4e-6），真实文本上却是模式 8 每段都更好，原因还没查。模式 10（q 低位作为一个 int8 数字走 `v_dot4`，单核 −18%，整段读 +1.1~1.9%）编进去了但没开：它对模式 8 的 NLL（+0.17，t 0.75）落在这套协议在 Flash-Next 上的分辨率（±0.2~0.4）以内。
+
+**配置：** 分支 [`Vop3p/Strata:prod/a2fn`](https://github.com/Vop3p/Strata/tree/prod/a2fn)，补丁 [`0015`](../patches/strata/README.md)；json = 12-02 生产 json 加上表里的开关。口径：bench/benchmark.py 合成 prompt，生产 256k json（开看图），两次冷启动 × 每档两次取中位（E1249；数据 [`data/flash-next-a2fn-e1249.csv`](../data/flash-next-a2fn-e1249.csv)）。128K 和改写类这次没测。
+
 ## 现在（2026-12-02）
 
 | | |
