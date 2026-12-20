@@ -1,0 +1,1381 @@
+From b58fc7956206d09875cc2ac13bd2450551f34db1 Mon Sep 17 00:00:00 2001
+From: Vop3p <69450118+Vop3p@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:03:35 -0500
+Subject: [PATCH] a2fn-fit (12-20 Flash-Next production): slot sessions borrow
+ only the cache slots their cells reach, plus three opt-in pieces left off
+
+Since patch 0015 (all opt-in, default paths unchanged):
+- STRATA_SLOT_LAZY_FIT=1 (on in production): with STRATA_SLOT_LAZY, the concurrent slot
+  sessions are lent only the expert-cache slots their written cells reach (rounded up to
+  4096 cells, grown in place as a conversation gets longer) instead of the full
+  --max-context size. Two 8K requests at once: 936 -> 278-332 slots moved, the release
+  138 -> 41-66 ms, the request that carries on afterwards resumes 85-105 ms sooner.
+  Conversation saves and checkpoints copy up to the conversation length, so they are
+  not affected. tests/hip/session_composition measures what a session holds per cell.
+- STRATA_COPY_ARBITER=1 (off): background host->VRAM refills one expert at a time that
+  yield to a foreground copy; correct (0 differing rows) but no gain for the lazy
+  release, because the experts it defers are the ones the next request needs.
+- STRATA_HIP_MMVQ_IL=1 / =1030 (off): the interleaved GEMV from upstream dee27396e on
+  HIP Wave32, with rows-per-warp tables measured on an RX 6900 XT.
+- STRATA_MTP_TRIM_TAIL=1 (off): skip uploading a draft pack's unused trailing
+  token_embd / output tables.
+---
+ engine/cmake/strata_gpu_engine.cmake        |   7 +-
+ engine/include/strata/core/copy_arbiter.hpp | 159 +++++++++
+ engine/include/strata/core/layer.hpp        |   9 +
+ engine/include/strata/core/session.hpp      |   6 +
+ engine/src/core/layer.cpp                   |  51 +++
+ engine/src/core/mtp.cpp                     |  29 +-
+ engine/src/core/session.cpp                 |  27 ++
+ engine/src/kernels/cuda/native_mmvq.cu      |  79 ++++-
+ engine/src/kernels/mmvq_il_parity.cpp       |   4 +-
+ engine/src/program/generate.cpp             | 354 ++++++++++++++++----
+ engine/tests/hip/copy_arbiter_bench.cpp     | 145 ++++++++
+ engine/tests/hip/session_composition.cpp    |  32 ++
+ 12 files changed, 825 insertions(+), 77 deletions(-)
+ create mode 100644 engine/include/strata/core/copy_arbiter.hpp
+ create mode 100644 engine/tests/hip/copy_arbiter_bench.cpp
+ create mode 100644 engine/tests/hip/session_composition.cpp
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index ecb2d1a6c..fad2e1a4c 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -616,6 +616,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     target_link_libraries(hip_expert_cache_staging PRIVATE strata_engine)
+     add_test(NAME hip_expert_cache_staging COMMAND hip_expert_cache_staging)
+     list(APPEND _strata_hip_tests hip_expert_cache_staging)
++    # [claude] E1262: the copy arbiter's foreground-wait bench (not a ctest: it times both cards)
++    add_executable(hip_copy_arbiter_bench tests/hip/copy_arbiter_bench.cpp)
++    target_link_libraries(hip_copy_arbiter_bench PRIVATE strata_engine)
++    add_executable(session_composition tests/hip/session_composition.cpp)   # [claude] E1263
++    target_link_libraries(session_composition PRIVATE strata_engine)
+     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/intrinsics.cpp")
+       add_executable(hip_intrinsics tests/hip/intrinsics.cpp)
+       target_link_libraries(hip_intrinsics PRIVATE strata_hip_runtime)
+@@ -804,7 +809,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+       set_tests_properties(mmvq_multi_parity_cuda_layout PROPERTIES ENVIRONMENT "STRATA_MMVQ_WAVE=0")
+     endif()
+   endif()
+-  if(STRATA_ENABLE_CUDA)
++  if(STRATA_ENABLE_CUDA OR (STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906))   # HIP Wave32: upstream dee27396e's opt-in path
+     # fork F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
+     add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
+     target_include_directories(mmvq_il_parity PRIVATE ${_strata_gpu_include_directories})
+diff --git a/engine/include/strata/core/copy_arbiter.hpp b/engine/include/strata/core/copy_arbiter.hpp
+new file mode 100644
+index 000000000..3ef56bede
+--- /dev/null
++++ b/engine/include/strata/core/copy_arbiter.hpp
+@@ -0,0 +1,159 @@
++// [claude] E1262: a software priority for host -> VRAM copies.
++//
++// The copy engines have no priority between streams: a long background refill queued in one go (E1229: 230 ms after a
++// 32K read) delays every copy queued after it, the first token's included.  The arbiter gives the background a budget
++// instead of a queue: background jobs are cut into chunks, at most ONE chunk is in flight, and no new chunk is issued
++// while a foreground copy is announced (foreground_begin/end).  A foreground copy then waits at most for the chunk
++// already on the wire (~0.3 ms per 4 MiB at ~14 GB/s), not for the whole refill.
++//
++// Two background classes: B1 (wanted soon, e.g. hot experts a loan evicted) is always drained before B2 (cold).
++// Single-threaded except the foreground counter: post/pump/drain/close belong to one thread (the serve loop);
++// foreground_begin/end may come from any thread.  Opt-in: nothing in the engine uses it unless a caller does.
++#pragma once
++
++#include <cuda_runtime.h>
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <string>
++
++namespace strata::core {
++
++class CopyArbiter {
++public:
++    struct Job {
++        uint8_t* dst = nullptr;          // device
++        const uint8_t* src = nullptr;    // host (pinned for a real overlap; pageable works, through the driver's staging)
++        size_t n = 0;
++    };
++    enum Class { B1 = 0, B2 = 1 };
++
++    CopyArbiter() = default;
++    CopyArbiter(const CopyArbiter&) = delete;
++    CopyArbiter& operator=(const CopyArbiter&) = delete;
++    ~CopyArbiter() { close(); }
++
++    // device: the card the jobs go to (the stream and event are created there).  chunk_bytes: the largest piece issued
++    // at once (rounded down to 4 KiB, at least 4 KiB).
++    bool open(int device, size_t chunk_bytes, std::string& err) {
++        close();
++        int prev = 0;
++        cudaGetDevice(&prev);
++        if (cudaSetDevice(device) != cudaSuccess || cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
++            cudaEventCreateWithFlags(&done_, cudaEventDisableTiming) != cudaSuccess) {
++            err = std::string("copy arbiter: ") + cudaGetErrorString(cudaGetLastError());
++            cudaSetDevice(prev);
++            close();
++            return false;
++        }
++        cudaSetDevice(prev);
++        device_ = device;
++        chunk_ = chunk_bytes < 4096 ? 4096 : chunk_bytes & ~(size_t) 4095;
++        return true;
++    }
++
++    void close() {
++        if (stream_ != nullptr) {
++            cudaStreamSynchronize(stream_);
++            cudaStreamDestroy(stream_);
++        }
++        if (done_ != nullptr) cudaEventDestroy(done_);
++        stream_ = nullptr;
++        done_ = nullptr;
++        in_flight_ = false;
++        q_[0].clear();
++        q_[1].clear();
++        queued_bytes_ = 0;
++    }
++
++    bool on() const { return stream_ != nullptr; }
++    size_t chunk_bytes() const { return chunk_; }
++    size_t queued_bytes() const { return queued_bytes_; }
++    uint64_t chunks_issued() const { return chunks_; }
++
++    void foreground_begin() { fg_.fetch_add(1, std::memory_order_acq_rel); }
++    void foreground_end() { fg_.fetch_sub(1, std::memory_order_acq_rel); }
++    bool foreground_busy() const { return fg_.load(std::memory_order_acquire) > 0; }
++
++    void post(const Job& j, Class c = B2) {
++        if (j.n == 0) return;
++        q_[c].push_back(j);
++        queued_bytes_ += j.n;
++    }
++
++    // Issues at most one chunk: none while a foreground copy is announced or the previous chunk is still on the wire.
++    // Returns the bytes issued (0: nothing issued), -1 on a copy error (err set).
++    long long pump(std::string& err) {
++        if (stream_ == nullptr || foreground_busy()) return 0;
++        if (in_flight_) {
++            const cudaError_t e = cudaEventQuery(done_);
++            if (e == cudaErrorNotReady) return 0;
++            if (e != cudaSuccess) {
++                err = std::string("copy arbiter: ") + cudaGetErrorString(e);
++                return -1;
++            }
++            in_flight_ = false;
++        }
++        std::deque<Job>& q = !q_[B1].empty() ? q_[B1] : q_[B2];
++        if (q.empty()) return 0;
++        Job& j = q.front();
++        const size_t n = j.n < chunk_ ? j.n : chunk_;
++        if (cudaMemcpyAsync(j.dst, j.src, n, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
++            cudaEventRecord(done_, stream_) != cudaSuccess) {
++            err = std::string("copy arbiter: ") + cudaGetErrorString(cudaGetLastError());
++            return -1;
++        }
++        in_flight_ = true;
++        ++chunks_;
++        queued_bytes_ -= n;
++        j.dst += n;
++        j.src += n;
++        j.n -= n;
++        if (j.n == 0) q.pop_front();
++        return (long long) n;
++    }
++
++    // Nothing queued and nothing on the wire.
++    bool idle() {
++        if (in_flight_ && cudaEventQuery(done_) == cudaSuccess) in_flight_ = false;
++        return !in_flight_ && queued_bytes_ == 0;
++    }
++
++    // Everything queued, now and in order, then waits (shutdown, or a caller that must see the bytes: a cache shrink).
++    bool drain(std::string& err) {
++        if (stream_ == nullptr) return true;
++        for (int c = 0; c < 2; ++c)
++            for (const Job& j : q_[c])
++                if (cudaMemcpyAsync(j.dst, j.src, j.n, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
++                    err = std::string("copy arbiter drain: ") + cudaGetErrorString(cudaGetLastError());
++                    return false;
++                }
++        q_[0].clear();
++        q_[1].clear();
++        queued_bytes_ = 0;
++        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
++            err = std::string("copy arbiter drain: ") + cudaGetErrorString(cudaGetLastError());
++            return false;
++        }
++        in_flight_ = false;
++        return true;
++    }
++
++    cudaStream_t stream() const { return stream_; }
++    int device() const { return device_; }
++
++private:
++    cudaStream_t stream_ = nullptr;
++    cudaEvent_t done_ = nullptr;
++    int device_ = -1;
++    size_t chunk_ = 4u << 20;
++    bool in_flight_ = false;
++    std::deque<Job> q_[2];
++    size_t queued_bytes_ = 0;
++    uint64_t chunks_ = 0;
++    std::atomic<int> fg_{0};
++};
++
++}  // namespace strata::core
+diff --git a/engine/include/strata/core/layer.hpp b/engine/include/strata/core/layer.hpp
+index 5bc6d2d2a..bfa90a044 100644
+--- a/engine/include/strata/core/layer.hpp
++++ b/engine/include/strata/core/layer.hpp
+@@ -46,6 +46,8 @@
+ #include "strata/core/vmm.hpp"
+ #include <cstdlib>
+ #include <cstdint>
++#include <utility>
++#include <vector>
+ #include <string>
+ 
+ namespace strata::core {
+@@ -334,6 +336,13 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
+ /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
+ /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
+ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
++/// [claude] E1263 STRATA_SLOT_LAZY_FIT: a state holding `cells` cells of a fresh sequence (cells claimed from slot 0 on, as
++/// a reset stream map and a fully resident state both do) writes only the head of each K/V array and of `idx_pooled`.
++/// Appends the byte ranges [begin, end) it never writes then (the unused tails); none for an elastic state.
++void qsa_state_holes(const QsaState& st, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes);
++/// [claude] E1263: zeroes what qsa_state_zero would for the cells [c0, c1) only (the K/V slots and pooled rows they
++/// claim); c0 = 0 also resets the stream map and the indexer tail, as qsa_state_zero does.
++void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream);
+ /// [claude] STRATA_SLOT_LAZY: rewrite the page table / stream map exactly as `qsa_state_init` left it (identity, empty
+ /// stream map, or ring), for a state whose device memory held something else in between.  Synchronous.
+ void qsa_state_reset_tables(const QsaState& st, const ModelGeometry& g);
+diff --git a/engine/include/strata/core/session.hpp b/engine/include/strata/core/session.hpp
+index 5efaffe49..dc089cea0 100644
+--- a/engine/include/strata/core/session.hpp
++++ b/engine/include/strata/core/session.hpp
+@@ -115,6 +115,12 @@ void session_release(SessionState& s);
+ /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
+ /// from the reference's own `zeros()`.
+ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
++/// [claude] E1263 STRATA_SLOT_LAZY_FIT: session_zero for a sequence of at most `cells` cells (the QSA layers' K/V and
++/// pooled rows past them are left as they are), and the byte ranges such a session never writes.
++void session_zero_cells(SessionState& s, const ModelGeometry& g, int64_t cells, void* stream);
++void session_holes(const SessionState& s, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes);
++/// [claude] E1263: zeroes the QSA layers' cells [c0, c1) (a session that grows past c0 into memory that held something else).
++void session_zero_grow(SessionState& s, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream);
+ 
+ /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
+ ///
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 0807a14d3..d9c54b4b8 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -1024,6 +1024,57 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+ }
+ 
++// [claude] E1263 STRATA_SLOT_LAZY_FIT
++namespace {
++struct KvArr { uintptr_t p; uint64_t per_slot; };   // one K/V array: its base and the bytes of one page slot
++std::vector<KvArr> kv_arrays(const QsaState& st, const QsaShapes& s) {
++    const uint64_t rows = (uint64_t) s.n_head_kv * s.page_size;   // a slot's rows
++    const uint64_t sc = rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, q4 = rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
++    if (st.kv_hybrid) return {{(uintptr_t) st.k_q, rows * s.head_dim}, {(uintptr_t) st.k_scale, sc}, {(uintptr_t) st.v_q4, q4}};
++    if (st.kv_q4) return {{(uintptr_t) st.k_q4, q4}, {(uintptr_t) st.v_q4, q4}};
++    if (st.kv_int8) return {{(uintptr_t) st.k_q, rows * s.head_dim}, {(uintptr_t) st.v_q, rows * s.head_dim}, {(uintptr_t) st.k_scale, sc},
++                            {(uintptr_t) st.v_scale, sc}};
++    return {{(uintptr_t) st.k_pool, rows * s.head_dim * 2}, {(uintptr_t) st.v_pool, rows * s.head_dim * 2}};
++}
++int64_t kv_slots_for(const QsaState& st, const QsaShapes& s, int64_t cells) {   // the slots `cells` claim (one spare block)
++    return std::min<int64_t>(st.n_slots, std::max<int64_t>(cells, 0) / s.page_size + 2);
++}
++int64_t pooled_rows_for(const QsaState& st, const QsaShapes& s, int64_t cells) {
++    return std::min<int64_t>(st.idx_pooled_rows, std::max<int64_t>(cells, 0) / s.idx_block + 3);
++}
++}  // namespace
++
++void qsa_state_holes(const QsaState& st, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes) {
++    if (st.kv_elastic >= 0 || st.kv_mode == 2) return;   // the elastic pools are not in the session; a ring wraps
++    const QsaShapes s = qsa_shapes(g);
++    const int64_t used = kv_slots_for(st, s, cells);
++    for (const KvArr& a : kv_arrays(st, s))
++        if (a.p != 0 && used < st.n_slots) holes.emplace_back(a.p + (uintptr_t) used * a.per_slot, a.p + (uintptr_t) st.n_slots * a.per_slot);
++    const int64_t pr = pooled_rows_for(st, s, cells);
++    if (st.idx_pooled != nullptr && pr < st.idx_pooled_rows)
++        holes.emplace_back((uintptr_t) st.idx_pooled + (uintptr_t) pr * s.idx_dim * 4,
++                           (uintptr_t) st.idx_pooled + (uintptr_t) st.idx_pooled_rows * s.idx_dim * 4);
++}
++
++void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream) {
++    if (st.kv_elastic >= 0 || st.kv_mode == 2) {   // (never a slot session's) the whole state, as before
++        if (c0 <= 0) qsa_state_zero(st, g, stream);
++        return;
++    }
++    const QsaShapes s = qsa_shapes(g);
++    cudaStream_t cs = (cudaStream_t) stream;
++    const int64_t a0 = c0 <= 0 ? 0 : kv_slots_for(st, s, c0), a1 = kv_slots_for(st, s, c1);
++    for (const KvArr& a : kv_arrays(st, s))
++        if (a.p != 0 && a1 > a0) cudaMemsetAsync((void*) (a.p + (uintptr_t) a0 * a.per_slot), 0, (size_t) (a1 - a0) * a.per_slot, cs);
++    const int64_t p0 = c0 <= 0 ? 0 : pooled_rows_for(st, s, c0), p1 = pooled_rows_for(st, s, c1);
++    if (st.idx_pooled != nullptr && p1 > p0)
++        cudaMemsetAsync(st.idx_pooled + (size_t) p0 * s.idx_dim, 0, (size_t) (p1 - p0) * s.idx_dim * 4, cs);
++    if (c0 > 0) return;
++    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
++    cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
++    cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
++}
++
+ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
+     strata::kernels::QsaAttnPools pools;
+     pools.page_table = st.page_table;
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 1612fb46b..ab555b3ee 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -391,7 +391,30 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+         }
+         std::vector<uint8_t> blob;
+         if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
+-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
++        // STRATA_MTP_TRIM_TAIL=1 (opt-in, E1252/E1253): a pack that ends in its own token_embd / output tables (Qwen4's
++        // native layout: two Q8_0 tables, 1.03 GiB) uploads them, but the drafter reads the main model's embedding
++        // (native_embed / wt_->find) and head (bind: wt.find("output.weight"), the native head) and never these.  When
++        // both sit after every other tensor, the upload stops where they start and they leave the index.
++        uint64_t upload = blob.size();
++        if (const char* v = std::getenv("STRATA_MTP_TRIM_TAIL"); v != nullptr && std::atoi(v) != 0) {
++            uint64_t cut = UINT64_MAX, kept_end = 0;
++            for (const auto& t : tensors_) {
++                if (t.name == "token_embd.weight" || t.name == "output.weight") cut = std::min<uint64_t>(cut, (uint64_t) t.off);
++                else kept_end = std::max<uint64_t>(kept_end, (uint64_t) (t.off + t.bytes));
++            }
++            if (cut != UINT64_MAX && kept_end <= cut && cut <= blob.size()) {
++                tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [](const Tensor& t) {
++                                   return t.name == "token_embd.weight" || t.name == "output.weight"; }),
++                               tensors_.end());
++                std::fprintf(stderr, "strata mtp: STRATA_MTP_TRIM_TAIL=1: the pack's own token_embd / output tables are "
++                                     "not uploaded (%.1f MiB; the drafter reads the main model's)\n",
++                             (double) (blob.size() - cut) / 1048576.0);
++                upload = cut;
++            } else {
++                std::fprintf(stderr, "strata mtp: STRATA_MTP_TRIM_TAIL=1: nothing to trim (no trailing token_embd / output tables)\n");
++            }
++        }
++        const cudaError_t alloc = cudaMalloc((void**) &dense_, (size_t) upload);
+         if (alloc != cudaSuccess) {
+             size_t free_bytes = 0, total_bytes = 0;
+             const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+@@ -400,8 +423,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
+             return false;
+         }
+-        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+-        vram_ += blob.size();
++        cudaMemcpy(dense_, blob.data(), (size_t) upload, cudaMemcpyHostToDevice);
++        vram_ += upload;
+         if (q4_ && !make_q4_dense(blob, err)) return false;
+     }
+     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index 033c7b123..96776dd65 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -1,5 +1,6 @@
+ // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
+ #include "strata/core/session.hpp"
++#include <algorithm>
+ #include "strata/core/pin_budget.hpp"
+ #include "strata/kernels/mrope.hpp"
+ #include "strata/core/progress.hpp"
+@@ -182,6 +183,32 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init,
+     s.ple_token = -1;
+ }
+ 
++// [claude] E1263 STRATA_SLOT_LAZY_FIT: session_zero, with each QSA layer's K/V and pooled rows only for `cells` cells
++void session_zero_cells(SessionState& s, const ModelGeometry& g, int64_t cells, void* stream) {
++#if defined(STRATA_GPU_METAL)
++    (void) cells;
++    session_zero(s, g, nullptr, stream);
++#else
++    cudaStream_t cs = (cudaStream_t) stream;
++    cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
++    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
++    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero_cells(s.qsa_states[s.qsa_ord0 + j], g, 0, cells, stream);
++    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
++    s.ple_prev[0] = -1;
++    s.ple_prev[1] = -1;
++    s.ple_token = -1;
++#endif
++}
++
++void session_holes(const SessionState& s, const ModelGeometry& g, int64_t cells, std::vector<std::pair<uintptr_t, uintptr_t>>& holes) {
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) qsa_state_holes(s.qsa_states[s.qsa_ord0 + j], g, cells, holes);
++}
++
++void session_zero_grow(SessionState& s, const ModelGeometry& g, int64_t c0, int64_t c1, void* stream) {
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc && c1 > c0; ++j)
++        qsa_state_zero_cells(s.qsa_states[s.qsa_ord0 + j], g, std::max<int64_t>(c0, 1), c1, stream);
++}
++
+ /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
+ /// the direct and captured paths so the two cannot disagree about which slice a layer owns.
+ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index b0b91c3f1..7289661df 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -33,7 +33,7 @@
+ #include "strata/core/dispatch_stats.hpp"
+ #include "strata/core/defaults_026.hpp"
+ #include "s26_tsum.cuh"
+-#if !defined(__HIPCC__)
++#if !defined(STRATA_HIP_GFX906)
+ #include "q8_1_il.cuh"
+ #endif
+ #include "strata/kernels/pdl.hpp"
+@@ -653,7 +653,6 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
+     }
+     return d * sumf;
+ }
+-#if !defined(__HIPCC__)   // CUDA only: the native_mmvq_il_pf_kernel family below (itself CUDA only) is the only user
+ // q6_q8_dot_impl with the two scales already in registers (the interleaved kernels' hoisted loads, P1): the same
+ // expression in the same order
+ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
+@@ -671,16 +670,13 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
+     return d * sumf;
+ }
+ 
++#if !defined(__HIPCC__)   // the PTX loads; HIP takes the plain forms in the #else (upstream dee27396e)
+ // P1: loads the compiler may not sink into a later branch (it moved the Q6_K scale and d loads of the hoisted group
+ // into the dot sections, where each one is a dependent L1 round trip); the same ld.global.nc the __restrict__ loads use
+ __device__ __forceinline__ int ldg_nc_u16(const void* p) { unsigned v; asm volatile("ld.global.nc.u16 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
+ __device__ __forceinline__ int ldg_nc_s8(const void* p) { int v; asm volatile("ld.global.nc.s8 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+ __device__ __forceinline__ int ldg_nc_u8(const void* p) { unsigned v; asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
+ __device__ __forceinline__ int ldg_nc_s32(const void* p) { int v; asm volatile("ld.global.nc.s32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+-__device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
+-    const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
+-    return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
+-}
+ // P1: base + k * stride as one IMAD.WIDE.U32 (an asm so the front end does not share k * stride between pointers and
+ // turn each into a 64-bit add pair)
+ __device__ __forceinline__ const void* madw(const void* base, int k, int stride) {
+@@ -688,6 +684,19 @@ __device__ __forceinline__ const void* madw(const void* base, int k, int stride)
+     asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(k), "r"(stride), "l"(base));
+     return r;
+ }
++#else
++__device__ __forceinline__ int ldg_nc_u16(const void* p) { return int(*static_cast<const uint16_t*>(p)); }
++__device__ __forceinline__ int ldg_nc_s8(const void* p) { return int(*static_cast<const int8_t*>(p)); }
++__device__ __forceinline__ int ldg_nc_u8(const void* p) { return int(*static_cast<const uint8_t*>(p)); }
++__device__ __forceinline__ int ldg_nc_s32(const void* p) { return *static_cast<const int32_t*>(p); }
++__device__ __forceinline__ const void* madw(const void* base, int k, int stride) {
++    return static_cast<const uint8_t*>(base) + std::int64_t(k) * std::int64_t(stride);
++}
++#endif
++__device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
++    const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
++    return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
++}
+ // P2: (float) p for |p| < 2^22 as an add on the FMA pipe instead of the quarter-rate I2F: p + 1.5 * 2^23
+ // as float bits is exactly 1.5 * 2^23 + p (unit ulp), and the subtraction is exact (Sterbenz), so the value is the
+ // conversion's, +0 included
+@@ -712,7 +721,6 @@ __device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __res
+     }
+     return d * sumf;
+ }
+-#endif  // !__HIPCC__
+ 
+ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
+                                           const Q81Block* __restrict__ x, int iqs) {
+@@ -1621,7 +1629,7 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
+     }
+ }
+ 
+-#if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
++#if !defined(STRATA_HIP_GFX906)   // Wave32 (CUDA + HIP RDNA Wave32 opt-in)
+ // ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
+ //
+ // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
+@@ -2351,7 +2359,7 @@ __global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81B
+     if (lane == 0) dl[std::size_t(b) * cp + c] = __low2float(ds);
+ }
+ 
+-#endif  // !__HIPCC__
++#endif  // !STRATA_HIP_GFX906
+ 
+ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
+     if (n_in <= 0 || n_in % block_elems != 0) {
+@@ -3602,7 +3610,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float*
+     }
+ }
+ 
+-#if !defined(__HIPCC__)
++#if !defined(STRATA_HIP_GFX906)
+ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
+     validate_shape(n_in, ncols);
+     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
+@@ -3774,11 +3782,19 @@ constexpr IlRows58 kIlRows58_80[] = {   // CMP 170HX, as kIlRows_80
+     {14, {{0, 0, 4, 2, 4}, {0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 0, 4, 2, 4}}},   // Q6_K
+     {11, {{0, 0, 4, 2, 4}, {0, 0, 4, 1, 4}, {0, 0, 1, 1, 1}, {1, 1, 1, 1, 1}}},   // Q3_K
+ };
++constexpr IlRows58 kIlRows58_1030[] = {   // gfx1030 (E1254); rows 4 runs as 2 at 5-8 columns
++    {23, {{1, 0, 2, 2, 2}, {1, 0, 4, 2, 2}, {1, 1, 1, 4, 4}, {1, 1, 1, 1, 1}}},   // IQ4_XS
++    {12, {{1, 0, 4, 4, 4}, {1, 0, 1, 1, 1}, {1, 4, 4, 4, 4}, {1, 4, 4, 4, 4}}},   // Q4_K
++    {13, {{1, 0, 1, 4, 4}, {1, 1, 1, 1, 1}, {4, 4, 4, 4, 4}, {1, 4, 4, 4, 4}}},   // Q5_K
++    {14, {{0, 0, 4, 4, 4}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {4, 2, 2, 2, 4}}},   // Q6_K
++    {11, {{2, 4, 4, 4, 4}, {1, 0, 1, 1, 2}, {1, 4, 4, 2, 2}, {1, 2, 4, 4, 4}}},   // Q3_K
++};
+ struct Il58Arch { int cc; const IlRows58* t; size_t n; };
+ constexpr Il58Arch kIl58Arch[] = {
+     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
+     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
++    {1030, kIlRows58_1030, sizeof(kIlRows58_1030) / sizeof(IlRows58)},   // gfx1030 (E1254)
+ };
+ // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
+ struct Il1Rows { int type; uint8_t r[5]; };
+@@ -3801,12 +3817,16 @@ constexpr Il1Rows kIl1Rows_80[] = {   // CMP 170HX, as kIlRows_80
+     {13, {0, 0, 0, 4, 1}},   // Q5_K
+     {11, {0, 0, 2, 2, 2}},   // Q3_K
+ };
++constexpr Il1Rows kIl1Rows_1030[] = {   // gfx1030 (E1254)
++    {23, {1, 1, 2, 2, 0}}, {12, {0, 1, 1, 2, 2}}, {13, {0, 1, 0, 2, 0}}, {14, {0, 1, 2, 1, 1}}, {11, {0, 1, 1, 2, 1}},
++};
+ struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
+ constexpr Il1Arch kIl1Arch[] = {
+     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
+     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
+     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
+     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
++    {1030, kIl1Rows_1030, sizeof(kIl1Rows_1030) / sizeof(Il1Rows)},   // gfx1030 (E1254)
+ };
+ bool il_env_on(const char* name) {
+     const char* v = std::getenv(name);
+@@ -3822,6 +3842,14 @@ bool il_89_opt_in() {
+     static const bool on = strata::mmvq_il_89_resolve(std::getenv("STRATA_MMVQ_IL_89"), false, 89, strata::qwen_defaults_026());
+     return on;
+ }
++// gfx1030 (RX 6900 XT, HIP, STRATA_HIP_MMVQ_IL=1030): E1254 mmvq_il_parity --bench --emit-table, cold, bitwise every cell
++constexpr IlRows kIlRows_1030[] = {
++    {23, {{0, 0, 0, 0, 0}, {2, 0, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // IQ4_XS
++    {12, {{1, 0, 1, 1, 1}, {1, 1, 2, 2, 2}, {1, 0, 1, 2, 2}}},   // Q4_K
++    {13, {{0, 0, 4, 4, 4}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}}},   // Q5_K
++    {14, {{1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}}},   // Q6_K
++    {11, {{0, 0, 2, 2, 2}, {1, 0, 1, 1, 1}, {1, 0, 2, 2, 2}}},   // Q3_K
++};
+ struct IlArch { int cc; const IlRows* t; size_t n; };
+ constexpr IlArch kIlArch[] = {
+     {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
+@@ -3834,6 +3862,7 @@ constexpr IlArch kIlArch[] = {
+     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
+     // was measured on an RTX 5070 (48 SMs) and stays that card's
+     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
++    {1030, kIlRows_1030, sizeof(kIlRows_1030) / sizeof(IlRows)},   // gfx1030 RX 6900 XT (E1254)
+ };
+ // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
+ // type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
+@@ -3904,6 +3933,15 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
+ }
+ namespace {
+ int il_cc() {
++#if defined(__HIPCC__)
++    static const int hip_cc = [] {
++        const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
++        // =1: upstream's sm_80 tables; =1030: the tables measured on an RX 6900 XT (E1254)
++        if (v == nullptr || std::atoi(v) == 0) return 0;
++        return std::atoi(v) == 1030 ? 1030 : 80;
++    }();
++    return hip_cc;
++#else
+     static int cc[16] = {};   // by device ordinal, 0 unknown
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+@@ -3922,6 +3960,7 @@ int il_cc() {
+         cudaGetLastError();
+     }
+     return cc[dev];
++#endif
+ }
+ int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
+ int il_pf_table(int type, int ncols, int n_out) {
+@@ -3955,6 +3994,21 @@ bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return
+ // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
+ bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+ bool il_arch_ok() {
++#if defined(__HIPCC__)
++    static const bool opt = [] {
++        const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
++        return v != nullptr && std::atoi(v) != 0;
++    }();
++    if (!opt) return false;
++    static int ok[16] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
++    if (ok[dev] == 0) {
++        cudaDeviceProp p;
++        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 1 : -1;
++    }
++    return ok[dev] > 0;
++#else
+     static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+@@ -3967,6 +4021,7 @@ bool il_arch_ok() {
+                     (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
+     }
+     return ok[dev] > 0;
++#endif
+ }
+ }  // namespace
+ 
+@@ -4001,7 +4056,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
+     launch_check();
+ }
+ 
+-#else  // HIP: no interleaved path
++#else  // STRATA_HIP_GFX906: no interleaved path
+ std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
+ void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
+     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");
+@@ -4017,6 +4072,6 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
+ }
+ void native_mmvq_il_tune(int) {}
+ void native_mmvq_il_pf(int) {}
+-#endif  // !__HIPCC__
++#endif  // !STRATA_HIP_GFX906
+ 
+ } // namespace strata::kernels
+diff --git a/engine/src/kernels/mmvq_il_parity.cpp b/engine/src/kernels/mmvq_il_parity.cpp
+index 04a5fb8f2..6b9eba374 100644
+--- a/engine/src/kernels/mmvq_il_parity.cpp
++++ b/engine/src/kernels/mmvq_il_parity.cpp
+@@ -85,7 +85,7 @@ double time_us(F fn, int reps, cudaStream_t s, G gap) {
+ }
+ // --persist: the matrix `w` (wbytes) persisting in L2 for every kernel on `s`; off: the window cleared
+ void persist_window(cudaStream_t s, void* w, std::size_t wbytes, bool on) {
+-#if !defined(STRATA_HIP_GFX906)
++#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)   // the L2 set-aside is CUDA only
+     cudaStreamAttrValue v{};
+     v.accessPolicyWindow.base_ptr = on ? w : nullptr;
+     v.accessPolicyWindow.num_bytes = on ? wbytes : 0;
+@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
+     }
+     cudaStream_t s;
+     cudaStreamCreate(&s);
+-#if !defined(STRATA_HIP_GFX906)
++#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+     if (g_persist || g_ab) {
+         int dev = 0, l2 = 0, maxp = 0, maxw = 0;
+         cudaGetDevice(&dev);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 72b1847ad..4acd33633 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -12589,6 +12589,10 @@ int main(int argc, char** argv) {
+             struct RfBatch { cudaEvent_t ev = nullptr; bool issued = false; std::vector<std::pair<int32_t, int32_t>> rows; std::vector<RfCopy> cp; };
+             std::vector<RfBatch> rf;
+             cudaStream_t rf_stream = nullptr;
++            // [claude] E1262 STRATA_COPY_ARBITER: refill rows whose copies were never issued because the slots were about to be
++            // used again (a new loan, the slot sessions, a cache resize); refilled later, when idle or after the next read,
++            // only into a slot still free then (rf_carry_ok)
++            std::vector<std::pair<int32_t, int32_t>> carry;
+         };
+         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
+         // per layer), otherwise max_blob each.
+@@ -15737,8 +15741,77 @@ int main(int argc, char** argv) {
+         // is in flight, no CUDA call reaches a card whose window may wait on this thread (issue #31) and the device tables
+         // are not uploaded (a synchronous copy) - so then only `only_dev`'s own batches move, and only while neither of its
+         // verifiers has a window in flight; with nothing in flight every card moves and the tables follow
+-        auto refill_async_poll = [&](bool wait, bool top_up = true, int only_dev = -1) -> int64_t {
++        // [claude] E1262 STRATA_COPY_ARBITER=1 (opt-in): a software priority for the background refill (E1262a/b: one chunk
++        // on the wire at a time keeps an announced foreground copy's extra wait at ~0.3 ms, where the whole refill queued
++        // on one stream made it wait for all of it).  With it: (1) one expert per refill batch and one batch on the wire;
++        // (2) refill_async_poll(true) - called only right before the slots are used again (a new loan, the slot sessions,
++        // a cache resize) - waits for the batch on the wire and moves the rest to the part's carry instead of copying
++        // experts that would be evicted again at once; (3) STRATA_SLOT_LAZY's release queues its refill here instead of
++        // waiting for it; (4) while no request is waiting, the serve loop issues the next batch every 250 us (next_line),
++        // and a request that comes stops it.  Carry rows go back only into a slot still free (rf_carry_take).
++        static const bool copy_arb = [] { const char* v = std::getenv("STRATA_COPY_ARBITER"); return v != nullptr && v[0] == '1'; }();
++        if (copy_arb)
++            std::fprintf(stderr, "strata serve: STRATA_COPY_ARBITER=1: background refills go one expert at a time, are left (carried) "
++                                 "when the slots are used again, and move while the engine waits for a request\n");
++        // the carry rows that may be refilled now, as one-expert batches: the expert still missing, its slot live and owned by
++        // no expert, not lent, not already queued, not in the slot sessions' region while it holds them.  None while a loan is
++        // out (its slots hold the prompt path's buffers).  A row whose slot another expert took is dropped (that expert stays
++        // on the CPU until a later loan's refill or the adaptive tier); a row in the held region waits.
++        auto rf_carry_take = [&](PfPart& p) -> size_t {
++            if (p.carry.empty() || !p.lent.empty() || p.cache == nullptr) return 0;
++            const int64_t live = p.cache->slots();
++            std::vector<char> owned((size_t) std::max<int64_t>(live, 0), 0);
++            for (int64_t l = p.lb; l < p.le; ++l)
++                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
++                    const int32_t sl = host_res[(size_t) (l * g.n_expert + ex)];
++                    if (sl >= 0 && sl < live) owned[(size_t) sl] = 1;
++                }
++            for (const PfPart::RfBatch& b : p.rf)
++                for (const auto& r : b.rows)
++                    if (r.second >= 0 && r.second < live) owned[(size_t) r.second] = 1;
++            const int64_t head = slot_lazy && slot_borrowed ? p.keep_head : 0;
++            const strata::core::OnDevice on(p.dev);
++            if (p.rf_stream == nullptr && cudaStreamCreateWithFlags(&p.rf_stream, cudaStreamNonBlocking) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return 0;
++            }
++            std::vector<std::pair<int32_t, int32_t>> keep;
++            size_t taken = 0;
++            for (const auto& [i, slot] : p.carry) {
++                if (host_res[(size_t) i] != strata::core::kNotResident) continue;   // back already
++                if (slot < head) { keep.emplace_back(i, slot); continue; }          // the slot sessions hold it
++                if (slot < 0 || slot >= live || owned[(size_t) slot]) continue;      // shrunk away, or taken
++                const int64_t l = i / g.n_expert;
++                const uint8_t* b = srcp->blob_stable(l, i % g.n_expert);
++                uint8_t* dst = p.cache->device_slot(slot);
++                if (b == nullptr || dst == nullptr) continue;
++                PfPart::RfBatch rb;
++                rb.rows.emplace_back(i, slot);
++                rb.cp.push_back({b, dst, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l)});
++                p.rf.push_back(std::move(rb));
++                owned[(size_t) slot] = 1;
++                ++taken;
++            }
++            p.carry.swap(keep);
++            return taken;
++        };
++        // reuse (STRATA_COPY_ARBITER, with wait): which slots are about to be used again - 0 all (a cache resize), 1 the
++        // loan's (outside the slot sessions' head region), 2 the head region (the slot sessions).  Only rows there are
++        // carried; the others keep landing (E1262c: carrying the region's rows at a loan left the next read without them)
++        auto refill_async_poll = [&](bool wait, bool top_up = true, int only_dev = -1, int reuse = 0) -> int64_t {
+             int64_t published = 0;
++            if (wait && copy_arb)   // [claude] E1262: the slots are about to be used again - what is not on the wire is carried
++                for (PfPart& p : pf_parts) {
++                    size_t w = 0;
++                    for (size_t k = 0; k < p.rf.size(); ++k) {
++                        bool reused = false;
++                        for (const auto& r : p.rf[k].rows)
++                            reused = reused || reuse == 0 || (reuse == 1 ? r.second >= p.keep_head : r.second < p.keep_head);
++                        if (p.rf[k].issued || !reused) { if (w != k) p.rf[w] = std::move(p.rf[k]); ++w; continue; }
++                        for (const auto& r : p.rf[k].rows) p.carry.push_back(r);
++                    }
++                    p.rf.resize(w);
++                }
+             bool any = false;
+             bool pl_busy = false;
+             if (pipe)
+@@ -15770,7 +15843,7 @@ int main(int argc, char** argv) {
+                 size_t live = 0;
+                 for (PfPart::RfBatch& b : p.rf) {
+                     if (b.issued) { ++live; continue; }
+-                    if (live >= kRfInflight) break;
++                    if (live >= (copy_arb ? (size_t) 1 : kRfInflight)) break;   // [claude] E1262: one on the wire
+                     bool ok = true;
+                     for (const PfPart::RfCopy& c : b.cp) {
+                         if (cudaMemcpyAsync(c.dst, c.src, c.nb, cudaMemcpyHostToDevice, p.rf_stream) != cudaSuccess) { ok = false; break; }
+@@ -15797,7 +15870,7 @@ int main(int argc, char** argv) {
+                 for (; k < p.rf.size(); ++k) {
+                     const strata::core::OnDevice on(p.dev);
+                     if (!p.rf[k].issued) {
+-                        if (!wait) break;
++                        if (!wait || copy_arb) break;   // [claude] E1262: under the arbiter a wait covers only the copy on the wire
+                         if (k > 0) { p.rf.erase(p.rf.begin(), p.rf.begin() + (std::ptrdiff_t) k); k = 0; }
+                         rf_top_up(p);
+                     }
+@@ -15809,6 +15882,7 @@ int main(int argc, char** argv) {
+                     any = true;
+                 }
+                 if (k > 0) p.rf.erase(p.rf.begin(), p.rf.begin() + (std::ptrdiff_t) k);
++                if (copy_arb && !wait && p.rf.empty()) rf_carry_take(p);   // [claude] E1262: the carried rows, when nothing else is queued
+                 if (!p.rf.empty() && top_up) { ++rf_topups; rf_top_up(p); }
+             }
+             (void) cudaGetLastError();   // a not-ready query is not an error
+@@ -16674,6 +16748,31 @@ int main(int argc, char** argv) {
+                 park_idle();
+                 lk.lock();
+             }
++            // [claude] E1262 STRATA_COPY_ARBITER: while nothing is asked, the background refill moves one expert per 250 us
++            // check (one copy on the wire at a time); a request that comes stops it after at most the copy on the wire
++            if (copy_arb) {
++                auto rf_any = [&] { for (const PfPart& p : pf_parts) if (!p.rf.empty() || (!p.carry.empty() && p.lent.empty())) return true; return false; };
++                const auto tp = Clock::now();
++                int64_t polls = 0, got = 0;
++                const bool entered = !ready() && rf_any();
++                while (!ready() && rf_any()) {
++                    lk.unlock();
++                    got += refill_async_poll(false);
++                    ++polls;
++                    lk.lock();
++                    bool queued = false;
++                    for (const PfPart& p : pf_parts) queued = queued || !p.rf.empty();
++                    if (!queued) break;   // nothing refillable is left (carry rows waiting for their slot stay)
++                    if (in_cv.wait_for(lk, std::chrono::microseconds(250), ready)) break;
++                }
++                if (rf_trace && entered) {
++                    size_t left = 0, carried = 0;
++                    for (const PfPart& p : pf_parts) { left += p.rf.size(); carried += p.carry.size(); }
++                    std::fprintf(stderr, "strata trace: COPY_ARBITER idle refill: %lld polls, %lld published in %.1f ms; %zu queued, %zu carried left%s\n",
++                                 (long long) polls, (long long) got, std::chrono::duration<double, std::milli>(Clock::now() - tp).count(),
++                                 left, carried, ready() ? " (a request came)" : "");
++                }
++            }
+             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
+             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
+             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
+@@ -17644,66 +17743,162 @@ int main(int argc, char** argv) {
+             return u * 1048576.0f - (float) slot_rank[(size_t) i];
+         };
+         int64_t slot_borrows = 0, slot_releases = 0;
++        // [claude] E1263 STRATA_SLOT_LAZY_FIT=1 (with STRATA_SLOT_LAZY): the region lends the slot sessions only the cache
++        // slots their sequences can write - a session sized for --kv-resident cells writes the head of each QSA layer's
++        // K/V and pooled rows for a shorter one (a reset stream map claims slots from 0 on) - and grows as they do:
++        // before a slot's prompt is copied or read in it, before windows that could pass the covered cells, and before a
++        // concurrent read (whose windows wait at the limit, as nothing may move under the read).  Unset: the whole region.
++        static const bool slot_fit = [] {
++            const char* v = std::getenv("STRATA_SLOT_LAZY_FIT");
++            return v != nullptr && v[0] == '1' && v[1] == '\0';
++        }();
++        int64_t slot_cells = 0;                    // the cells the slot sessions may hold while the region is lent
++        std::vector<std::vector<char>> slot_out;   // per stage, per region slot: given up to the slot sessions
++        if (slot_fit && slot_lazy) {
++            slot_out.resize(slot_room.size());
++            for (size_t k = 0; k < slot_room.size(); ++k) slot_out[k].assign((size_t) slot_room[k], 0);
++            std::fprintf(stderr, "strata generate: STRATA_SLOT_LAZY_FIT=1: the slot sessions take only the cache slots their "
++                                 "cells reach, grown in steps of 4096 cells\n");
++        }
++        const bool slot_fit_on = slot_fit && slot_lazy;
++        auto slot_fit_cells = [&](int64_t need) -> int64_t {
++            const int64_t c = (std::max<int64_t>(need, 0) + 1024 + 4095) / 4096 * 4096;
++            return std::min<int64_t>(c, o.max_context);
++        };
++        // the region slots of stage k the slot sessions write holding `cells` cells (all of them when not fitting)
++        auto slot_touch = [&](size_t k, int64_t cells) -> std::vector<char> {
++            const int64_t R = slot_room[k];
++            std::vector<char> m((size_t) R, 1);
++            if (!slot_fit_on || cells >= o.max_context) return m;
++            strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
++            const uintptr_t base = (uintptr_t) xc.device_slot(0);
++            std::vector<std::pair<uintptr_t, uintptr_t>> holes;
++            for (const auto& u : bslot_ss[k]) strata::core::session_holes(*u, g, cells, holes);
++            holes.emplace_back(base + (uintptr_t) slot_lazy_bytes[k] * bslot_ss[k].size(), base + (uintptr_t) xc.bytes_of(R));
++            std::sort(holes.begin(), holes.end());
++            std::vector<std::pair<uintptr_t, uintptr_t>> mg;   // merged
++            for (const auto& h : holes) {
++                if (h.second <= h.first) continue;
++                if (!mg.empty() && h.first <= mg.back().second) mg.back().second = std::max(mg.back().second, h.second);
++                else mg.push_back(h);
++            }
++            size_t j = 0;
++            for (int64_t sl = 0; sl < R; ++sl) {
++                const uintptr_t a = base + (uintptr_t) xc.bytes_of(sl), b = base + (uintptr_t) xc.bytes_of(sl + 1);
++                while (j < mg.size() && mg[j].second <= a) ++j;
++                if (j < mg.size() && mg[j].first <= a && mg[j].second >= b) m[(size_t) sl] = 0;   // inside one hole
++            }
++            return m;
++        };
+         // Before the first write into a slot session.  Each expert in the region moves into the slot of the coldest expert
+         // of ITS layer outside the region when it is hotter (a slot keeps its layer's blob size), else leaves the GPU: the
+         // cache then holds what a cache without the region would.  Then the residency goes up and the sessions are reset.
+-        auto slot_borrow = [&](std::string& e) -> bool {
+-            refill_async_poll(true);   // [claude] E751: no copy may still land in a slot the region takes
+-            if (!slot_lazy || slot_borrowed) return true;
++        // the experts in the region slots `take` marks (and not yet given) move into colder ones' slots outside the region
++        // or leave the GPU; with the current device set to stage k's
++        auto slot_evacuate = [&](size_t k, const std::vector<char>& take, int64_t& gave, int64_t& moved, std::string& e) -> bool {
++            strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
++            const auto& lay = strata::kernels::cpu::expert_layout();
++            int64_t lb = 0, le = 0;
++            slot_stage_layers(k, lb, le);
++            const int64_t R = slot_room[k];
++            std::vector<int32_t> own((size_t) R, -1);
++            std::vector<std::vector<std::pair<float, int32_t>>> cold((size_t) (le - lb));   // hottest first
++            for (int64_t l = lb; l < le; ++l)
++                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
++                    const int32_t i = (int32_t) (l * g.n_expert + ex);
++                    const int32_t sl = host_res[(size_t) i];
++                    if (sl < 0) continue;
++                    if (sl < R) { if (take[(size_t) sl]) own[(size_t) sl] = i; }
++                    else cold[(size_t) (l - lb)].emplace_back(slot_heat(i), i);
++                }
++            for (auto& c : cold)
++                std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++            for (int64_t sl = 0; sl < R; ++sl) {
++                if (!take[(size_t) sl]) continue;
++                if (slot_fit_on) slot_out[k][(size_t) sl] = 1;
++                const int32_t oi = own[(size_t) sl];
++                if (oi < 0) continue;
++                const int64_t l = oi / g.n_expert;
++                slot_room_layer[k][(size_t) sl] = (int32_t) l;
++                auto& c = cold[(size_t) (l - lb)];
++                if (!c.empty() && c.back().first < slot_heat(oi)) {
++                    const int32_t vi = c.back().second, vs = host_res[(size_t) vi];
++                    if (cudaMemcpyAsync(xc.device_slot(vs), xc.device_slot((int32_t) sl), (size_t) lay.blob_bytes(l),
++                                        cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
++                        e = "STRATA_SLOT_LAZY: moving an expert out of the slot region failed";
++                        return false;
++                    }
++                    host_res[(size_t) oi] = vs;
++                    host_res[(size_t) vi] = strata::core::kNotResident;
++                    c.pop_back();
++                    ++moved;
++                } else {
++                    host_res[(size_t) oi] = strata::core::kNotResident;
++                }
++                ++gave;
++            }
++            if (cudaDeviceSynchronize() != cudaSuccess) {
++                e = std::string("STRATA_SLOT_LAZY: moving experts failed: ") + cudaGetErrorString(cudaGetLastError());
++                return false;
++            }
++            return true;
++        };
++        // [claude] E1263: the slot sessions may hold `need` cells from now on (nothing in flight: the caller drained)
++        auto slot_grow = [&](int64_t need, std::string& e) -> bool {
++            if (!slot_fit_on || !slot_borrowed || need <= slot_cells) return true;
++            const int64_t cells = slot_fit_cells(need);
++            if (cells <= slot_cells) return true;
+             const auto t0 = Clock::now();
++            refill_async_poll(true, true, -1, 2);   // (no background copy may still land in a slot the region takes now)
+             adapt_quiesce();
+-            const auto& lay = strata::kernels::cpu::expert_layout();
+             int64_t gave = 0, moved = 0;
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+-                strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
+                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+-                int64_t lb = 0, le = 0;
+-                slot_stage_layers(k, lb, le);
+-                const int64_t R = slot_room[k];
+-                std::vector<int32_t> own((size_t) R, -1);
+-                std::vector<std::vector<std::pair<float, int32_t>>> cold((size_t) (le - lb));   // hottest first
+-                for (int64_t l = lb; l < le; ++l)
+-                    for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+-                        const int32_t i = (int32_t) (l * g.n_expert + ex);
+-                        const int32_t sl = host_res[(size_t) i];
+-                        if (sl < 0) continue;
+-                        if (sl < R) own[(size_t) sl] = i;
+-                        else cold[(size_t) (l - lb)].emplace_back(slot_heat(i), i);
+-                    }
+-                for (auto& c : cold)
+-                    std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+-                for (int64_t sl = 0; sl < R; ++sl) {
+-                    const int32_t oi = own[(size_t) sl];
+-                    if (oi < 0) continue;
+-                    const int64_t l = oi / g.n_expert;
+-                    slot_room_layer[k][(size_t) sl] = (int32_t) l;
+-                    auto& c = cold[(size_t) (l - lb)];
+-                    if (!c.empty() && c.back().first < slot_heat(oi)) {
+-                        const int32_t vi = c.back().second, vs = host_res[(size_t) vi];
+-                        if (cudaMemcpyAsync(xc.device_slot(vs), xc.device_slot((int32_t) sl), (size_t) lay.blob_bytes(l),
+-                                            cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+-                            e = "STRATA_SLOT_LAZY: moving an expert out of the slot region failed";
+-                            return false;
+-                        }
+-                        host_res[(size_t) oi] = vs;
+-                        host_res[(size_t) vi] = strata::core::kNotResident;
+-                        c.pop_back();
+-                        ++moved;
+-                    } else {
+-                        host_res[(size_t) oi] = strata::core::kNotResident;
+-                    }
+-                    ++gave;
+-                }
+-                if (cudaDeviceSynchronize() != cudaSuccess) {
+-                    e = std::string("STRATA_SLOT_LAZY: moving experts failed: ") + cudaGetErrorString(cudaGetLastError());
+-                    return false;
+-                }
++                if (cudaDeviceSynchronize() != cudaSuccess) { e = "STRATA_SLOT_LAZY_FIT: a device failed"; return false; }
++                std::vector<char> take = slot_touch(k, cells);
++                for (size_t sl = 0; sl < take.size(); ++sl) take[sl] = take[sl] && !slot_out[k][sl];
++                if (!slot_evacuate(k, take, gave, moved, e)) return false;
++            }
++            if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
++            for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
++                for (auto& u : bslot_ss[k]) strata::core::session_zero_grow(*u, g, slot_cells, cells, nullptr);
++                if (cudaDeviceSynchronize() != cudaSuccess) { e = "STRATA_SLOT_LAZY_FIT: zeroing the new cells failed"; return false; }
++            }
++            std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY_FIT: slot sessions grown from %lld to %lld cells (%lld more slots: "
++                                 "%lld experts moved, %lld left the GPU) in %.1f ms\n", (long long) slot_cells, (long long) cells,
++                         (long long) gave, (long long) moved, (long long) (gave - moved),
++                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
++            slot_cells = cells;
++            return true;
++        };
++        // [claude] E1263: the most cells a slot holds now (its position, its conversation) and whether its windows may go on
++        auto slot_cells_held = [&]() -> int64_t {
++            int64_t m = 0;
++            for (const BSlot& b : bs)
++                if (b.active || b.cached || b.partial) m = std::max<int64_t>(m, std::max<int64_t>(b.p, (int64_t) b.ids.size()));
++            return m;
++        };
++        auto slot_room_ok = [&]() { return !slot_fit_on || !slot_borrowed || slot_cells_held() + 512 <= slot_cells; };
++        auto slot_borrow = [&](std::string& e, int64_t need) -> bool {
++            refill_async_poll(true, true, -1, 2);   // [claude] E751: no copy may still land in a slot the region takes (E1262: reuse = the region)
++            if (!slot_lazy) return true;
++            if (slot_borrowed) return slot_grow(need, e);   // [claude] E1263
++            const auto t0 = Clock::now();
++            adapt_quiesce();
++            const int64_t cells = slot_fit_on ? slot_fit_cells(need) : o.max_context;
++            int64_t gave = 0, moved = 0;
++            for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
++                if (slot_fit_on) std::fill(slot_out[k].begin(), slot_out[k].end(), 0);
++                if (!slot_evacuate(k, slot_touch(k, cells), gave, moved, e)) return false;
+             }
+             if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                 for (auto& u : bslot_ss[k]) {
+-                    strata::core::session_zero(*u, g, nullptr, nullptr);
++                    if (slot_fit_on) strata::core::session_zero_cells(*u, g, cells, nullptr);   // [claude] E1263: only what they reach
++                    else strata::core::session_zero(*u, g, nullptr, nullptr);
+                     strata::core::session_reset_tables(*u, g);
+                 }
+                 if (cudaDeviceSynchronize() != cudaSuccess) {
+@@ -17712,10 +17907,12 @@ int main(int argc, char** argv) {
+                 }
+             }
+             slot_borrowed = true;
++            slot_cells = slot_fit_on ? cells : 0;
+             ++slot_borrows;
+             std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region lent (%lld slots: %lld experts moved to colder "
+-                                 "ones' slots, %lld left the GPU) in %.1f ms\n", (long long) gave, (long long) moved,
+-                         (long long) (gave - moved), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
++                                 "ones' slots, %lld left the GPU) in %.1f ms%s\n", (long long) gave, (long long) moved,
++                         (long long) (gave - moved), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
++                         slot_fit_on ? (" (" + std::to_string(cells) + " cells)").c_str() : "");
+             return true;
+         };
+         // When a solo request no longer needs the slots (none active; its own slot source, if any, already copied back):
+@@ -17739,6 +17936,7 @@ int main(int argc, char** argv) {
+                 for (const auto& [i, slot] : p.lent) lent_now[(size_t) i] = 1;
+             const auto& lay = strata::kernels::cpu::expert_layout();
+             int64_t filled_n = 0;
++            int64_t arb_queued = 0;   // [claude] E1262: rows left to the background queue
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                 strata::core::ExpertCache& xc = k == 0 ? xcache : stages[k - 1]->cache;
+                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+@@ -17747,7 +17945,18 @@ int main(int argc, char** argv) {
+                 std::vector<std::vector<std::pair<float, int32_t>>> want((size_t) (le - lb));   // coldest first (pop the hottest)
+                 std::vector<char> built((size_t) (le - lb), 0);
+                 std::vector<std::pair<int32_t, int32_t>> filled;
++                // [claude] E1262 STRATA_COPY_ARBITER: the region's refill goes to this cache's background queue (published as
++                // each copy lands) instead of being waited for here; without a prompt-path part for this cache, as before
++                PfPart* arb_p = nullptr;
++                if (copy_arb && k < pf_parts.size() && pf_parts[k].cache == &xc) {
++                    arb_p = &pf_parts[k];
++                    if (arb_p->rf_stream == nullptr && cudaStreamCreateWithFlags(&arb_p->rf_stream, cudaStreamNonBlocking) != cudaSuccess) {
++                        (void) cudaGetLastError();
++                        arb_p = nullptr;
++                    }
++                }
+                 for (int64_t sl = 0; sl < slot_room[k]; ++sl) {
++                    if (slot_fit_on && !slot_out[k][(size_t) sl]) continue;   // [claude] E1263: it kept its expert
+                     const int32_t l = slot_room_layer[k][(size_t) sl];
+                     if (l < lb || l >= le) continue;
+                     auto& w = want[(size_t) (l - lb)];
+@@ -17764,6 +17973,14 @@ int main(int argc, char** argv) {
+                     w.pop_back();
+                     const uint8_t* bl = srcp->blob_stable(l, i % g.n_expert);
+                     if (bl == nullptr) continue;
++                    if (arb_p != nullptr) {
++                        PfPart::RfBatch rb;
++                        rb.rows.emplace_back(i, (int32_t) sl);
++                        rb.cp.push_back({bl, xc.device_slot((int32_t) sl), (size_t) lay.blob_bytes(l)});
++                        arb_p->rf.push_back(std::move(rb));
++                        ++arb_queued;
++                        continue;
++                    }
+                     if (!refill_queued(xc, (int32_t) sl, bl, e, (int64_t) lay.blob_bytes(l))) return false;
+                     filled.emplace_back(i, (int32_t) sl);
+                 }
+@@ -17773,9 +17990,12 @@ int main(int argc, char** argv) {
+             }
+             if (res_upload() != cudaSuccess) { e = "STRATA_SLOT_LAZY: residency upload failed"; return false; }
+             slot_borrowed = false;
++            slot_cells = 0;
++            for (auto& v : slot_out) std::fill(v.begin(), v.end(), 0);
+             ++slot_releases;
+-            std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region back to the expert cache (%lld experts refilled) "
+-                                 "in %.1f ms\n", (long long) filled_n,
++            if (arb_queued > 0) refill_async_poll(false);   // [claude] E1262: the first background copy goes now
++            std::fprintf(stderr, "strata batch: STRATA_SLOT_LAZY: slot region back to the expert cache (%lld experts refilled, "
++                                 "%lld queued in the background) in %.1f ms\n", (long long) filled_n, (long long) arb_queued,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+             return true;
+         };
+@@ -17901,7 +18121,7 @@ int main(int argc, char** argv) {
+             }
+         };
+         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+-            if (!slot_borrow(e)) return false;   // [claude] STRATA_SLOT_LAZY
++            if (!slot_borrow(e, (int64_t) ids.size())) return false;   // [claude] STRATA_SLOT_LAZY (E1263: the cells it copies)
+             const int64_t upto = (int64_t) ids.size();
+ #if defined(STRATA_GPU_METAL)
+             // the running state and the K/V of the Metal window, not the session's device buffers
+@@ -19343,6 +19563,13 @@ int main(int argc, char** argv) {
+             }
+             if (batch_on() || (piped && pipe_inflight())) {
+                 if (!try_next_line(line)) {
++                    if (!slot_room_ok()) {   // [claude] E1263 STRATA_SLOT_LAZY_FIT: the next windows could pass the covered cells
++                        if (piped && !pipe_drain()) return 1;
++                        if (!slot_grow(slot_cells_held() + 512, err)) {
++                            std::fprintf(stderr, "strata batch: %s\n", err.c_str());
++                            return 1;
++                        }
++                    }
+                     if (!(piped ? pump(true) : batch_step())) return 1;
+                     continue;
+                 }
+@@ -20356,6 +20583,10 @@ int main(int argc, char** argv) {
+                     BSlot& sl = bs[(size_t) b];
+                     const bool from_ck = rd_ck != nullptr;
+                     if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
++                    if (!slot_grow(n + 512, err)) {   // [claude] E1263: the turn is read in the slot's own sessions
++                        std::printf("ERR %s\n", err.c_str());
++                        return 1;
++                    }
+                     if (from_ck)
+                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+@@ -21562,7 +21793,7 @@ int main(int argc, char** argv) {
+                     order.emplace_back(drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i], k);
+                 }
+                 std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+-                constexpr size_t kBatch = 256;
++                const size_t kBatch = copy_arb ? 1 : 256;   // [claude] E1262: one expert per batch under the arbiter
+                 PfPart::RfBatch cur;
+                 auto flush = [&]() -> bool {
+                     if (cur.rows.empty()) return true;
+@@ -21586,6 +21817,7 @@ int main(int argc, char** argv) {
+                 if (!flush()) return false;
+                 p.lent.clear();
+                 p.lent_chunk = 0;
++                if (copy_arb) rf_carry_take(p);   // [claude] E1262: rows an earlier refill left, behind this read's own
+                 return true;
+             };
+             auto refill = [&](std::string& e, bool may_async = false) -> bool {
+@@ -21661,7 +21893,7 @@ int main(int argc, char** argv) {
+             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
+             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+                 if (!mtp_tail_fence(e)) return false;   // [claude] STRATA_MTP_PREFILL_TAIL: a new loan re-lays the rows out
+-                refill_async_poll(true);   // [claude] E751: the previous prompt's background refill lands before slots are lent again
++                refill_async_poll(true, true, -1, 1);   // [claude] E751: the previous prompt's background refill lands before slots are lent again (E1262: reuse = the loan's slots)
+                 seg_lend = 0;
+                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+                 // [claude] STRATA_DP_LAZY: a read the DP path will take borrows its foreign sessions' rooms with its buffers;
+@@ -22307,6 +22539,9 @@ int main(int argc, char** argv) {
+                 // on both GPUs; the concurrent read would call the prompt path directly and read it on the layer pipeline
+                 const bool dp_read = dp_on && !batch_on() && dp_takes(b0 - a0 - dp_head(a0), o.prefill_chunk);
+                 if (piped && pr_conc && req_imgs.empty() && (b0 - a0) >= pr_conc_min && !dp_read) {   // (with no slot decoding it only watches for a BYIELD)
++                    // [claude] E1263 STRATA_SLOT_LAZY_FIT: nothing may move under the read, so the slots get their room for
++                    // the windows it runs beside now (an eighth of its tokens and 1024 more); a slot at the limit waits
++                    if (!slot_grow(slot_cells_held() + 1024 + (b0 - a0) / 8, e)) return false;
+                     // the drafter's prompt pass captures its graphs and grows its records at first use, and the
+                     // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
+                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
+@@ -22533,8 +22768,9 @@ int main(int argc, char** argv) {
+                         bool pump_ok = true;
+                         size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
+                         while (!done.load(std::memory_order_acquire)) {
+-                            const bool decoding = pump_ok && (batch_on() || pipe_inflight());
+-                            if (decoding) pump_ok = pump(true);
++                            const bool room = slot_room_ok();   // [claude] E1263: no new window past the covered cells
++                            const bool decoding = pump_ok && (pipe_inflight() || (batch_on() && room));
++                            if (decoding) pump_ok = pump(room);
+                             std::unique_lock<std::mutex> lk(in_mu);
+                             if (!decoding)   // nothing to pump: until the read ends or a line comes (both notify)
+                                 in_cv.wait_for(lk, std::chrono::milliseconds(2), [&] {
+diff --git a/engine/tests/hip/copy_arbiter_bench.cpp b/engine/tests/hip/copy_arbiter_bench.cpp
+new file mode 100644
+index 000000000..08615e9dc
+--- /dev/null
++++ b/engine/tests/hip/copy_arbiter_bench.cpp
+@@ -0,0 +1,145 @@
++// [claude] E1262: does a chunked, one-in-flight background keep a foreground copy's wait near one chunk?
++//
++// Per card: a 256 MiB background refill (3.5 MiB "experts") and a 3.5 MiB foreground copy (an expert the next window
++// needs).  The foreground copy is issued the moment the background has started, which is its worst case.
++//   alone      the foreground copy with nothing else on the card (the floor)
++//   naive-s0   the whole refill queued on the legacy stream first, foreground on the legacy stream (today's refill_queued)
++//   naive-s2   the whole refill queued on its own stream, foreground on the legacy stream (two streams, no arbiter)
++//   arb-<MiB>  the arbiter, chunk 1 / 4 / 16 MiB, foreground on the legacy stream
++// Also checks every byte the arbiter wrote, and reports how long the refill took in each mode.
++// Falsified (E1262) if arb-4 adds more than two chunks' time to the foreground copy.
++#include "strata/core/copy_arbiter.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++using Clock = std::chrono::steady_clock;
++static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
++
++#define CK(x)                                                                                 \
++    do {                                                                                      \
++        cudaError_t e_ = (x);                                                                 \
++        if (e_ != cudaSuccess) {                                                              \
++            std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); \
++            std::exit(1);                                                                     \
++        }                                                                                     \
++    } while (0)
++
++static double median(std::vector<double> v) {
++    std::sort(v.begin(), v.end());
++    return v.empty() ? 0 : v[v.size() / 2];
++}
++
++int main(int argc, char** argv) {
++    int ndev = 0;
++    CK(cudaGetDeviceCount(&ndev));
++    const int reps = argc > 1 ? std::max(1, std::atoi(argv[1])) : 7;
++    // argv[2] "big": the foreground is a 256 MiB upload (73 experts back to back, as a staging ring or a loan's
++    // upload), not one expert - does a second stream alone halve its bandwidth for the whole refill?
++    const bool big = argc > 2 && std::strcmp(argv[2], "big") == 0;
++    const size_t kExpert = (size_t) 3584 << 10, kRefill = (size_t) 256 << 20;
++    const size_t nexp = kRefill / kExpert;
++    const size_t nfg = big ? nexp : 1;
++    int fails = 0;
++    for (int dev = 0; dev < ndev; ++dev) {
++        CK(cudaSetDevice(dev));
++        uint8_t *hb = nullptr, *hf = nullptr, *db = nullptr, *df = nullptr;
++        CK(cudaHostAlloc((void**) &hb, nexp * kExpert, cudaHostAllocDefault));
++        CK(cudaHostAlloc((void**) &hf, nfg * kExpert, cudaHostAllocDefault));
++        CK(cudaMalloc((void**) &db, nexp * kExpert));
++        CK(cudaMalloc((void**) &df, nfg * kExpert));
++        for (size_t i = 0; i < nexp * kExpert; ++i) hb[i] = (uint8_t) (i * 131 + 7);
++        std::memset(hf, 5, nfg * kExpert);
++        cudaStream_t s2;
++        CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
++        auto fg = [&]() {   // the foreground copy as refill_queued issues it: legacy stream, then the caller waits
++            const auto t = Clock::now();
++            for (size_t i = 0; i < nfg; ++i)
++                CK(cudaMemcpyAsync(df + i * kExpert, hf + i * kExpert, kExpert, cudaMemcpyHostToDevice, nullptr));
++            CK(cudaStreamSynchronize(nullptr));
++            return ms_since(t);
++        };
++        for (int w = 0; w < 3; ++w) fg();   // warm the path
++        struct Row { std::string name; std::vector<double> fg, all; };
++        std::vector<Row> rows;
++        {
++            Row r{"alone", {}, {}};
++            for (int k = 0; k < reps; ++k) r.fg.push_back(fg());
++            rows.push_back(r);
++        }
++        for (int mode = 0; mode < 2; ++mode) {
++            Row r{mode == 0 ? "naive-s0" : "naive-s2", {}, {}};
++            for (int k = 0; k < reps; ++k) {
++                CK(cudaDeviceSynchronize());
++                const auto t0 = Clock::now();
++                cudaStream_t s = mode == 0 ? nullptr : s2;
++                for (size_t i = 0; i < nexp; ++i)
++                    CK(cudaMemcpyAsync(db + i * kExpert, hb + i * kExpert, kExpert, cudaMemcpyHostToDevice, s));
++                r.fg.push_back(fg());
++                CK(cudaDeviceSynchronize());
++                r.all.push_back(ms_since(t0));
++            }
++            rows.push_back(r);
++        }
++        for (size_t chunk_mib : {1, 4, 16}) {
++            Row r{"arb-" + std::to_string(chunk_mib), {}, {}};
++            for (int k = 0; k < reps; ++k) {
++                CK(cudaDeviceSynchronize());
++                CK(cudaMemset(db, 0, nexp * kExpert));
++                CK(cudaDeviceSynchronize());
++                strata::core::CopyArbiter arb;
++                std::string err;
++                if (!arb.open(dev, chunk_mib << 20, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
++                for (size_t i = 0; i < nexp; ++i)
++                    arb.post({db + i * kExpert, hb + i * kExpert, kExpert}, i % 4 == 0 ? strata::core::CopyArbiter::B1
++                                                                                     : strata::core::CopyArbiter::B2);
++                const auto t0 = Clock::now();
++                if (arb.pump(err) < 0) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }   // a chunk on the wire
++                arb.foreground_begin();
++                r.fg.push_back(fg());
++                arb.foreground_end();
++                while (!arb.idle())
++                    if (arb.pump(err) < 0) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
++                r.all.push_back(ms_since(t0));
++                std::vector<uint8_t> back(nexp * kExpert);
++                CK(cudaMemcpy(back.data(), db, back.size(), cudaMemcpyDeviceToHost));
++                if (std::memcmp(back.data(), hb, back.size()) != 0) {
++                    std::fprintf(stderr, "CUDA%d arb-%zu: bytes differ after the refill\n", dev, chunk_mib);
++                    ++fails;
++                }
++            }
++            rows.push_back(r);
++        }
++        const double floor = median(rows[0].fg);
++        std::printf("CUDA%d: foreground %.1f MiB, background %zu MiB, %d reps (median)\n", dev, nfg * kExpert / 1048576.0,
++                    kRefill >> 20, reps);
++        std::printf("  %-9s %10s %10s %12s\n", "mode", "fg ms", "fg +ms", "refill ms");
++        for (const Row& r : rows)
++            std::printf("  %-9s %10.3f %10.3f %12.1f\n", r.name.c_str(), median(r.fg), median(r.fg) - floor,
++                        r.all.empty() ? 0.0 : median(r.all));
++        // falsification: arb-4's extra wait vs two 4 MiB chunks at the refill's own rate
++        const double rate = (double) kRefill / (median(rows[1].all) / 1000.0);   // bytes/s, naive-s0
++        const double two_chunks_ms = 2.0 * (4u << 20) / rate * 1000.0;
++        const double extra4 = median(rows[4].fg) - floor;
++        if (!big)
++            std::printf("  arb-4 extra %.3f ms vs two chunks %.3f ms: %s\n", extra4, two_chunks_ms,
++                        extra4 <= two_chunks_ms ? "holds" : "FALSIFIED");
++        else
++            std::printf("  big foreground: naive-s2 %.1f ms vs arb-4 %.1f ms (alone %.1f)\n", median(rows[2].fg), median(rows[4].fg), floor);
++        CK(cudaStreamDestroy(s2));
++        CK(cudaFree(db));
++        CK(cudaFree(df));
++        CK(cudaFreeHost(hb));
++        CK(cudaFreeHost(hf));
++    }
++    if (fails) return 1;
++    std::puts("copy arbiter bench: bytes checked");
++    return 0;
++}
+diff --git a/engine/tests/hip/session_composition.cpp b/engine/tests/hip/session_composition.cpp
+new file mode 100644
+index 000000000..d374c860f
+--- /dev/null
++++ b/engine/tests/hip/session_composition.cpp
+@@ -0,0 +1,32 @@
++// [claude] E1263: what a slot session is made of, per stage, at the production geometry - the part that does not
++// depend on the cells used (GDN state, buffers, tables) and the K/V pools that a short request touches only in part.
++// usage: session_composition <model.gguf> <max_context> <kv_resident> <layer_lo> <layer_hi>
++#include "strata/artifact/gguf_reader.hpp"
++#include "strata/core/family_layout.hpp"
++#include "strata/core/layer.hpp"
++#include "strata/core/session.hpp"
++#include <cstdio>
++#include <cstdlib>
++int main(int argc, char** argv) {
++    if (argc < 6) { std::fprintf(stderr, "usage: %s model.gguf max_context kv_resident lo hi\n", argv[0]); return 2; }
++    strata::GgufFile f(argv[1]);
++    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
++    int64_t K = 0;
++    std::string err;
++    if (!strata::core::geometry_from_gguf(f, g, K, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
++    const int64_t mc = std::atoll(argv[2]), kvr = std::atoll(argv[3]), lo = std::atoll(argv[4]), hi = std::atoll(argv[5]);
++    strata::core::qsa_set_kv_int8(true);
++    auto at = [&](int64_t res) {
++        strata::core::qsa_set_kv_resident(res);
++        return strata::core::session_bytes(g, mc, K, lo, hi, true);
++    };
++    const uint64_t full = at(kvr);
++    std::printf("layers [%lld, %lld): session %.1f MiB at kv_resident %lld (n_layers %lld, qsa interval %lld)\n", (long long) lo,
++                (long long) hi, full / 1048576.0, (long long) kvr, (long long) g.n_layers, (long long) g.qsa_interval);
++    std::printf("  gdn buffers %.1f MiB, moe buffers %.1f MiB, block buffers %.1f MiB, qsa buffers %.1f MiB\n",
++                strata::core::gdn_buffers_bytes(g) / 1048576.0, strata::core::moe_buffers_bytes(g, K) / 1048576.0,
++                strata::core::block_buffers_bytes(g) / 1048576.0, strata::core::qsa_buffers_bytes(g, mc) / 1048576.0);
++    for (int64_t r : {1024LL, 4096LL, 8192LL, 16384LL, 32768LL})
++        std::printf("  kv_resident %6lld: session %.1f MiB\n", (long long) r, at(r) / 1048576.0);
++    return 0;
++}
+-- 
+2.53.0
+

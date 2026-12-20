@@ -257,3 +257,16 @@ One commit on top of `0014`; the tip of [`Vop3p/Strata:prod/a2fn`](https://githu
 
 All opt-in; unset, the default path is unchanged.
 
+## `0016-a2fn-fit-flash-next-2x6900xt.patch` - Flash-Next production since 12-20 afternoon
+
+One diff on top of `0015` (the nine commits of [`Vop3p/Strata:prod/a2fn-fit`](https://github.com/Vop3p/Strata/tree/prod/a2fn-fit) squashed; the branch is `prod/a2fn` + those commits). Build as `0015`. Numbers: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md).
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_SLOT_LAZY_FIT=1` (with `STRATA_SLOT_LAZY`) | concurrent slot sessions borrow only the expert-cache slots their written cells reach (rounded up to 4,096 cells, grown in place), not the full `--kv-resident` region; the release refills only the slots moved | two 8K requests at once: 936 → 278–332 slots moved, release 138 → 41–66 ms, the request that carries on resumes 85–105 ms sooner; concurrent batch throughput +3–8%; 0 differing slots (E1263); **on in production** |
+| `STRATA_COPY_ARBITER=1` | background host → VRAM refills one expert at a time, yielding to an announced foreground copy | single test: a 256 MiB foreground copy waits +0.31 ms instead of +19.4 ms; whole model: correct, but the request right after is ~190 ms slower because the deferred experts are the ones it needs (E1262); not enabled |
+| `STRATA_HIP_MMVQ_IL=1` / `=1030` | upstream `dee27396e`'s interleaved GEMV on HIP Wave32, with rows-per-warp tables measured on an RX 6900 XT (`=1030`) | edit-style decode +1.7%, texts identical (E1260); plain text no difference; not enabled |
+| `STRATA_MTP_TRIM_TAIL=1` | skip uploading a draft pack's unused trailing `token_embd` / `output` tables | built, not measured (Flash-Next's draft pack has no such tables; for Qwen4 a trimmed pack is used instead) |
+
+Also `tests/hip/session_composition` (what a slot session holds per cell) and `tests/hip/copy_arbiter_bench`. All opt-in; unset, the default path is unchanged.
+

@@ -15,6 +15,32 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-20): the prompt loan sized for the read, and a smaller draft pack
+
+Two production changes since the 12-19 section. Neither changes the output.
+
+**The loan sized for the read (`STRATA_LOAN_FIT=1`, production since 12-19 21:26).** A data-parallel read borrowed a K/V staging pool and a foreign session sized for `--max-context` (1M), whatever the prompt length. Both are now sized for the read's end, rounded up to 16,384 cells. Effects:
+
+- Loan per card: 4,798 → 2,874 MiB at 16K and 6,972 → 5,064 MiB at 32K (K/V staging 1,120 → 81 MiB, foreign session about 1,020 → 136 MiB).
+- Refill afterwards, both cards: 1,171–1,196 slots (72–74 ms) → 0 at 16K; 3,903–3,928 (238–240 ms) → 1,504–1,530 (93–95 ms) at 32K.
+- First token: **16K 2.829 → 2.734 s (−3.4%)**, **32K 5.512 → 5.349 s (−3.0%)**. Two pairs, same direction; decode the same tier; all 16 texts identical across the four arms (E1232).
+
+That A/B ran at parallel 1. At the production parallel 2, the conversation slots take part of the main card's spare room (1,488 spare slots instead of 2,305), so some refill remains after a read: 560–799 slots at 16K, 3,310–3,550 at 32K (E1236).
+
+**A smaller draft pack (production since 12-20 13:54).** The draft pack carried a full `token_embd` and `output` table (1.03 GiB) that the draft layer never reads. Without them, the draft layer takes **927 MiB of VRAM instead of 1,958** and the last card gains 650 cache slots. On two cards all hot experts were already resident, so speed is unchanged: prompt 3,601 / 6,127 / 6,337 → 3,594 / 6,131 / 6,323 at 4K / 16K / 32K, and 7 of 7 texts and every accepted-draft count are identical (E1253). On one card the extra 629 slots raise the decode hit rate by 0.8–1.1 points; prompt reads are +0.4–1.5% faster (2,860 / 3,268 / 3,328 / 3,371 at 4K / 16K / 32K / 64K) and decode is the same tier. Production check: two starts per slot, correct answers, the last card still not low on VRAM (E1259).
+
+**The layer split stays at 23.** With the card's room changed, we re-measured the split on the trimmed pack.
+
+| Split | Config | 4K prompt | Decode |
+|---|---|---|---|
+| 22 | parallel 1 (E1257) | +1.8% | −0–0.3% |
+| 22 | production config (E1258) | +1.2% | −0–0.6% |
+| 24 | parallel 1 (E1257) | −0.8% (32K −1.0%) | −0.1–0.8% |
+
+All hot experts fit with every split. Moving one layer to the first card trades prompt reads for decode, and neither trade reached the bar. A fit of the 12-18 split data had predicted +0.7% decode at 24 (an estimate); the measurement went the other way, so that model is missing a term.
+
+**Source for this section:** both switches are in [`patches/strata/0015`](../patches/strata/README.md) (`STRATA_LOAN_FIT`) and [`0016`](../patches/strata/README.md) (`STRATA_MTP_TRIM_TAIL`, which does the same trimming in code; not measured; production uses the trimmed pack instead). Production = the 12-19 settings + `STRATA_LOAN_FIT=1`, with `--mtp` pointing to the trimmed pack.
+
 ## Update (2026-12-20): one card
 
 **Result:** the same build on **one** RX 6900 XT (16 GB) reads a prompt at **2,817 / 3,254 / 3,311 / 3,353 tok/s** at 4K / 16K / 32K / 64K and decodes at **121–128 tok/s**. That is 54% of the two-card read at 32K and 72–81% of the two-card decode.
@@ -279,6 +305,8 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I credited the spare slots with making 32K output reproducible across starts** without checking the slot counts. The 32K difference comes from the first start having no VRAM calibration, which changes the stage card's slot count; it is on the decode side and still unexplained.
 - **I read a truncated log line as a measurement.** I cut log lines at 150 characters and reported that incremental parks reused almost nothing (`reused_kv_bytes=3495`); the full line said 350,306,944. Read one whole line before quoting a number from filtered output.
 - **I shared a persistent spill directory between cold starts twice in one day.** Once the SSD tier was back on, the second start adopted the first start's conversations and read 4K at "10,375 tok/s". Every cold start in a benchmark gets an empty spill directory.
+- **I copied a benchmark script without its model line (12-19).** The run counted tokens with Flash-Next's tokenizer and had to be repeated (about 10 minutes of GPU).
+- **I queued layer-split arms without checking the closed-directions list (12-20).** Splits below 23 had been measured and closed on 12-18. The trimmed pack frees room only on the last card, so it did not change either reason they were closed; the 22 arm could only confirm the old result.
 
 ## Changelog
 
@@ -288,3 +316,4 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - 2026-12-18: update section for the prompt attention of PR #10118 at FP32-level error (E1153-E1169), patch 0012, two more mistakes.
 - 2026-12-18 (night): update section for the main card's spare slots, the fused hyper-connection read and dense int8 split-K (E1171-E1187), patch 0013, benchmark-protocol table for both files, two more mistakes.
 - 2026-12-19: update section for the data-parallel head window and loan step, idle park, checkpoint at restore (E1198-E1216), the conversation cache across a restart, patch 0014, two more mistakes.
+- 2026-12-20: update section for the prompt loan sized for the read (E1232-E1236) and the trimmed draft pack with the layer-split re-check (E1253, E1257-E1259); two more mistakes.
