@@ -15,6 +15,14 @@
 
 这里的 llama.cpp 是支持 Qwen4 的 59b716523 版：`-sm layer`、q8_0 KV、MTP 草稿 2 个 token，n-gram 表从磁盘懒加载。数据见 [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv)，逐步提速见 [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv)。
 
+## 更新（2026-12-21）：生产补丁迁移到 Strata 0.2.36（分支已就绪，尚未上线）
+
+**结论：** Qwen4 引擎重放到上游 **v0.2.36**（分支 [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236)，补丁 [`0017`](../patches/strata/README.md)，与 Flash-Next 同一分支）后与生产持平。读 prompt 4K / 16K / 32K，两对（生产 P / 迁移 M，每臂冷启动，parallel 1）：P 3,538–3,572 / 6,015–6,074 / 6,276–6,316，M 3,583–3,781 / 6,017–6,076 / 6,291–6,318：**4K 约快 3%，16K、32K 在 ±0.5% 内**。解码同档（M 153–173，P 151–178）。四臂 0 停转；12 题门两边没过的是同样四题（8/12）；`reasoning_effort` 设 medium、high 或不传都正常回答。
+
+输出不逐字节相同：上游改了 Qwen4 路径的一部分。探针（8 段对话、4,072 个打分位置）平均 NLL 4.3007 对 4.3111（−0.010；配对 95% 区间 −0.056 到 +0.036，在噪声地板内）。迁移版两次运行逐字节相同，所以差异来自代码，不是随机波动。
+
+分支上还有 **`STRATA_HCP_CSGPR=1`**（常驻 hyper-connection 内核最后一段经标量寄存器读权重）：Qwen4 解码两对 +1.3–1.6%，输出逐字节相同（E1269f）；迁移 json 两个模型都开。迁移需要的设置（最重要的是 `STRATA_HIP_DYNAMIC_QUEUES=1`）列在 [linux-dual-6900xt.zh-CN.md](linux-dual-6900xt.zh-CN.md)。
+
 ## 更新（2026-12-20）：读 prompt 的借用按读长定大小，以及精简草稿包
 
 12-19 那节之后生产又有两处变化，都不改变输出。

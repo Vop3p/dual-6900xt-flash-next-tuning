@@ -15,6 +15,14 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-21): the production patches on Strata 0.2.36 (branch ready, not in production yet)
+
+**Result:** the Qwen4 engine replayed onto upstream **v0.2.36** (branch [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236), patch [`0017`](../patches/strata/README.md); the same branch as Flash-Next) matches production. Prompt at 4K / 16K / 32K, two pairs (production P / migrated M, cold start each, parallel 1): P 3,538–3,572 / 6,015–6,074 / 6,276–6,316, M 3,583–3,781 / 6,017–6,076 / 6,291–6,318: **4K about +3%, 16K and 32K within ±0.5%**. Decode is the same range (M 153–173, P 151–178). 0 stalls in four arms; the 12-question gate fails the same four questions on both (8/12); `reasoning_effort` medium / high / unset all answer.
+
+The output is not byte-identical: upstream changed parts of the Qwen4 path. On the probe (8 chats, 4,072 scored positions) mean NLL is 4.3007 against 4.3111 (−0.010; paired 95% interval −0.056 to +0.036, inside the noise floor). Two runs of the migrated build are byte-identical, so the difference is the code, not run-to-run noise.
+
+Also on the branch: **`STRATA_HCP_CSGPR=1`** (the persistent hyper-connection kernel's last stage reads its weights through scalar registers): Qwen4 decode +1.3–1.6% in two pairs, byte-identical output (E1269f); the migration json turns it on for both models. The settings the migration needs (`STRATA_HIP_DYNAMIC_QUEUES=1` above all) are listed in [linux-dual-6900xt.md](linux-dual-6900xt.md).
+
 ## Update (2026-12-20): the prompt loan sized for the read, and a smaller draft pack
 
 Two production changes since the 12-19 section. Neither changes the output.

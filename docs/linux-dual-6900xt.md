@@ -9,6 +9,19 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
+## Update (2026-12-21): the production patches on Strata 0.2.36 (branch ready, not in production yet)
+
+**Result:** both production engines, replayed onto upstream **v0.2.36** (99 commits, branch [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236), patch [`0017`](../patches/strata/README.md)), match the current production build. Flash-Next prompt at 4K / 16K / 32K, two pairs (production P / migrated M, cold start each, parallel 1): P 1,296–1,424 / 2,915–2,941 / 3,167–3,199, M 1,294–1,418 / 2,838–2,928 / 3,186–3,190, **within 1%**, same direction in both pairs. The probe (8 chats, 4,072 scored positions) is **byte-identical** to production. 12/12 sanity, 0 stalls in four arms. Qwen4 numbers are in [qwen4-35b.md](qwen4-35b.md).
+
+**Three things the migration needs, each found by measuring:**
+- **`STRATA_HIP_DYNAMIC_QUEUES=1`.** 0.2.36 starts HIP with dynamic hardware queues off. With the two-card DP read, card 1's copies and kernels then share one hardware queue and the prompt read loses 11–19%. Setting the switch back restores it; turning it off on the old build reproduces the loss.
+- **`STRATA_RDNA2_PERF=0` for Flash-Next.** The new RDNA2 preset changes Flash-Next's numerics (NLL +0.108 on the probe, outside the 0.06 noise floor). With the preset off the output is byte-identical to production. Switching the preset on or off made no speed difference here (E1265, E1271ze).
+- **The expert refill after a read copies on stream 0 without a sync per copy.** The replayed refill had picked up a per-copy sync; that alone cost Flash-Next 6% of prompt speed at 32K (the gap sat between the end of the read and the first token). `STRATA_REFILL_KC_STREAM=1` keeps the old behaviour for comparison.
+
+A hang found on the way: the replayed resident-table upload had become a copy kernel plus a sync, which waited on the compute queue while a pipelined decode window's spin kernel was in flight (both sides waiting). Reverted to a plain `cudaMemcpy`; 0 stalls since.
+
+**Not switched yet:** production still runs the 12-20 builds. Upstream has since released 0.2.37 (a large Qwen4 engine update); the branch is being rebased onto it first.
+
 ## Update (2026-12-20, afternoon): slot sessions take only the cache slots they write; the picture encoder returns its VRAM after 1 s
 
 **Result:** with two requests at once, each slot session now borrows only the expert-cache slots its written cells reach. For two concurrent 8K requests the borrow moves **278–332 cache slots instead of 936**, the release takes **41–66 ms instead of 138 ms**, and the request that carries on after the other one finishes resumes **85–105 ms sooner** (about −33%). Single requests are unchanged (an 8K prompt reads in 4.1–4.2 s in both arms). The byte-by-byte check of every resident cache slot after each refill found 0 differing slots in 24 checks; 0 faults, 0 stalls.

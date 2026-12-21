@@ -270,3 +270,16 @@ One diff on top of `0015` (the nine commits of [`Vop3p/Strata:prod/a2fn-fit`](ht
 
 Also `tests/hip/session_composition` (what a slot session holds per cell) and `tests/hip/copy_arbiter_bench`. All opt-in; unset, the default path is unchanged.
 
+
+## `0017-v0236-migration-2x6900xt.patch` - both production engines on upstream 0.2.36 (ready, not in production yet)
+
+One diff against upstream tag `v0.2.36` (the 99 commits of [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236): the production patches replayed onto 0.2.36, plus the fixes the replay needed; local build scripts dropped). Build with `-DSTRATA_GEOMETRY=flash_next` or `q4_lite` for gfx1030. Numbers: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md), [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+| Switch | What it does | Measured here |
+|---|---|---|
+| `STRATA_HIP_DYNAMIC_QUEUES=1` | starts HIP with dynamic hardware queues, as before 0.2.36 | without it the two-card DP read loses 11–19% (card 1's copies and kernels share one queue); **needed** |
+| `STRATA_RDNA2_PERF=0` (Flash-Next) | keeps 0.2.36's RDNA2 preset off | with the preset Flash-Next's NLL is +0.108; off, byte-identical to production; the preset makes no speed difference here |
+| `STRATA_REFILL_KC_STREAM=1` | the old per-copy-synced refill after a read (default now: copies on stream 0, no per-copy sync) | the synced refill cost Flash-Next 6% of prompt speed at 32K; for comparison only |
+| `STRATA_HCP_CSGPR=1` | the persistent hyper-connection kernel's last stage reads its weights through scalar registers | Qwen4 decode +1.3–1.6%, byte-identical (E1269f); Flash-Next unchanged; on in the migration json |
+
+All other switches as in `0005`–`0016`; unset, the default path is unchanged.
