@@ -250,7 +250,7 @@ One commit on top of `0014`; the tip of [`Vop3p/Strata:prod/a2fn`](https://githu
 |---|---|---|
 | `STRATA_SPILL_READ_GAIN` / `_READ_POOL` (+ `_READ_NOZERO`, `_READ_AHEAD`) | read a conversation back from the SSD tier only when that beats re-reading it; read into the park pools' resident memory | Qwen4 128K restart first token ~2.1 → 1.15 s |
 | `STRATA_LOAN_FIT=1` | the K/V staging pool and the data-parallel foreign session sized for the read's end, not `--max-context` | Qwen4 first token 16K −3.4%, 32K −3.0%, bit-identical |
-| `STRATA_FP16_LAZY=1` | the FP16 expert path's buffers stay out of the prompt loan | part of the loan group |
+| `STRATA_FP16_LAZY=1` | the FP16 expert path's buffers stay out of the prompt loan | **do not enable (off here since 12-22)**: with little free VRAM the late allocation fails and the engine exits (16 crashes in production) |
 | `STRATA_DENSE_I8_QV3` (any K % 128) | the one-read rotated activation quantization now covers Flash-Next's K 2,560 / 6,144 / 10,240 / 640 | bitwise to v2 |
 | `STRATA_PROMPT_ATTN_RDNA2=10` | mode 8 with q's low part as one int8 digit on `v_dot4` | single kernel −18%, read +1.1–1.9%; not bitwise; not enabled |
 | `STRATA_PF_HC_REGION_SKEW` / `_AT` / `_HOLD` | placement experiments and a diagnostic | not used |
@@ -258,6 +258,8 @@ One commit on top of `0014`; the tip of [`Vop3p/Strata:prod/a2fn`](https://githu
 All opt-in; unset, the default path is unchanged.
 
 ## `0016-a2fn-fit-flash-next-2x6900xt.patch` - Flash-Next production since 12-20 afternoon
+
+> **12-22:** build from the branch, not from this patch alone. [`54bb609ef`](https://github.com/Vop3p/Strata/commit/54bb609ef) on `prod/a2fn-fit` fixes a first-request hang and two prompt-loan bugs that this patch still has.
 
 One diff on top of `0015` (the nine commits of [`Vop3p/Strata:prod/a2fn-fit`](https://github.com/Vop3p/Strata/tree/prod/a2fn-fit) squashed; the branch is `prod/a2fn` + those commits). Build as `0015`. Numbers: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md).
 

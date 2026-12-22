@@ -47,7 +47,7 @@
 | 步骤 | 效果 |
 |---|---|
 | 双卡读旧 K/V 修复（`STRATA_DP_KV_RESET=2`） | 这里逐字节不变 |
-| 借用组（`CONC_READ_CHUNK`、`DP_LOAN_STEP`、`LOAN_FIT`、`FP16_LAZY`、`EMB_REUSE_ACCOUNT`） | 读更快，逐字节不变 |
+| 借用组（`CONC_READ_CHUNK`、`DP_LOAN_STEP`、`LOAN_FIT`、`FP16_LAZY`、`EMB_REUSE_ACCOUNT`） | 读更快，逐字节不变。**12-22：`FP16_LAZY` 已关回**，剩余显存少时会让引擎退出 |
 | int8 组（`HC_QF`、`DENSE_I8_SPLITK`、`DENSE_I8_QV3`） | 读更快；NLL +0.16，不显著 |
 | 读 prompt 注意力模式 1 → 8（`STRATA_PROMPT_ATTN_RDNA2=8`） | 读更快；**NLL −0.36，8 段全部变好（t −4.4）** |
 | 草稿层宽组（`STRATA_MTP_PREFILL_WIDE=128`） | +3.5~4.1%，主输出逐字节不变 |

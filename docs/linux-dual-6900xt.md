@@ -47,7 +47,7 @@ The prompt-path work of the last two weeks was done on Qwen4-35B-A3B (see [docs/
 | Step | Effect |
 |---|---|
 | stale K/V fix for the two-card read (`STRATA_DP_KV_RESET=2`) | byte-identical here |
-| loan group (`CONC_READ_CHUNK`, `DP_LOAN_STEP`, `LOAN_FIT`, `FP16_LAZY`, `EMB_REUSE_ACCOUNT`) | faster reads, byte-identical |
+| loan group (`CONC_READ_CHUNK`, `DP_LOAN_STEP`, `LOAN_FIT`, `FP16_LAZY`, `EMB_REUSE_ACCOUNT`) | faster reads, byte-identical. **12-22: `FP16_LAZY` is off again**, it ends the engine when little VRAM is free |
 | int8 group (`HC_QF`, `DENSE_I8_SPLITK`, `DENSE_I8_QV3`) | faster reads; NLL +0.16, not significant |
 | prompt attention mode 1 → 8 (`STRATA_PROMPT_ATTN_RDNA2=8`) | faster reads; **NLL −0.36, all 8 chats better (t −4.4)** |
 | wide draft-layer groups (`STRATA_MTP_PREFILL_WIDE=128`) | +3.5–4.1%, main output byte-identical |
