@@ -9,7 +9,31 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
-## Update (2026-12-21): the production patches on Strata 0.2.36 (branch ready, not in production yet)
+## Update (2026-12-23): production on Strata 0.2.38
+
+**Result:** Flash-Next now runs on upstream **v0.2.38** plus our patches (branch [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch [`0018`](../patches/strata/README.md)), the same source tree as Qwen4. It is not faster. It fixes two bugs and ends the split between two old trees.
+
+| | before (0.2.17 + patches) | 0.2.38 + patches |
+|---|---:|---:|
+| prompt 4K, tok/s | 1,294–1,387 | 1,293–1,407 |
+| prompt 16K | 2,907–2,933 | 2,883–2,913 |
+| prompt 32K | 3,146–3,192 | 3,162–3,164 |
+| decode, ms per window | 21.7–22.1 | 21.6–21.9 |
+| 12 sanity questions | 12/12 | 12/12 |
+| two fresh 8K prompts at once, both done | 15.1 s | 15.0–15.2 s |
+| a fresh 15K prompt while the other slot writes, both done | 17.9 s (one start) | 17.9–18.6 s |
+
+Two cold starts per build for the speed rows, order old / new / new / old, one request at a time. The two-slot rows are one start of the old build and three of the new one. 0 stalls in all of them.
+
+**What it fixes:**
+- **Empty answers.** When the model's thoughts held an unclosed quote or code fence, the server took the whole answer for thoughts and returned nothing. Of 14 such shapes the old server failed 7, the new one 0. The fix is upstream's.
+- **A 60 s hang on the first request after a cold start.** The first upload of the expert table waited forever while a decode window was in flight. It now has its own stream (sent upstream as [#11025](https://github.com/Niko1221/Strata/pull/11025)). This one was already in the 12-22 build.
+
+**Quality:** on 36 documents (about 2K scored tokens each) mean NLL is 0.081 lower than before, 95% interval −0.203 to +0.041, so no difference can be shown. A first check with only 8 chats had said +0.17 worse. That was noise: with half of the experts on the CPU, changing one unrelated switch on the *same* build moves a single chat by ±0.12. The 0.06 floor quoted below was measured on Qwen4 and is too tight for Flash-Next.
+
+**Settings 0.2.38 needs here:** `STRATA_HIP_DYNAMIC_QUEUES=1`, `STRATA_GFX103_DEFAULTS=0`, `STRATA_RDNA2_PERF=0`, `STRATA_HIP_VMM=1` (without it `--vram-elastic` turns itself off), and `STRATA_FP16_LAZY=0`. Full json: [`flash-next-256k.json`](../patches/strata/configs/flash-next-256k.json).
+
+## Update (2026-12-21): the production patches on Strata 0.2.36 (superseded by 0.2.38, above)
 
 **Result:** both production engines, replayed onto upstream **v0.2.36** (99 commits, branch [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236), patch [`0017`](../patches/strata/README.md)), match the current production build. Flash-Next prompt at 4K / 16K / 32K, two pairs (production P / migrated M, cold start each, parallel 1): P 1,296–1,424 / 2,915–2,941 / 3,167–3,199, M 1,294–1,418 / 2,838–2,928 / 3,186–3,190, **within 1%**, same direction in both pairs. The probe (8 chats, 4,072 scored positions) is **byte-identical** to production. 12/12 sanity, 0 stalls in four arms. Qwen4 numbers are in [qwen4-35b.md](qwen4-35b.md).
 
@@ -20,7 +44,7 @@
 
 A hang found on the way: the replayed resident-table upload had become a copy kernel plus a sync, which waited on the compute queue while a pipelined decode window's spin kernel was in flight (both sides waiting). Reverted to a plain `cudaMemcpy`; 0 stalls since.
 
-**Not switched yet:** production still runs the 12-20 builds. Upstream has since released 0.2.37 (a large Qwen4 engine update); the branch is being rebased onto it first.
+**This version never went live:** the branch was rebased onto 0.2.37 and 0.2.38 first.
 
 ## Update (2026-12-20, afternoon): slot sessions take only the cache slots they write; the picture encoder returns its VRAM after 1 s
 

@@ -15,7 +15,22 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
-## Update (2026-12-21): the production patches on Strata 0.2.36 (branch ready, not in production yet)
+## Update (2026-12-22): production on Strata 0.2.38
+
+**Result:** Qwen4 (Q4_K_S) runs on upstream **v0.2.38** plus our patches (branch [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch [`0018`](../patches/strata/README.md)). Short prompts are read faster, the rest is the same.
+
+| | before (0.2.17 + patches) | 0.2.38 + patches | |
+|---|---:|---:|---:|
+| prompt 4K, tok/s | 3,487–3,541 | 3,665–3,922 | **+8%** |
+| prompt 16K | 5,889–6,032 | 6,053–6,165 | +2% |
+| prompt 32K | 6,216–6,238 | 6,247–6,282 | +0.5% |
+| decode after them | 147–168 | 159–178 | texts differ |
+
+Two cold starts per build, one request at a time. On three short requests whose text is the same on both, a decode window takes 3.6 to 7.7% less time. NLL is within noise (−0.019), the sanity questions that fail are the same ones, and 0 stalls. Later the same day three fixes went in that do not change the arithmetic: the expert table upload has its own stream, a kept cache loan is checked against the next segment's length, and the table is uploaded again after a loan is returned.
+
+**Settings:** the 12-19 ones plus `STRATA_HIP_DYNAMIC_QUEUES=1`, `STRATA_GFX103_DEFAULTS=0`, `STRATA_HIP_VMM=1`, `STRATA_HCP_CSGPR=1`, `STRATA_DENSE_I8_ROT_BLOCK=512` and `STRATA_DENSE_I8_ROT_BLOCK_K=8192:128`. The published json was from 12-04 until now; it is the current one again: [`qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json).
+
+## Update (2026-12-21): the production patches on Strata 0.2.36 (superseded by 0.2.38, above)
 
 **Result:** the Qwen4 engine replayed onto upstream **v0.2.36** (branch [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236), patch [`0017`](../patches/strata/README.md); the same branch as Flash-Next) matches production. Prompt at 4K / 16K / 32K, two pairs (production P / migrated M, cold start each, parallel 1): P 3,538–3,572 / 6,015–6,074 / 6,276–6,316, M 3,583–3,781 / 6,017–6,076 / 6,291–6,318: **4K about +3%, 16K and 32K within ±0.5%**. Decode is the same range (M 153–173, P 151–178). 0 stalls in four arms; the 12-question gate fails the same four questions on both (8/12); `reasoning_effort` medium / high / unset all answer.
 
@@ -35,7 +50,7 @@ Two production changes since the 12-19 section. Neither changes the output.
 
 That A/B ran at parallel 1. At the production parallel 2, the conversation slots take part of the main card's spare room (1,488 spare slots instead of 2,305), so some refill remains after a read: 560–799 slots at 16K, 3,310–3,550 at 32K (E1236).
 
-**A smaller draft pack (production since 12-20 13:54).** The draft pack carried a full `token_embd` and `output` table (1.03 GiB) that the draft layer never reads. Without them, the draft layer takes **927 MiB of VRAM instead of 1,958** and the last card gains 650 cache slots. On two cards all hot experts were already resident, so speed is unchanged: prompt 3,601 / 6,127 / 6,337 → 3,594 / 6,131 / 6,323 at 4K / 16K / 32K, and 7 of 7 texts and every accepted-draft count are identical (E1253). On one card the extra 629 slots raise the decode hit rate by 0.8–1.1 points; prompt reads are +0.4–1.5% faster (2,860 / 3,268 / 3,328 / 3,371 at 4K / 16K / 32K / 64K) and decode is the same tier. Production check: two starts per slot, correct answers, the last card still not low on VRAM (E1259).
+**A smaller draft pack (production since 12-20 13:54; the idea is from [WUDANMU00/strata-rdna2-boost](https://github.com/WUDANMU00/strata-rdna2-boost)).** The draft pack carried a full `token_embd` and `output` table (1.03 GiB) that the draft layer never reads. Without them, the draft layer takes **927 MiB of VRAM instead of 1,958** and the last card gains 650 cache slots. On two cards all hot experts were already resident, so speed is unchanged: prompt 3,601 / 6,127 / 6,337 → 3,594 / 6,131 / 6,323 at 4K / 16K / 32K, and 7 of 7 texts and every accepted-draft count are identical (E1253). On one card the extra 629 slots raise the decode hit rate by 0.8–1.1 points; prompt reads are +0.4–1.5% faster (2,860 / 3,268 / 3,328 / 3,371 at 4K / 16K / 32K / 64K) and decode is the same tier. Production check: two starts per slot, correct answers, the last card still not low on VRAM (E1259).
 
 **The layer split stays at 23.** With the card's room changed, we re-measured the split on the trimmed pack.
 

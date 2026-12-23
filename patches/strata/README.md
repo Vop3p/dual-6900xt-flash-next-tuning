@@ -273,7 +273,7 @@ One diff on top of `0015` (the nine commits of [`Vop3p/Strata:prod/a2fn-fit`](ht
 Also `tests/hip/session_composition` (what a slot session holds per cell) and `tests/hip/copy_arbiter_bench`. All opt-in; unset, the default path is unchanged.
 
 
-## `0017-v0236-migration-2x6900xt.patch` - both production engines on upstream 0.2.36 (ready, not in production yet)
+## `0017-v0236-migration-2x6900xt.patch` - both engines on upstream 0.2.36 (never in production, superseded by 0018)
 
 One diff against upstream tag `v0.2.36` (the 99 commits of [`Vop3p/Strata:prod/v0236`](https://github.com/Vop3p/Strata/tree/prod/v0236): the production patches replayed onto 0.2.36, plus the fixes the replay needed; local build scripts dropped). Build with `-DSTRATA_GEOMETRY=flash_next` or `q4_lite` for gfx1030. Numbers: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md), [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
 
@@ -285,3 +285,21 @@ One diff against upstream tag `v0.2.36` (the 99 commits of [`Vop3p/Strata:prod/v
 | `STRATA_HCP_CSGPR=1` | the persistent hyper-connection kernel's last stage reads its weights through scalar registers | Qwen4 decode +1.3–1.6%, byte-identical (E1269f); Flash-Next unchanged; on in the migration json |
 
 All other switches as in `0005`–`0016`; unset, the default path is unchanged.
+
+
+## `0018-v0238-production-2x6900xt.patch` - both production engines on upstream 0.2.38 (Qwen4 since 12-22, Flash-Next since 12-23)
+
+One diff against upstream tag `v0.2.38` = the tree of [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238) (local build scripts dropped). `git apply` on a clean `v0.2.38` gives exactly that tree. Build with `-DSTRATA_GEOMETRY=flash_next` or `q4_lite` for gfx1030. Numbers: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md), [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md). Production json files: [`configs/`](configs/).
+
+| Setting or change | What it does | Measured here |
+|---|---|---|
+| `STRATA_GFX103_DEFAULTS=0` | keeps the gfx103x default set that came with 0.2.37 off | with it on, Qwen4 decode was 3 to 5% slower |
+| `STRATA_HIP_VMM=1` | turns HIP virtual memory back on (off by default since 0.2.37) | without it `--vram-elastic` turns itself off |
+| `STRATA_DENSE_I8_ROT_BLOCK=512`, `STRATA_DENSE_I8_ROT_BLOCK_K=8192:128` (Qwen4) | block size of the rotation before the int8 dense GEMMs | prompt -1%, NLL +0.005 against FP16 instead of +0.034 |
+| residency table on its own stream | the first upload no longer waits behind a decode window | first-request hang, forced: 3 of 5 before, 0 of 5 after; [#11025](https://github.com/Niko1221/Strata/pull/11025) |
+| `STRATA_LOAN_FIT` fixes | a kept loan must reach the next segment's end; the table is uploaded after a loan is returned | Qwen4: 4 of 4 failing requests before, 0 of 6 after |
+| `STRATA_SLOT_LAZY` and the K/V counters | the new counters are not read from idle slots, whose memory holds expert weights | log only: no more false `OVERFLOW` lines |
+
+`STRATA_HIP_DYNAMIC_QUEUES=1` and `STRATA_RDNA2_PERF=0` as in `0017`. Correction to `0017`: the +0.108 NLL of the RDNA2 preset came from 8 chats, which later proved too few for Flash-Next. The preset stays off because it brought no speed here.
+
+**rocBLAS tables** ([`rocblas-tables/`](rocblas-tables/)): the two tables production uses, only for rocBLAS `5.6.0.8d1ae90e` (ROCm 10.0). Rename each to `gfx1030-rocblas-5.6.0.8d1ae90e.txt` in a folder of its own and point `STRATA_ROCBLAS_TUNING` at that folder.

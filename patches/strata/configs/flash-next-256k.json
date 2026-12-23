@@ -60,7 +60,7 @@
  "gpus_asked": true,
  "layer_split": 27,
  "env": {
-  "STRATA_ROCBLAS_TUNING": "<strata>/terminal/tools/hip",
+  "STRATA_ROCBLAS_TUNING": "<tables>/flash-next",
   "STRATA_IO_THREADS": "128",
   "STRATA_SH_STREAM": "1",
   "STRATA_HIP_PROMPT_F16": "1",
@@ -138,7 +138,12 @@
   "STRATA_DENSE_I8_SPLITK": "1",
   "STRATA_DENSE_I8_QV3": "1",
   "STRATA_MTP_PREFILL_WIDE": "128",
-  "STRATA_SLOT_LAZY_FIT": "1"
+  "STRATA_SLOT_LAZY_FIT": "1",
+  "STRATA_HCP_CSGPR": "1",
+  "STRATA_GFX103_DEFAULTS": "0",
+  "STRATA_RDNA2_PERF": "0",
+  "STRATA_HIP_DYNAMIC_QUEUES": "1",
+  "STRATA_HIP_VMM": "1"
  },
  "vision": {
   "exe": "<strata>/build-flash_next/strata-vision",
