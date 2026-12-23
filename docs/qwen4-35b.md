@@ -15,6 +15,55 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-23): a single request decodes on both cards at once (tensor parallel)
+
+**Result:** when one request runs alone, both cards now compute every layer of the decode together, half the attention heads each. Replaying 12 tool-loop turns takes **10.9% less model time at 50K context and 5.9% less at 128K**, first-token time included. In production since 12-23 (branch [`Vop3p/Strata:prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp), patch [`0019`](../patches/strata/README.md) on top of 0018). Prompts are still read the old way, and two requests at once still decode the old way.
+
+| 12 turns, one request at a time | layer split (before) | tensor parallel | |
+|---|--:|--:|--:|
+| 50K start (59K–97K): total | 181.4 / 181.6 s | 162.8 / 160.7 s | **−10.9%** |
+| 128K start (138K–178K): total | 186.4 / 186.6 s | 177.0 / 174.0 s | **−5.9%** |
+| decode, 50K / 128K | 130 / 127 tok/s | 148 / 138 tok/s | +14% / +9% |
+| first token, mean, 50K / 128K | 0.75 / 0.87 s | 0.87 / 1.13 s | slower |
+
+Two cold starts per arm (E1304). The turn sizes (1 to 9,296 new tokens, 98 to 4,000 reply tokens) are 12 quantiles of this machine's own requests; the texts are synthetic. Totals are normalised to the scripted reply lengths, temperature 0, thinking off, pauses between turns not counted. The tensor-parallel arm also fixes the draft-length table, so that is part of the difference.
+
+**By load (E1303, an earlier build of the same branch, two cold starts, medians):**
+
+| decode tok/s | short | 4K | 32K | short, temperature 0.8 | two at once, short / 4K (sum) |
+|---|--:|--:|--:|--:|--:|
+| layer split | 147 | 142 | 130 | 146 | 250 / 240 |
+| tensor parallel | 166 | 157 | 141 | 163 | 247 / 236 |
+| | +13% | +11% | +9% | +12% | −1% / −2% |
+
+**How it works:**
+
+- The prompt is read as before (layer split, data parallel from 9,216 tokens). Then the conversation state moves to a pair of half-size sessions, and it moves back when the reply ends.
+- The attention and recurrence heads are split in half, and so is the output head. The cards add their parts twice a layer.
+- Experts stay on the card that owns the layer. Spare expert slots hold copies of the hottest experts of the other card, so both cards can share that work. A prompt read takes those slots back at once, and they refill during the next reply.
+- The half heads, sliced weights, state hand-over and exchange kernels come from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3) (MIT). The expert copies, the split of experts per window, the split output head and the partial state move were added here.
+
+**The first token is later.** The move costs time and more experts have to be refilled after a read. The table above was measured with a build that copied the whole host K/V each time; production copies only the new pages (209 → 50 ms at 177K). One run of the production build gave −9.8% and −5.8% in total (E1305). Its mean first token did not improve, because some turns re-read more of the conversation.
+
+**Accuracy (E1305):** on 36 texts with 1,000 forced tokens each, mean NLL moves by +0.0007 ± 0.0010 and +0.0010 ± 0.0008 in two runs, and the top token agrees 96.1–96.2% of the time; two tensor-parallel runs agree with each other 96.4%. The output is not byte-identical, not even between two of its own runs. The feature checks (pictures, SSD restore, switching conversations) score the same as before, with the same wrong answers. 0 stalls.
+
+**When it steps aside:** with a second request, while the picture encoder holds VRAM, or if any expert is not in VRAM, the engine uses the layer split. Weights with larger expert blocks (about 2.1 MB instead of 1.6) did not fit next to the pair's sessions: the mode turned itself off, its memory stayed taken, and decode was 9% slower. Leave it off there. Check the log for `state to the pair`; a run that never prints it is measuring the old path.
+
+**Pictures now give their VRAM back after 1 s instead of 120 s** (`vision.elastic_idle_s: 1`), so the text after a picture can use both cards (E1306, two cold starts each, all answers correct):
+
+| | 120 s | 1 s |
+|---|--:|--:|
+| a new picture, total | 11.8 s | 12.7 s |
+| follow-up 3 s later | 147 tok/s, 2.68 s | 165 tok/s, 2.42 s |
+| 8K of text 3 s later | 148 tok/s, 4.61 s | 170 tok/s, 4.23 s |
+| follow-up at once | 140 tok/s, 2.81 s | 147 tok/s, 2.86 s |
+
+Every picture costs about 1 s more. By estimate that pays back only if more than about 1,300 tokens are written in the two minutes after it.
+
+**Not measured:** contexts above 180K, hours of continuous use, long replies with thinking on, and the benchmark.py curve below, which is from the build before this one. The branch has one commit more than the production binary; it only removes false `OVERFLOW` lines from the log.
+
+Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35b-tp-load-e1303.csv), [`pictures`](../data/qwen4-35b-picture-idle-e1306.csv). Settings: [`qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json).
+
 ## Update (2026-12-22): production on Strata 0.2.38
 
 **Result:** Qwen4 (Q4_K_S) runs on upstream **v0.2.38** plus our patches (branch [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch [`0018`](../patches/strata/README.md)). Short prompts are read faster, the rest is the same.
@@ -28,7 +77,7 @@ llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP wi
 
 Two cold starts per build, one request at a time. On three short requests whose text is the same on both, a decode window takes 3.6 to 7.7% less time. NLL is within noise (−0.019), the sanity questions that fail are the same ones, and 0 stalls. Later the same day three fixes went in that do not change the arithmetic: the expert table upload has its own stream, a kept cache loan is checked against the next segment's length, and the table is uploaded again after a loan is returned.
 
-**Full curve on the production build (E1299, 12-23):**
+**Full curve on this build (E1299, 12-23, before tensor-parallel decode):**
 
 | | 4K | 16K | 32K | 128K |
 |---|--:|--:|--:|--:|
@@ -294,7 +343,7 @@ UD-IQ4_XS, two cards, parallel 1, upstream main `51c71e19b` with the RX 6900 XT 
 - **The Q4_K down layers were the 4K prompt bottleneck.** In UD-IQ4_XS every expert layer is IQ4_XS gate/up with **Q4_K down**. Strata's int8 expert kernels accept Q4_K only as gate/up, so the whole expert layer fell back to dequantize + one FP16 GEMM per expert: 64% of each card's prompt time at 4K, about 0.28 TFLOPS. Adding Q4_K to the down formats is a few lines, since the decode already exists (upstream [#7617](https://github.com/Niko1221/Strata/pull/7617) makes the same change; ours is opt-in as `STRATA_I8_Q4K_DOWN=1`). Result: one expert layer 4.7–6.2x faster, and prompt reading at 4K and 8K +70%.
 - **The data-parallel prompt read** (both cards read alternating chunks) gives +41% at 32K here, against +14~17% on Flash-Next. It only starts at about 8,450 tokens: the last chunk must have at least 4,224 tokens for the drafter. Lowering `STRATA_DP_MIN` below that changes nothing.
 - **The drafter belongs on the last card.** `STRATA_MTP_STAGE0=1` (drafter on the first card) was 11% slower. Without the drafter, `--pipeline-windows 2` turns itself off.
-- **Tensor-parallel decode** was estimated at +3% at most for this 3B-active model on PCIe 4.0 x8, so it was not built.
+- **Tensor-parallel decode** was estimated at +3% at most for this 3B-active model on PCIe 4.0 x8, so it was not built. **Corrected 12-23:** built and measured, +9 to +13% for a single request (top of this page).
 
 ## Precision of the int8 expert path
 
@@ -350,3 +399,4 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - 2026-12-18 (night): update section for the main card's spare slots, the fused hyper-connection read and dense int8 split-K (E1171-E1187), patch 0013, benchmark-protocol table for both files, two more mistakes.
 - 2026-12-19: update section for the data-parallel head window and loan step, idle park, checkpoint at restore (E1198-E1216), the conversation cache across a restart, patch 0014, two more mistakes.
 - 2026-12-20: update section for the prompt loan sized for the read (E1232-E1236) and the trimmed draft pack with the layer-split re-check (E1253, E1257-E1259); two more mistakes.
+- 2026-12-23: tensor-parallel decode for a single request (E1303-E1305), patch 0019, picture VRAM returned after 1 s (E1306); the +3% estimate corrected.

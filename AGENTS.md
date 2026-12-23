@@ -117,11 +117,17 @@ protocol (E1216): prompt 3,634 / 5,907 / 6,135 / 6,280 at 4K / 16K / 32K / 128K,
 start adopts the first start's conversations from the SSD (4K "10,375 tok/s"). Do not retry: a layer split of 21/19 or 20/20 (4K -2%,
 8K/16K 1-4% slower, E1212); `STRATA_DP_MIN_LAST` (non-finite logits).
 
+Since 12-23 Qwen4 production is `Vop3p/Strata:prod/v0238-tp` (= `prod/v0238` + `patches/strata/0019`), adding `STRATA_TP_DECODE=1
+STRATA_TP_SH_COST=3 STRATA_SPEC_FIXED=1 STRATA_SPEC_FIXED_TABLE=9.6,10.8,12.3,13.9,15.5,17,18.6,20` and `vision.elastic_idle_s: 1`: a single
+request decodes tensor parallel, 12-turn tool loops take 10.9% / 5.9% less time at 50K / 128K (E1304). It needs every expert in VRAM; grep the
+log for `state to the pair` before believing a measurement. gfx1030 has room for 8 compute queues per card: with more, every window took ~30 ms
+(E1298). The benchmark.py numbers above are from `prod/v0238`.
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs
   (the combination `--spec 3 --spec-min-p 0.7 --pipeline-windows 2` is what works).
-- MMQ tile / stream-K changes for IQ3_S experts; `--prefill` chunks other than 8192 on Linux; tensor parallel (E234 +6%; E660–E664 decode 6–7% slower a window on 16 GB cards, cannot run beside `--parallel 2`); DFlash2 on two cards (E646/E647); draft-side switches under `--pipeline-windows 2` (the draft is off the critical path, E664).
+- MMQ tile / stream-K changes for IQ3_S experts; `--prefill` chunks other than 8192 on Linux; tensor parallel **on Flash-Next** (Qwen4 uses it since 12-23; E234 +6%; E660–E664 decode 6–7% slower a window on 16 GB cards, cannot run beside `--parallel 2`); DFlash2 on two cards (E646/E647); draft-side switches under `--pipeline-windows 2` (the draft is off the critical path, E664).
 - Kernel ideas closed on 11-06: prompt attention with dot2 scores (`STRATA_PROMPT_ATTN_RDNA2=2`, output error 3e-3 vs 2e-6, E702); MMQ IQ2_S / Q2_0 at
   fewer VGPRs (E700, no faster); the hc read without barriers (E691, an atomic barrier 22% slower); prefetch inside the int8 hc read (E693c, 0.4 µs);
   a second guess on the bonus token (E694b, +1.9 ms a row on card 0 eats the gain).

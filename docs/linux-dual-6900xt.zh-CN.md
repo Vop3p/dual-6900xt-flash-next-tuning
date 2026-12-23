@@ -190,7 +190,7 @@ W F F W 交替，两对同向；现在版的解码取两个时段共四次的均
 
 ## 已否决
 
-在这台机器上实测后关闭的：张量并行、双卡 DFlash2、把第二张卡当专家缓存（`--peer-device`）、PCIe x16+x4、GPU 与 CPU 超频、单独调解码参数，11-06 那批没回本的内核想法，以及（11-09 – 11-13）给引擎加硬件队列、把草稿模型挪到第一张卡、用新固件对付 #267、上游的 Foresight 换入区（把专家提前拷进额外的显存槽：排掉一个绑核陷阱后净 +0.5% 到 −2.6%；槽和专家缓存抢同一块显存，见[历史](linux-history.zh-CN.md)）。带原因的清单在 [`AGENTS.md`](../AGENTS.md)（"Do not retry"）；其中一些背后的错误在 [mechanisms.zh-CN.md](mechanisms.zh-CN.md)。
+在这台机器上实测后关闭的：张量并行（指 Flash-Next，它的专家放不进全部显存；Qwen4 从 12-23 起解码在用，见 [qwen4-35b.zh-CN.md](qwen4-35b.zh-CN.md)）、双卡 DFlash2、把第二张卡当专家缓存（`--peer-device`）、PCIe x16+x4、GPU 与 CPU 超频、单独调解码参数，11-06 那批没回本的内核想法，以及（11-09 – 11-13）给引擎加硬件队列、把草稿模型挪到第一张卡、用新固件对付 #267、上游的 Foresight 换入区（把专家提前拷进额外的显存槽：排掉一个绑核陷阱后净 +0.5% 到 −2.6%；槽和专家缓存抢同一块显存，见[历史](linux-history.zh-CN.md)）。带原因的清单在 [`AGENTS.md`](../AGENTS.md)（"Do not retry"）；其中一些背后的错误在 [mechanisms.zh-CN.md](mechanisms.zh-CN.md)。
 
 ## 待办
 

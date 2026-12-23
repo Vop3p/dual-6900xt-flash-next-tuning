@@ -1,0 +1,89 @@
+elastic_idle_s,cold_start,request,reply_tokens,first_token_s,total_s,decode_tok_s,tensor_parallel,correct
+120,I120-1,"picture, first",16,12.821,12.875,275.4,0,1
+120,I120-1,follow-up after 3 s,372,0.159,2.688,146.7,0,1
+120,I120-1,"picture, after text",16,11.710,11.764,279.6,0,1
+120,I120-1,follow-up at once,400,0.124,3.011,138.2,0,1
+120,I120-1,"picture, after text",16,11.714,11.768,278.1,0,1
+120,I120-1,follow-up after 3 s,400,0.121,2.902,143.5,0,1
+120,I120-1,"picture, after text",16,11.730,11.784,278.3,0,1
+120,I120-1,follow-up at once,383,0.116,2.846,139.9,0,1
+120,I120-1,"picture, after text",16,11.711,11.765,278.8,0,1
+120,I120-1,follow-up after 3 s,356,0.118,2.455,151.9,0,1
+120,I120-1,"picture, after text",16,11.731,11.785,278.1,0,1
+120,I120-1,follow-up at once,355,0.115,2.592,142.9,0,1
+120,I120-1,"picture, after text",16,11.711,11.765,280.0,0,1
+120,I120-1,pictures in a row,16,11.723,11.782,254.6,0,1
+120,I120-1,pictures in a row,16,11.714,11.768,279.0,0,1
+120,I120-1,pictures in a row,16,11.729,11.788,254.9,0,1
+120,I120-1,"picture, after text",16,11.716,11.771,273.7,0,1
+120,I120-1,8K text after 3 s,395,1.993,4.650,148.3,0,1
+120,I120-1,"picture, after text",16,11.735,11.789,279.0,0,1
+120,I120-1,8K text after 3 s,400,1.951,4.701,145.1,0,1
+120,I120-1,"picture, after text",16,11.722,11.780,255.4,0,1
+120,I120-1,8K text after 3 s,400,1.934,4.501,155.5,0,1
+1,I1-2,"picture, first",16,12.969,13.023,275.0,0,1
+1,I1-2,follow-up after 3 s,317,0.173,2.173,158.0,1,1
+1,I1-2,"picture, after text",16,12.639,12.694,275.4,0,1
+1,I1-2,follow-up at once,366,0.345,2.512,168.4,1,1
+1,I1-2,"picture, after text",16,12.629,12.683,278.7,0,1
+1,I1-2,follow-up after 3 s,400,0.141,2.547,165.8,1,1
+1,I1-2,"picture, after text",16,12.649,12.704,276.7,0,1
+1,I1-2,follow-up at once,390,0.347,2.689,166.1,1,1
+1,I1-2,"picture, after text",16,12.661,13.001,44.2,0,1
+1,I1-2,follow-up after 3 s,391,0.164,2.614,159.2,1,1
+1,I1-2,"picture, after text",16,12.645,12.699,277.9,0,1
+1,I1-2,follow-up at once,378,0.122,3.114,126.0,0,1
+1,I1-2,"picture, after text",16,12.667,12.721,278.8,0,1
+1,I1-2,pictures in a row,16,12.662,12.719,262.0,0,1
+1,I1-2,pictures in a row,16,12.670,12.723,279.9,0,1
+1,I1-2,pictures in a row,16,12.650,12.707,261.2,0,1
+1,I1-2,"picture, after text",16,12.662,12.717,273.8,0,1
+1,I1-2,8K text after 3 s,400,1.922,4.229,173.0,1,1
+1,I1-2,"picture, after text",16,12.667,12.721,278.5,0,1
+1,I1-2,8K text after 3 s,400,1.873,4.211,170.7,1,1
+1,I1-2,"picture, after text",16,12.665,12.722,261.4,0,1
+1,I1-2,8K text after 3 s,387,1.849,4.147,168.0,1,1
+1,I1-3,"picture, first",16,13.204,13.258,275.3,0,1
+1,I1-3,follow-up after 3 s,378,0.184,2.482,164.1,1,1
+1,I1-3,"picture, after text",16,12.664,12.718,278.8,0,1
+1,I1-3,follow-up at once,386,0.125,3.148,127.4,0,1
+1,I1-3,"picture, after text",16,12.665,12.720,274.6,0,1
+1,I1-3,follow-up after 3 s,367,0.155,2.253,174.5,1,1
+1,I1-3,"picture, after text",16,12.666,12.720,279.1,0,1
+1,I1-3,follow-up at once,353,0.122,2.934,125.2,0,1
+1,I1-3,"picture, after text",16,12.683,12.736,281.5,0,1
+1,I1-3,follow-up after 3 s,400,0.152,2.454,173.4,1,1
+1,I1-3,"picture, after text",16,12.673,12.727,275.6,0,1
+1,I1-3,follow-up at once,400,0.392,2.752,169.1,1,1
+1,I1-3,"picture, after text",16,12.630,12.954,46.3,0,1
+1,I1-3,pictures in a row,16,12.661,12.719,261.6,0,1
+1,I1-3,pictures in a row,16,12.641,12.950,48.6,0,1
+1,I1-3,pictures in a row,16,12.664,12.721,262.1,0,1
+1,I1-3,"picture, after text",16,12.647,12.702,274.5,0,1
+1,I1-3,8K text after 3 s,400,1.928,4.270,170.4,1,1
+1,I1-3,"picture, after text",16,12.678,12.732,276.4,0,1
+1,I1-3,8K text after 3 s,400,1.878,4.281,166.1,1,1
+1,I1-3,"picture, after text",16,12.663,12.720,262.0,0,1
+1,I1-3,8K text after 3 s,400,1.858,4.221,168.8,1,1
+120,I120-4,"picture, first",16,12.989,13.043,275.5,0,1
+120,I120-4,follow-up after 3 s,372,0.164,2.689,146.9,0,1
+120,I120-4,"picture, after text",16,11.733,11.787,278.2,0,1
+120,I120-4,follow-up at once,400,0.126,3.008,138.4,0,1
+120,I120-4,"picture, after text",16,11.728,11.782,278.1,0,1
+120,I120-4,follow-up after 3 s,400,0.121,2.902,143.5,0,1
+120,I120-4,"picture, after text",16,11.737,11.791,278.2,0,1
+120,I120-4,follow-up at once,383,0.116,2.836,140.4,0,1
+120,I120-4,"picture, after text",16,11.734,11.788,278.3,0,1
+120,I120-4,follow-up after 3 s,356,0.119,2.451,152.3,0,1
+120,I120-4,"picture, after text",16,11.729,11.783,278.2,0,1
+120,I120-4,follow-up at once,355,0.115,2.591,143.0,0,1
+120,I120-4,"picture, after text",16,11.730,11.784,278.2,0,1
+120,I120-4,pictures in a row,16,11.738,11.795,260.6,0,1
+120,I120-4,pictures in a row,16,11.723,11.777,279.3,0,1
+120,I120-4,pictures in a row,16,11.727,11.785,261.3,0,1
+120,I120-4,"picture, after text",16,11.741,11.796,273.9,0,1
+120,I120-4,8K text after 3 s,395,1.993,4.643,148.7,0,1
+120,I120-4,"picture, after text",16,11.736,11.790,279.4,0,1
+120,I120-4,8K text after 3 s,400,1.953,4.691,145.8,0,1
+120,I120-4,"picture, after text",16,11.741,11.798,260.9,0,1
+120,I120-4,8K text after 3 s,400,1.933,4.497,155.6,0,1

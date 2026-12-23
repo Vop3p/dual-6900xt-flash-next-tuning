@@ -1,0 +1,169 @@
+experiment,arm,build,host_kv_copy,cold_start,context,turn,prompt_tokens,scripted_reply_tokens,reply_tokens,first_token_s,total_s
+E1304,layer split,prod/v0238,,P-t1,50K,0,59321,2314,2314,0.557,19.065
+E1304,layer split,prod/v0238,,P-t1,50K,1,71770,4000,4000,2.188,31.835
+E1304,layer split,prod/v0238,,P-t1,50K,2,76680,615,615,0.553,5.507
+E1304,layer split,prod/v0238,,P-t1,50K,3,78457,4000,3674,0.652,29.630
+E1304,layer split,prod/v0238,,P-t1,50K,4,82294,2908,2908,0.316,22.726
+E1304,layer split,prod/v0238,,P-t1,50K,5,85324,910,910,1.360,8.205
+E1304,layer split,prod/v0238,,P-t1,50K,6,86721,3918,3918,0.904,30.139
+E1304,layer split,prod/v0238,,P-t1,50K,7,91019,225,225,0.389,2.202
+E1304,layer split,prod/v0238,,P-t1,50K,8,91292,98,98,0.156,0.925
+E1304,layer split,prod/v0238,,P-t1,50K,9,93044,1751,1751,0.788,14.809
+E1304,layer split,prod/v0238,,P-t1,50K,10,95192,416,416,0.404,3.526
+E1304,layer split,prod/v0238,,P-t1,50K,11,96864,1232,1232,0.655,10.167
+E1304,layer split,prod/v0238,,P-t1,128K,0,138329,2314,2314,0.626,19.818
+E1304,layer split,prod/v0238,,P-t1,128K,1,152171,4000,4000,2.601,33.463
+E1304,layer split,prod/v0238,,P-t1,128K,2,157431,615,615,0.767,5.838
+E1304,layer split,prod/v0238,,P-t1,128K,3,159066,4000,4000,0.696,34.271
+E1304,layer split,prod/v0238,,P-t1,128K,4,163173,2908,2908,0.502,18.475
+E1304,layer split,prod/v0238,,P-t1,128K,5,166177,910,910,0.509,8.176
+E1304,layer split,prod/v0238,,P-t1,128K,6,167567,3918,3918,0.562,31.764
+E1304,layer split,prod/v0238,,P-t1,128K,7,171923,225,225,0.545,2.336
+E1304,layer split,prod/v0238,,P-t1,128K,8,172196,98,98,0.218,1.025
+E1304,layer split,prod/v0238,,P-t1,128K,9,173806,1751,1751,0.876,15.581
+E1304,layer split,prod/v0238,,P-t1,128K,10,176012,416,416,1.685,5.225
+E1304,layer split,prod/v0238,,P-t1,128K,11,177714,1232,1232,0.806,10.373
+E1304,layer split,prod/v0238,,P-t6,50K,0,59321,2314,2314,0.562,19.082
+E1304,layer split,prod/v0238,,P-t6,50K,1,71770,4000,4000,2.197,31.891
+E1304,layer split,prod/v0238,,P-t6,50K,2,76680,615,615,0.578,5.535
+E1304,layer split,prod/v0238,,P-t6,50K,3,78457,4000,3674,0.627,29.642
+E1304,layer split,prod/v0238,,P-t6,50K,4,82294,2908,2908,0.317,22.745
+E1304,layer split,prod/v0238,,P-t6,50K,5,85324,910,910,1.363,8.214
+E1304,layer split,prod/v0238,,P-t6,50K,6,86721,3918,3918,0.906,30.166
+E1304,layer split,prod/v0238,,P-t6,50K,7,91019,225,225,0.393,2.205
+E1304,layer split,prod/v0238,,P-t6,50K,8,91292,98,98,0.157,0.927
+E1304,layer split,prod/v0238,,P-t6,50K,9,93044,1751,1751,0.804,14.825
+E1304,layer split,prod/v0238,,P-t6,50K,10,95192,416,416,0.404,3.522
+E1304,layer split,prod/v0238,,P-t6,50K,11,96864,1232,1232,0.656,10.179
+E1304,layer split,prod/v0238,,P-t6,128K,0,138329,2314,2314,0.625,19.901
+E1304,layer split,prod/v0238,,P-t6,128K,1,152171,4000,4000,2.599,33.505
+E1304,layer split,prod/v0238,,P-t6,128K,2,157431,615,615,0.766,5.843
+E1304,layer split,prod/v0238,,P-t6,128K,3,159066,4000,4000,0.697,34.286
+E1304,layer split,prod/v0238,,P-t6,128K,4,163173,2908,2908,0.503,18.486
+E1304,layer split,prod/v0238,,P-t6,128K,5,166177,910,910,0.507,8.173
+E1304,layer split,prod/v0238,,P-t6,128K,6,167567,3918,3918,0.560,31.753
+E1304,layer split,prod/v0238,,P-t6,128K,7,171923,225,225,0.545,2.336
+E1304,layer split,prod/v0238,,P-t6,128K,8,172196,98,98,0.221,1.028
+E1304,layer split,prod/v0238,,P-t6,128K,9,173806,1751,1751,0.877,15.584
+E1304,layer split,prod/v0238,,P-t6,128K,10,176012,416,416,1.685,5.227
+E1304,layer split,prod/v0238,,P-t6,128K,11,177714,1232,1232,0.806,10.379
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,0,59321,2314,2314,0.639,17.216
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,1,71768,4000,4000,3.326,29.414
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,2,76678,615,615,0.625,4.812
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,3,78455,4000,4000,0.751,28.785
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,4,82619,2908,2908,0.450,20.336
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,5,85648,910,910,0.510,6.566
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,6,87046,3918,3918,0.530,26.973
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,7,91344,225,225,0.498,2.046
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,8,91617,98,98,0.261,0.910
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,9,93369,1751,1751,0.908,13.225
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,10,95517,416,416,0.512,3.466
+E1304,tensor parallel,before the partial move,whole,C-t2,50K,11,97189,1232,1232,0.768,8.952
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,0,138328,2314,2314,0.796,17.672
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,1,152170,4000,4000,2.824,30.267
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,2,157430,615,615,0.954,5.363
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,3,159065,4000,3600,0.890,27.804
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,4,162771,2908,2908,0.699,22.349
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,5,165775,910,910,0.716,7.518
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,6,167165,3918,3918,0.759,28.881
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,7,171520,225,225,2.212,3.942
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,8,171793,98,98,0.412,1.115
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,9,173403,1751,1751,1.076,14.019
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,10,175610,416,416,1.928,4.962
+E1304,tensor parallel,before the partial move,whole,C-t2,128K,11,177312,1232,1232,1.015,10.028
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,0,59321,2314,2314,0.639,16.609
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,1,71769,4000,4000,3.421,28.506
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,2,76679,615,615,0.630,5.050
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,3,78456,4000,4000,0.756,27.639
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,4,82620,2908,2908,0.452,20.655
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,5,85649,910,910,0.508,6.801
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,6,87047,3918,3918,0.540,25.858
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,7,91345,225,225,0.504,2.032
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,8,91618,98,98,0.263,0.905
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,9,93370,1751,1751,0.908,12.846
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,10,95517,416,416,1.593,4.407
+E1304,tensor parallel,before the partial move,whole,C-t5,50K,11,97189,1232,1232,0.774,9.263
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,0,138329,2314,2314,0.800,17.620
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,1,152171,4000,4000,2.868,30.355
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,2,157431,615,615,0.965,5.541
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,3,159066,4000,4000,0.878,30.831
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,4,163173,2908,2908,0.685,21.701
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,5,166177,910,910,0.716,7.444
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,6,167567,3918,3918,0.763,28.229
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,7,171923,225,225,0.760,2.438
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,8,172196,98,98,0.426,1.144
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,9,173806,1751,1751,1.097,13.792
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,10,176013,416,416,1.948,4.903
+E1304,tensor parallel,before the partial move,whole,C-t5,128K,11,177715,1232,1232,1.021,9.942
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,0,59321,2314,2314,0.661,17.160
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,1,71770,4000,4000,2.370,28.751
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,2,76681,615,615,3.381,7.790
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,3,78458,4000,4000,0.726,28.102
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,4,82615,2908,2908,1.872,21.519
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,5,85644,910,910,0.506,6.820
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,6,87041,3918,3918,1.020,27.174
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,7,91339,225,225,0.521,2.068
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,8,91612,98,98,0.333,1.064
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,9,93364,1751,1751,0.915,13.241
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,10,95512,416,416,0.535,3.381
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,50K,11,97184,1232,1232,0.788,9.334
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,0,138329,2314,2314,0.801,17.931
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,1,152171,4000,4000,2.863,31.012
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,2,157431,615,615,0.958,5.312
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,3,159066,4000,4000,0.903,30.050
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,4,163171,2908,2908,2.329,23.909
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,5,166175,910,121,0.686,1.597
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,6,166775,3918,3918,0.740,28.297
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,7,171131,225,225,0.740,2.376
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,8,171404,98,98,0.473,1.153
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,9,173014,1751,1751,1.080,13.892
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,10,175221,416,416,0.761,3.832
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t3,128K,11,176923,1232,1232,1.023,9.827
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,0,59321,2314,2314,0.659,16.805
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,1,71770,4000,4000,2.331,27.144
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,2,76680,615,615,0.654,4.529
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,3,78457,4000,4000,0.727,27.201
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,4,82621,2908,2908,0.423,19.271
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,5,85650,910,910,0.510,6.676
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,6,87048,3918,3457,0.553,23.399
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,7,90883,225,225,1.693,3.358
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,8,91156,98,98,0.338,0.981
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,9,92908,1751,1751,0.911,12.694
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,10,95056,416,416,1.580,4.474
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,50K,11,96728,1232,1232,0.803,9.286
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,0,138328,2314,2314,0.802,17.828
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,1,152170,4000,4000,2.837,30.406
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,2,157430,615,615,0.963,5.198
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,3,159065,4000,4000,0.895,29.825
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,4,163170,2908,2908,2.335,22.924
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,5,166174,910,910,0.684,7.549
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,6,167564,3918,1410,0.750,10.754
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,7,169411,225,225,0.738,2.328
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,8,169684,98,98,0.473,1.178
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,9,171294,1751,1751,1.085,13.979
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,10,173501,416,416,0.759,3.756
+E1304,"tensor parallel, --pipeline-windows 0",before the partial move,whole,C0-t4,128K,11,175203,1232,1232,1.028,9.733
+E1305,tensor parallel,production,new pages only,N-t7,50K,0,59321,2314,2314,0.596,16.915
+E1305,tensor parallel,production,new pages only,N-t7,50K,1,71770,4000,4000,2.314,28.465
+E1305,tensor parallel,production,new pages only,N-t7,50K,2,76679,615,615,3.311,7.434
+E1305,tensor parallel,production,new pages only,N-t7,50K,3,78456,4000,4000,0.662,28.234
+E1305,tensor parallel,production,new pages only,N-t7,50K,4,82620,2908,2908,0.356,20.432
+E1305,tensor parallel,production,new pages only,N-t7,50K,5,85649,910,910,0.438,6.836
+E1305,tensor parallel,production,new pages only,N-t7,50K,6,87047,3918,3918,0.459,25.886
+E1305,tensor parallel,production,new pages only,N-t7,50K,7,91346,225,225,1.763,3.358
+E1305,tensor parallel,production,new pages only,N-t7,50K,8,91619,98,98,0.197,0.831
+E1305,tensor parallel,production,new pages only,N-t7,50K,9,93371,1751,1751,0.842,13.021
+E1305,tensor parallel,production,new pages only,N-t7,50K,10,95519,416,416,0.445,3.214
+E1305,tensor parallel,production,new pages only,N-t7,50K,11,97191,1232,1232,0.706,8.979
+E1305,tensor parallel,production,new pages only,N-t7,128K,0,138328,2314,2314,0.677,18.214
+E1305,tensor parallel,production,new pages only,N-t7,128K,1,152170,4000,4000,2.726,30.323
+E1305,tensor parallel,production,new pages only,N-t7,128K,2,157430,615,615,0.824,5.038
+E1305,tensor parallel,production,new pages only,N-t7,128K,3,159065,4000,3768,0.756,28.975
+E1305,tensor parallel,production,new pages only,N-t7,128K,4,162939,2908,2908,0.551,21.757
+E1305,tensor parallel,production,new pages only,N-t7,128K,5,165943,910,910,0.565,7.323
+E1305,tensor parallel,production,new pages only,N-t7,128K,6,167333,3918,3918,0.614,28.327
+E1305,tensor parallel,production,new pages only,N-t7,128K,7,171689,225,225,2.070,3.795
+E1305,tensor parallel,production,new pages only,N-t7,128K,8,171962,98,98,0.259,0.922
+E1305,tensor parallel,production,new pages only,N-t7,128K,9,173572,1751,1751,0.946,14.139
+E1305,tensor parallel,production,new pages only,N-t7,128K,10,175778,416,416,1.784,4.927
+E1305,tensor parallel,production,new pages only,N-t7,128K,11,177480,1232,1232,0.864,10.150

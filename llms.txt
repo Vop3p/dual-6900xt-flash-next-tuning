@@ -4,7 +4,7 @@
 
 Start with AGENTS.md for how to reproduce and what not to retry. English docs are `*.md`, Chinese `*.zh-CN.md` (same content).
 
-Since 2026-12-04 the same machine also runs Qwen4-35B-A3B on Strata (docs/qwen4-35b.md, patches/strata/0009-0014): prompt 3,634 / 5,907 / 6,135 / 6,280 tok/s at 4K / 16K / 32K / 128K and decode 168 / 162 / 152 / 145 tok/s after them, as of 2026-12-19 (benchmark.py protocol, medians of two cold starts x two runs). index.html has a Qwen4 "Now" card, a step chart and a 22-entry timeline.
+Since 2026-12-04 the same machine also runs Qwen4-35B-A3B on Strata (docs/qwen4-35b.md, patches/strata/0009-0019): prompt 3,634 / 5,907 / 6,135 / 6,280 tok/s at 4K / 16K / 32K / 128K and decode 168 / 162 / 152 / 145 tok/s after them, as of 2026-12-19 (benchmark.py protocol, medians of two cold starts x two runs). Since 2026-12-23 (patch 0019) a single request decodes tensor parallel on both cards: 12-turn tool loops take 10.9% less time at 50K and 5.9% less at 128K. index.html has a Qwen4 "Now" card, a step chart and a 22-entry timeline.
 
 ## Docs
 - [README.md](README.md): one-page overview and which document fits which hardware.

@@ -1,0 +1,2598 @@
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 33ba477d7..01dbbe372 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -102,6 +102,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+                           src/kernels/cuda/qsa_pattn.cu
+                           src/kernels/cuda/verify_kernels.cu
+                           src/kernels/cuda/tree_verify_kernels.cu
++                          src/kernels/cuda/tp_exchange.cu
+                           src/kernels/cuda/dflash2.cu
+                           src/kernels/cuda/iq_kernels.cu
+                           src/kernels/cuda/rdna_gr.cu
+@@ -359,7 +360,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
+-    src/core/cpu_moe_pool.cpp)
++    src/core/cpu_moe_pool.cpp src/core/tp.cpp)
+   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+@@ -1486,6 +1487,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   add_executable(vram_ledger_test tests/program/vram_ledger_test.cpp)
+   target_include_directories(vram_ledger_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   add_test(NAME vram_ledger_test COMMAND vram_ledger_test)
++  # E1303 STRATA_TP_DECODE: the hot experts' second copies (host bookkeeping, no GPU) and the half geometry
++  add_executable(replica_pool_test tests/program/replica_pool_test.cpp)
++  target_include_directories(replica_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  add_test(NAME replica_pool_test COMMAND replica_pool_test)
++  add_executable(tp_geometry_test tests/core/tp_geometry_test.cpp)
++  target_link_libraries(tp_geometry_test PRIVATE strata_engine)
++  add_test(NAME tp_geometry_test COMMAND tp_geometry_test)
++  add_executable(tp_assign_test tests/core/tp_assign_test.cpp)
++  target_include_directories(tp_assign_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  add_test(NAME tp_assign_test COMMAND tp_assign_test)
+   # E759 STRATA_ROUTE_BELL: the router with the doorbell folded in, bitwise against the two launches
+   add_executable(route_bell_parity src/kernels/route_bell_parity.cpp)
+   target_include_directories(route_bell_parity PRIVATE ${_strata_gpu_include_directories})
+diff --git a/engine/include/strata/core/native_dense.hpp b/engine/include/strata/core/native_dense.hpp
+index f0a689509..fcbb5ae07 100644
+--- a/engine/include/strata/core/native_dense.hpp
++++ b/engine/include/strata/core/native_dense.hpp
+@@ -62,6 +62,8 @@ public:
+     /// `cls` 0 = the prompt path (a scratch pair shared by its streams, ordered by events: `hc_bf16_release` after the
+     /// last GEMM that reads the slot), 1 = the layer / session read (its own pair: it is captured into graphs, where an
+     /// event wait on an outside event is illegal). The scratches are allocated by `load`, never on first use.
++    /// A BF16 projection as the Q8_0 rows `load` serves it with (#4741); `n` a multiple of 32.  (tensor parallel: core/tp.cpp)
++    static std::vector<uint8_t> q8_0_rows_of_bf16(const uint16_t* x, uint64_t n);
+     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
+     static void hc_bf16_release(void* stream, int slot, int cls);
+     /// [claude] STRATA_HC_I8ONLY: the current device's hc_bf16_view scratches (two classes x two slots of `elems` bf16 values)
+diff --git a/engine/include/strata/core/native_head.hpp b/engine/include/strata/core/native_head.hpp
+index b9f621449..def42216b 100644
+--- a/engine/include/strata/core/native_head.hpp
++++ b/engine/include/strata/core/native_head.hpp
+@@ -24,6 +24,8 @@ public:
+     NativeHead& operator=(const NativeHead&) = delete;
+ 
+     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
++    /// Rows [row0, row1) of the head only, on the current device (the tensor-parallel decode's other card).
++    bool load_rows(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, int64_t row0, int64_t row1, std::string& err);
+     void unload();
+     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
+     /// on the host, or a repacked layout that stays in VRAM.
+diff --git a/engine/include/strata/core/tp.hpp b/engine/include/strata/core/tp.hpp
+new file mode 100644
+index 000000000..0e937ade7
+--- /dev/null
++++ b/engine/include/strata/core/tp.hpp
+@@ -0,0 +1,109 @@
++// include/strata/core/tp.hpp - TENSOR-PARALLEL DECODE across two cards (docs/STRATA_TP_DESIGN_20261022.txt, M1).
++//
++// Each card runs EVERY layer of the window on half the heads: GDN k-heads 16 -> 8 a card (v-heads 48 -> 24, the conv
++// and the recurrence head-local), QSA kv-heads 2 -> 1 (with its 12 query heads), and the out-projections row-split so
++// that each card holds a partial sum of the block output, which the two cards add through coherent pinned host memory
++// (Verifier::TpLink, verify_kernels.hpp tp_exchange) in a fixed order - so both cards hold bitwise the same residual,
++// hyper-connection read and router input.  The routed experts stay where the layer split put them (card 0 the first
++// layers, card 1 the rest): the owner computes the layer's MoE and sends the block output to the other card.
++//
++// The verifier itself does not know it is running half a model: it is given a half ModelGeometry (tp_geometry), a
++// session carved for it, and a weight table whose head-split tensors are slices (TpWeights).  The kernels take the head
++// counts as parameters already.
++#pragma once
++
++#include "strata/core/layout.hpp"
++#include "strata/core/session.hpp"
++#include "strata/core/weights.hpp"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace strata::core {
++
++/// STRATA_TP_SHEXP: where the shared expert runs.  split (0): by ff unit across the cards (its weights sliced);
++/// card1 (1): whole on card 1, which otherwise waits for card 0's MoE at the layer's second exchange (the default);
++/// card0 (2): whole on card 0.  The whole card loads the shared-expert weights of the layers its stage does not hold.
++int tp_shexp_mode();
++inline bool tp_shexp_split() { return tp_shexp_mode() == 0; }
++
++/// STRATA_TP_KHEADS: card 0's GDN k-heads (default 8 of 16; card 1 takes the rest, with the v-heads that read them).
++/// Fewer on card 0 moves dense work to card 1, which otherwise waits for card 0's longer MoE path at the layer's second
++/// exchange.  The QSA split stays 1 kv-head a card.
++int tp_kheads0(const ModelGeometry& g);
++/// The geometry card `rank` of `nranks` runs: the GDN / QSA heads split by head, everything else the model's.
++/// False with `err` when the heads do not divide.
++bool tp_geometry(const ModelGeometry& g, int rank, int nranks, ModelGeometry& out, std::string& err);
++
++/// The pinned pages two cards exchange through: two inboxes a card (by exchange parity) of `floats` each and one flag a
++/// card, coherent and portable, with each card's device addresses of all of them (Verifier::TpLink is filled from here).
++struct TpPages {
++    int dev[2] = {0, 1};
++    float* inbox_h[2][2] = {};        ///< [card][parity] host address
++    float* inbox_d[2][2][2] = {};     ///< [card][parity][as seen from device index 0/1]
++    uint32_t* flag_h[2] = {};
++    uint32_t* flag_d[2][2] = {};      ///< [card][as seen from device index 0/1]
++    int64_t floats = 0;
++    /// [claude] STRATA_TP_INBOX=vram (HIP): each card's inboxes and flag are in ITS OWN VRAM (UNCACHED inboxes, an
++    /// uncached flag - a fine-grained inbox reads stale L2 lines on gfx1100, lv-p2p/p2p_modes.cpp; the peer writes them over PCIe
++    /// with peer access), so the receiving kernel reads local memory and polls
++    /// a local word instead of pinned host memory over PCIe.  inbox_h / flag_h are then null (the host writes the flag with
++    /// tp_flag_store), inbox_d[c][p][*] and flag_d[c][*] are card c's device addresses, valid from both devices.
++    bool vram = false;
++    void* vram_owned[2][3] = {};
++    ~TpPages();
++    TpPages() = default;
++    TpPages(const TpPages&) = delete;
++    TpPages& operator=(const TpPages&) = delete;
++    /// `floats` per inbox (kVerifyMaxT x n_embd for the block output).  Needs both devices' peer access to host memory
++    /// only (no GPU-to-GPU peer access).
++    /// `want_vram`: as STRATA_TP_INBOX=vram for this pair of pages, whatever the variable says.
++    bool alloc(int dev0, int dev1, int64_t floats, std::string& err, bool want_vram = false);
++};
++/// [claude] a host store of a TP flag word: a volatile store when the flag is pinned host memory (`flag_h`), else (the VRAM
++/// pages) a memset of the device word on `dev` through `stream` (null: a synchronous one).  False when the device write failed.
++bool tp_flag_store(uint32_t* flag_h, uint32_t* flag_d, int dev, uint32_t value, void* stream);
++
++/// Card `rank`'s weights for the TP window: `full` (a table on this device that holds EVERY layer's small tensors - the
++/// hyper-connections, norms, routers, indexers, the GDN a/b/conv rows, as the untrimmed pack arena does) copied, with
++/// the head-split tensors replaced by slices uploaded here, and the dense projections of all layers loaded from the
++/// GGUF shards at half width (row slices for qkv / z / q / k / v, a reduction-dimension slice for the out-projections).
++/// Everything else keeps `full`'s pointers.  Build on the card the table is for.
++class TpWeights {
++public:
++    TpWeights() = default;
++    ~TpWeights();
++    TpWeights(const TpWeights&) = delete;
++    TpWeights& operator=(const TpWeights&) = delete;
++    bool build(const WeightTable& full, const ModelGeometry& g, int rank, int nranks,
++               const std::vector<std::string>& shards, std::string& err, const WeightTable* other = nullptr);
++    /// `other` (build): the other card's table; a tensor `full` skipped (a stage-trimmed layer) is copied from it.
++    WeightTable& table() { return table_; }
++    const WeightTable& table() const { return table_; }
++    uint64_t bytes() const { return bytes_; }
++    uint64_t aliased() const { return aliased_; }   ///< [claude] slices that point into the full matrices (STRATA_TP_ALIAS)
++
++private:
++    WeightTable table_;
++    std::vector<void*> owned_;
++    uint64_t bytes_ = 0;
++    uint64_t aliased_ = 0;
++    void* take(uint64_t bytes, std::string& err);
++};
++
++/// THE STATE HAND-OVER.  The prompt is read layer-split into the stages' sessions (each holding every head of its
++/// layers); the TP window reads card r's session, which holds heads [r/2, (r+1)/2) of every layer.  `to_tp` copies
++/// the first `cells` positions' state over (the GDN recurrence and conv history by head, the K/V pools - the VRAM slots
++/// and, when streamed, the host copy and the slot map - by kv-head, the indexer / PLE history / token window
++/// replicated); `to_tp == false` copies it back (before a snapshot or the next prompt read).  `stage_of(l)` names the
++/// stage session that holds layer l.  Every stream of both sides must be idle.
++bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState* const* stage_ss, const int* stage_dev,
++                   int n_stages, const int64_t* stage_lb, SessionState* const* tp_ss, const int* tp_dev, int64_t cells,
++                   bool to_tp, std::string& err, int64_t host_skip_pages = 0, int64_t host_only_pages = -1);
++// [claude] host_skip_pages: the streamed K/V's host copy is not copied for pages [0, host_skip_pages) (already the same on
++// the destination side: STRATA_TP_PRECOPY's pages, or on the way back the stages' pages the TP windows never wrote).
++// host_only_pages >= 0: ONLY the host copy of pages [0, host_only_pages) moves (no device copy, nothing else) - the
++// precopy beside the prompt's last chunk; only the host copies are touched, so no stream needs to be idle.
++
++}  // namespace strata::core
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index 8b7c1d323..ddb5d4032 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -447,7 +447,34 @@ public:
+         if (next_) next_->set_slot_history(slot, tail, n);
+     }
+     const int32_t* batch_out() const { return b_out_; }
+-    bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
++    bool last_stage() const { return g_ != nullptr && (tp_ ? tp_head_ : le_ == g_->n_layers); }
++
++    // ---- TENSOR PARALLEL (core/tp.hpp; STRATA_TP_DECODE): two cards run every layer at half the heads, and each layer's
++    // routed experts are shared out by tp_assign (the owner card holds all of them, the other card copies of the hot
++    // ones).  Both cards add their partial block outputs twice a layer (tp_exchange): after the mixer's out-projection
++    // and after the MoE.  This verifier's geometry, session and weight table are the half's.  rank 0 is driven (run,
++    // commit); rank 1 is its `next_`, runs the head, and is launched beside it (chain_overlap).  Every expert must be
++    // resident on its owner card.  Before init, on both cards, after set_next on rank 0.
++    struct TpLink {
++        int rank = 0;
++        float* inbox[2] = {};         ///< this card's inboxes, by exchange parity
++        float* peer_inbox[2] = {};    ///< the other card's, as this device addresses them
++        uint32_t* flag = nullptr;     ///< raised by the other card when its partial is in my inbox
++        uint32_t* flag_h = nullptr;   ///< ... its host address (the watchdog releases it); null: a word in this card's VRAM
++        uint32_t* peer_flag = nullptr;
++        int64_t own_lb = 0, own_le = 0;        ///< the layers whose experts this card owns
++        const int32_t* own_res = nullptr;      ///< device [n_layers * n_expert]: the owner card's slot, both cards alike
++        const int32_t* copy_res = nullptr;     ///< device [n_layers * n_expert]: the helper card's slot of a copy, or -1
++        const int32_t* own_res_h = nullptr;    ///< the host's own_res (checked before each window)
++        /// The head split (all null: rank 1 runs the whole head): rank 0 holds vocabulary rows [head_row0, V) and stores
++        /// their logits into `head_inbox` (rank 1's VRAM, as this device addresses it); rank 1 computes the rest.
++        const NativeHead* head_half = nullptr;   ///< rank 0's rows
++        int64_t head_row0 = 0, head_rows = 0;
++        float* head_inbox = nullptr;
++        uint32_t* head_flag = nullptr;           ///< in rank 1's VRAM: raised to the window's epoch + kTpHeadK
++    };
++    bool set_tp(const TpLink& link, std::string& err);
++    bool tp() const { return tp_; }
+     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
+     /// the same stream and the drafter reads nothing it writes, so it overlaps the draft. Whoever reads or writes
+     /// the session from another stream or the host afterwards (a new request, a checkpoint, a snapshot, the prompt
+@@ -823,6 +850,19 @@ private:
+     bool device_pcie_fill_batch_ = false; ///< STRATA_BATCH_U70=1 batch mode enabled
+     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
+     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
++    // tensor parallel (set_tp)
++    bool tp_ = false, tp_head_ = false;
++    TpLink tpl_;
++    uint32_t tp_epoch_ = 0;               ///< rank 0's: + 256 a window (a window exchanges at most 2 x n_layers times)
++    uint32_t* h_tp_epoch_ = nullptr; uint32_t* m_tp_epoch_ = nullptr;   // mapped: the window's epoch
++    uint32_t* tp_epoch_d_ = nullptr;      ///< device: the graph's copy of it (tp_window_begin)
++    unsigned* tp_cnt_ = nullptr;          ///< device: the publishing blocks' counter
++    cudaStream_t tp_flag_cs_ = nullptr;   ///< the host's writes of a flag word in VRAM (STRATA_TP_INBOX=vram)
++    float* tp_logits_ = nullptr;          ///< device: this card's rows of the split head [max_t][rows]
++    static constexpr uint32_t kTpHeadK = 255;
++    int32_t* tp_res_ = nullptr;           ///< device [n_expert]: tp_assign_res's row for the layer being planned
++    bool tp_init(std::string& err);
++    void tp_next_epoch();
+     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
+     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
+     bool device_pcie_fill_ = false;       ///< STRATA_DEVICE_PCIE_FILL=1 (default off): on-device lookup+fill for pinned PCIe-only misses
+diff --git a/engine/include/strata/core/weights.hpp b/engine/include/strata/core/weights.hpp
+index eda70db52..26e0eff4b 100644
+--- a/engine/include/strata/core/weights.hpp
++++ b/engine/include/strata/core/weights.hpp
+@@ -183,6 +183,7 @@ public:
+ private:
+     friend class NativeDense;
+     std::map<std::string, WeightRef> table_;
++    friend class TpWeights;   // tensor parallel: a copy of the table with sliced tensors (tp.hpp)
+     mutable const WeightTable* dp_fallback_ = nullptr;
+     mutable std::map<std::string, WeightRef> dp_staged_;
+     LoadReport report_;
+diff --git a/engine/include/strata/kernels/tp_assign.hpp b/engine/include/strata/kernels/tp_assign.hpp
+new file mode 100644
+index 000000000..221e336ba
+--- /dev/null
++++ b/engine/include/strata/kernels/tp_assign.hpp
+@@ -0,0 +1,45 @@
++// include/strata/kernels/tp_assign.hpp - which card computes each routed expert of a tensor-parallel window's layer.
++//
++// Both cards hold the same routed ids and the same copy table, run this function and take their own part, so nothing is
++// exchanged: the result must depend on the arguments only (integers, a fixed order).  The layer's owner card holds every
++// expert; the other card (the helper) holds copies of some.  An expert goes to one card with all its rows.
++#pragma once
++
++#include <cstdint>
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define STRATA_TPA_HD __host__ __device__
++#else
++#define STRATA_TPA_HD
++#endif
++
++namespace strata::kernels {
++
++/// `ids`: the window's `n` routed experts of the layer (rows x k).  `copy[e] >= 0`: the helper has a usable copy.
++/// An expert's cost is `cost_fixed` + `cost_row` x its rows (a weight read is shared by them).
++/// helper[i] = 1 where the helper computes ids[i].  The rule is a prefix sum, so the kernel (tp_exchange.cu, one thread
++/// an entry) gives the same answer without a serial loop: the experts with a copy, in order of first appearance, go to
++/// the helper as long as an expert's middle lies within the helper's fair share, half of all the work.  `bias`: other work
++/// of the layer in the same unit, > 0 on the owner card, < 0 on the helper (the shared expert).
++STRATA_TPA_HD inline void tp_assign(const int32_t* ids, int n, const int32_t* copy, int cost_fixed, int cost_row, uint8_t* helper,
++                                     int bias = 0) {
++    int all = 0;
++    for (int i = 0; i < n; ++i) {
++        int f = 0;
++        while (ids[f] != ids[i]) ++f;
++        all += cost_row + (f == i ? cost_fixed : 0);
++        helper[i] = 0;
++    }
++    int before = 0;
++    for (int i = 0; i < n; ++i) {
++        int f = 0, c = cost_fixed;
++        while (ids[f] != ids[i]) ++f;
++        if (f != i || copy[ids[i]] < 0) continue;
++        for (int j = i; j < n; ++j) c += ids[j] == ids[i] ? cost_row : 0;
++        if (2 * before + c <= all + bias)
++            for (int j = i; j < n; ++j) if (ids[j] == ids[i]) helper[j] = 1;
++        before += c;
++    }
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/tp_exchange.hpp b/engine/include/strata/kernels/tp_exchange.hpp
+new file mode 100644
+index 000000000..e0bd6c6e4
+--- /dev/null
++++ b/engine/include/strata/kernels/tp_exchange.hpp
+@@ -0,0 +1,46 @@
++// include/strata/kernels/tp_exchange.hpp - the cross-card exchange of the tensor-parallel decode (core/tp.hpp).
++#pragma once
++
++#include <cstdint>
++
++namespace strata::kernels {
++
++// ---- TENSOR PARALLEL (docs/STRATA_TP_DESIGN_20261022.txt): two cards run every layer at half the heads and exchange
++// their partial sums through coherent pinned host memory, inside the window graph.  A card's exchange `k` of the window
++// waits for flag >= *epoch + k, where `epoch` is a DEVICE word tp_window_begin filled from the host's per-window value:
++// a captured graph then never repeats a flag value, so no flag needs a reset between windows.
++/// The window's first TP node: epoch_d <- *epoch_h (mapped host memory), *cnt <- 0.
++void tp_window_begin(uint32_t* epoch_d, unsigned* cnt, const uint32_t* epoch_h, void* stream);
++/// Exchange `k` (1, 2, ...) of the window over the `n` floats at `mine` (a multiple of 4).  mode 0, the all-reduce: the
++/// floats are stored into `peer_inbox`, `peer_flag` is raised to epoch + k once every block has stored (`cnt` counts
++/// the blocks of this card's publishing exchanges: `pub` is the sum of tp_exchange_blocks over them, this one's included -
++/// sends of different sizes in one window, e.g. the head split's q8_1 image and picks), the kernel waits for
++/// `my_flag` >= epoch + k and writes mine = partial(rank 0) + partial(rank 1), the same order on both cards.  mode 1
++/// (send): the store and the flag only.  mode 2 (receive): the wait, then mine <- my_inbox.
++/// The grid tp_exchange launches for n floats (a send's share of the publish count).
++int tp_exchange_blocks(int64_t n);
++void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t* peer_flag, const uint32_t* my_flag,
++                 const uint32_t* epoch_d, uint32_t k, uint32_t pub, unsigned* cnt, int64_t n, int rank, int mode,
++                 void* stream, bool vram = false);
++/// The head split's join on the head card: waits for *flag >= *epoch_d + k (a word in this card's VRAM the other card
++/// raises after its rows), then out[t] = own[t][0, n_own) | inbox[t][0, n_peer) for n rows.
++void tp_head_join(const float* own, const float* inbox, const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, int n, int n_own,
++                  int n_peer, float* out, void* stream);
++/// Spin until *flag >= *epoch_d + k (a mapped host flag the host raises: the TP PLE rows, gathered once for both cards).
++void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream);
++
++/// One layer's expert assignment (tp_assign.hpp's rule, costs 1 + rows) as this card's residency row: res[e] for every
++/// routed expert e = its slot in THIS card's cache when this card computes it, else -1 (resident_plan's partial plan
++/// reads it).  `helper`: this card is not the layer's owner.  `own` / `copy`: the layer's rows of the two tables both
++/// cards hold (the owner's slot; the helper's slot of the copy, -1: none).  An expert nobody holds sets *plan_err
++/// (mapped).  n <= kTpAssignMax.
++inline constexpr int kTpAssignMax = 128;
++void tp_assign_res(const int32_t* ids, int n, const int32_t* own, const int32_t* copy, bool helper, int32_t* res,
++                   uint32_t* plan_err, void* stream, int bias = 0);
++/// This card's part of a layer's MoE output: out[t] = sum over the token's k experts this card computed (res[ids] >= 0,
++/// tp_assign_res's row) of weight x its row of `parts` [n][k][n_embd], plus `shared` (null: the other card runs the shared
++/// expert).  The other rows of `parts` are not read, so nothing has to zero them.
++void tp_combine(const float* parts, const int32_t* ids, const int32_t* res, const float* weights, const float* shared,
++                float* out, int64_t n_embd, int k, int n, void* stream);
++
++}  // namespace strata::kernels
+diff --git a/engine/include/strata/program/replica_pool.hpp b/engine/include/strata/program/replica_pool.hpp
+new file mode 100644
+index 000000000..781ae726b
+--- /dev/null
++++ b/engine/include/strata/program/replica_pool.hpp
+@@ -0,0 +1,81 @@
++// include/strata/program/replica_pool.hpp - second copies of the other card's hot experts (no GPU).
++//
++// Tensor-parallel decode on a layer split: every expert stays on its layer's card, and the cache's spare tail slots hold
++// COPIES of the other card's hottest experts, so a window's expert work can go to either card.  A copy is the lowest
++// class of the card's VRAM accounts: whoever borrows its slot (prompt path, slot session) just takes it.  Dropping one
++// costs nothing (the original stays on the owner card) and never changes a result, only which card computes.
++//   - the hottest copy sits in the LOWEST slot: loans take the tail, so they take the coldest copies first;
++//   - lend() drops the table entries before the borrower writes; the caller uploads the table, then hands the slots over;
++//   - after give_back() the copies come back one by one, hottest first; publish() refuses a copy whose slot was lent
++//     while it was being filled (`epoch`), so a late copy never names memory that holds something else.
++#pragma once
++
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace strata::program {
++
++class ReplicaPool {
++public:
++    struct Fill { int64_t slot = -1; int32_t layer = -1, expert = -1; uint64_t epoch = 0; };
++
++    /// Slots [slot_lo, slot_hi) of the card's cache; `ranked`: the OTHER card's (layer, expert) pairs, hottest first.
++    ReplicaPool(int n_layers, int n_expert, int64_t slot_lo, int64_t slot_hi, const std::vector<std::pair<int32_t, int32_t>>& ranked)
++        : n_expert_(n_expert), lo_(slot_lo), table_((size_t) n_layers * (size_t) n_expert, -1) {
++        const int64_t room = slot_hi > slot_lo ? slot_hi - slot_lo : 0;
++        for (const auto& p : ranked) {
++            if ((int64_t) s_.size() >= room) break;
++            if (p.first < 0 || p.first >= n_layers || p.second < 0 || p.second >= n_expert) continue;
++            s_.push_back({p.first, p.second});
++        }
++    }
++    int64_t size() const { return (int64_t) s_.size(); }
++    int64_t valid() const { int64_t n = 0; for (const Slot& s : s_) n += s.valid; return n; }
++    /// [layer * n_expert + expert] -> the cache slot of a usable copy, or -1.
++    const std::vector<int32_t>& table() const { return table_; }
++
++    /// Slots [lo, hi) are borrowed: their copies are gone.  Returns how many table entries changed (0: no upload needed).
++    int64_t lend(int64_t lo, int64_t hi) {
++        int64_t n = 0;
++        each(lo, hi, [&](Slot& s) {
++            ++s.lent; ++s.epoch;
++            if (s.valid) { s.valid = false; table_[at(s)] = -1; ++n; }
++        });
++        return n;
++    }
++    void give_back(int64_t lo, int64_t hi) { each(lo, hi, [](Slot& s) { if (s.lent > 0) --s.lent; }); }
++    /// Every loan is over (between a prompt and its reply): the slots are the pool's again, their copies gone.
++    void reclaim() { for (Slot& s : s_) s.lent = 0; }
++    /// The hottest missing copies whose slot is free, at most `max`.
++    std::vector<Fill> missing(int64_t max) const {
++        std::vector<Fill> f;
++        for (size_t i = 0; i < s_.size() && (int64_t) f.size() < max; ++i)
++            if (!s_[i].valid && s_[i].lent == 0) f.push_back({lo_ + (int64_t) i, s_[i].layer, s_[i].expert, s_[i].epoch});
++        return f;
++    }
++    /// The bytes of `f` are in its slot (the copy has finished).  False: the slot was lent meanwhile - not usable.
++    bool publish(const Fill& f) {
++        const int64_t i = f.slot - lo_;
++        if (i < 0 || i >= size()) return false;
++        Slot& s = s_[(size_t) i];
++        if (s.lent != 0 || s.epoch != f.epoch || s.layer != f.layer || s.expert != f.expert) return false;
++        s.valid = true;
++        table_[at(s)] = (int32_t) f.slot;
++        return true;
++    }
++
++private:
++    struct Slot { int32_t layer, expert; bool valid = false; int lent = 0; uint64_t epoch = 0; };
++    size_t at(const Slot& s) const { return (size_t) s.layer * (size_t) n_expert_ + (size_t) s.expert; }
++    template <class F> void each(int64_t lo, int64_t hi, F f) {
++        const int64_t a = lo > lo_ ? lo - lo_ : 0, b = hi - lo_ < size() ? hi - lo_ : size();
++        for (int64_t i = a; i < b; ++i) f(s_[(size_t) i]);
++    }
++    int n_expert_;
++    int64_t lo_;
++    std::vector<Slot> s_;
++    std::vector<int32_t> table_;
++};
++
++}  // namespace strata::program
+diff --git a/engine/src/core/native_dense.cpp b/engine/src/core/native_dense.cpp
+index edeed64e7..971fb620c 100644
+--- a/engine/src/core/native_dense.cpp
++++ b/engine/src/core/native_dense.cpp
+@@ -930,6 +930,8 @@ bool NativeDense::hc_scratch_reserve(int64_t elems, std::string& err) {   // [cl
+     return true;
+ }
+ 
++std::vector<uint8_t> NativeDense::q8_0_rows_of_bf16(const uint16_t* x, uint64_t n) { return q8_0_of_bf16(x, n); }
++
+ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
+     if (w.data != nullptr) return (const uint16_t*) w.data;
+     if (w.hc_i8 != nullptr) {   // [claude] STRATA_HC_I8ONLY: the read's int8 copies back to bf16 (slot 0: down, 1: up)
+diff --git a/engine/src/core/native_head.cpp b/engine/src/core/native_head.cpp
+index 582614cbe..b3edd93df 100644
+--- a/engine/src/core/native_head.cpp
++++ b/engine/src/core/native_head.cpp
+@@ -124,6 +124,33 @@ void NativeHead::unload() {
+     device_ = -1;
+ }
+ 
++bool NativeHead::load_rows(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, int64_t row0, int64_t row1, std::string& err) {
++    if (loaded()) { err = "native head is already loaded"; return false; }
++    if (row0 < 0 || row1 <= row0 || row1 > n_out || n_out > INT_MAX) { err = "native head: rows out of range"; return false; }
++    try {
++        const strata::GgufModel model(shards);
++        size_t at = 0;
++        const strata::TensorInfo* t = model.find("output.weight", &at);
++        if (!t || !strata::kernels::native_mmvq_supported((int) t->type) || t->shape.size() != 2 || t->shape[0] != (uint64_t) n_in ||
++            t->shape[1] != (uint64_t) n_out) { err = "native head: expected a natively supported output.weight"; return false; }
++        const strata::GgufFile& gguf = model.shard(at);
++        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) t->type, (int) n_in, (int) n_out), row = bytes / (uint64_t) n_out;
++        if (row * (uint64_t) n_out != bytes || t->offset + bytes > gguf.file_size() - gguf.data_start()) { err = "native head: output.weight payload"; return false; }
++        bytes_ = row * (uint64_t) (row1 - row0);
++        if (cudaMalloc(&weights_, bytes_) != cudaSuccess ||
++            cudaMemcpy(weights_, (const uint8_t*) gguf.tensor_data(*t) + row * (uint64_t) row0, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
++            (void) cudaGetLastError();
++            unload();
++            err = "native head: the rows' upload failed";
++            return false;
++        }
++        if (cudaGetDevice(&device_) != cudaSuccess) device_ = -1;
++        type_ = (int) t->type;
++        n_in_ = (int) n_in;
++        n_out_ = (int) (row1 - row0);
++    } catch (const std::exception& e) { err = std::string("native head: ") + e.what(); return false; }
++    return true;
++}
+ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
+                       int peer_device) {
+     if (loaded()) { err = "native head is already loaded"; return false; }
+diff --git a/engine/src/core/tp.cpp b/engine/src/core/tp.cpp
+new file mode 100644
+index 000000000..bbe1ec18d
+--- /dev/null
++++ b/engine/src/core/tp.cpp
+@@ -0,0 +1,846 @@
++// src/core/tp.cpp - tensor-parallel decode: the half geometry, the exchange pages, the sliced weights (tp.hpp).
++#include "strata/core/tp.hpp"
++
++#include "strata/artifact/gguf_reader.hpp"
++#include "strata/core/on_device.hpp"
++#include "strata/core/native_dense.hpp"
++#include "strata/kernels/native_mmvq.hpp"
++#include "strata/kernels/kv_q4.hpp"
++#include "strata/kernels/kv_q8.hpp"
++#include "strata/kernels/kv_stream.hpp"
++#include "strata/kernels/ngram.hpp"
++#include "strata/kernels/ple.hpp"
++
++#include <cuda_runtime.h>
++#if defined(STRATA_USE_HIP)
++#include <hip/hip_runtime.h>
++#ifndef cudaMemcpy2D
++#define cudaMemcpy2D hipMemcpy2D   // (the compat header has no 2-D copy)
++#endif
++#endif
++
++#include <cstdio>
++#include <cstring>
++#include <exception>
++#include <algorithm>
++#include <set>
++#include <thread>
++#include <chrono>
++#include <vector>
++#include <cstdlib>
++
++namespace strata::core {
++
++int tp_shexp_mode() {
++    static const int mode = [] {
++        const char* v = std::getenv("STRATA_TP_SHEXP");
++        if (v == nullptr) return 2;   // (the fork: 1.  Here card 1 also runs the head, and card 0 has no CPU rows to wait for)
++        const std::string s(v);
++        return s == "split" ? 0 : s == "card0" || s == "0" ? 2 : 1;
++    }();
++    return mode;
++}
++
++int tp_kheads0(const ModelGeometry& g) {
++    static const int k = [] { const char* v = std::getenv("STRATA_TP_KHEADS"); return v ? std::atoi(v) : -1; }();
++    if (k > 0 && k < g.ssm_k_heads) return k;
++    return (int) (g.ssm_k_heads / 2);
++}
++namespace {
++// card `rank`'s GDN k-heads [kb, ke)
++void k_range(const ModelGeometry& g, int rank, int& kb, int& ke) {
++    const int k0 = tp_kheads0(g);
++    kb = rank == 0 ? 0 : k0;
++    ke = rank == 0 ? k0 : (int) g.ssm_k_heads;
++}
++}  // namespace
++
++bool tp_geometry(const ModelGeometry& g, int rank, int nranks, ModelGeometry& out, std::string& err) {
++    if (nranks != 2 || rank < 0 || rank >= nranks) { err = "tp: two cards"; return false; }
++    if (g.ssm_v_heads % g.ssm_k_heads || g.n_head % nranks || g.n_head_kv % nranks ||
++        (g.n_head / g.n_head_kv) * (g.n_head_kv / nranks) != g.n_head / nranks) {
++        err = "tp: the heads do not divide by the cards (GDN " + std::to_string(g.ssm_k_heads) + "/" +
++              std::to_string(g.ssm_v_heads) + ", QSA " + std::to_string(g.n_head) + "/" + std::to_string(g.n_head_kv) + ")";
++        return false;
++    }
++    if (g.ssm_conv_channels != 2 * g.ssm_k_heads * g.ssm_state_size + g.ssm_v_heads * g.ssm_state_size ||
++        g.ssm_value_dim != g.ssm_v_heads * g.ssm_state_size) {
++        err = "tp: the GDN channel layout is not q|k|v by head";
++        return false;
++    }
++    out = g;
++    int kb = 0, ke = 0;
++    k_range(g, rank, kb, ke);
++    out.ssm_k_heads = ke - kb;
++    out.ssm_v_heads = (ke - kb) * (g.ssm_v_heads / g.ssm_k_heads);
++    out.ssm_conv_channels = 2 * out.ssm_k_heads * g.ssm_state_size + out.ssm_v_heads * g.ssm_state_size;
++    out.ssm_value_dim = out.ssm_v_heads * g.ssm_state_size;
++    out.n_head = g.n_head / nranks;
++    out.n_head_kv = g.n_head_kv / nranks;
++    return true;
++}
++
++// ---- the exchange pages
++namespace {
++bool pinned_coherent(void** h, size_t bytes) {
++#if defined(STRATA_USE_HIP)
++    // coherent (fine-grained) host memory: a store from one card is seen by a kernel running on the other without
++    // either stream syncing - the design's M0 finding (peer stores into VRAM are not)
++    return hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable) == hipSuccess;
++#else
++    return cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
++#endif
++}
++}  // namespace
++
++TpPages::~TpPages() {
++    for (int c = 0; c < 2; ++c) {
++        for (int p = 0; p < 2; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
++        if (flag_h[c]) cudaFreeHost(flag_h[c]);
++        for (int i = 0; i < 3; ++i)
++            if (vram_owned[c][i] != nullptr) {
++                const OnDevice on(dev[c]);
++                cudaFree(vram_owned[c][i]);
++            }
++    }
++}
++
++bool tp_flag_store(uint32_t* flag_h, uint32_t* flag_d, int dev, uint32_t value, void* stream) {
++    if (flag_h != nullptr) {
++        *(volatile uint32_t*) flag_h = value;
++        return true;
++    }
++    if (flag_d == nullptr || dev < 0) return false;
++#if defined(STRATA_USE_HIP)
++    const OnDevice on(dev);
++    if (stream != nullptr) return hipMemsetD32Async((hipDeviceptr_t) flag_d, value, 1, (hipStream_t) stream) == hipSuccess;
++    return hipMemsetD32((hipDeviceptr_t) flag_d, value, 1) == hipSuccess;
++#else
++    (void) value; (void) stream;
++    return false;
++#endif
++}
++
++bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err, bool ask_vram) {
++    dev[0] = dev0;
++    dev[1] = dev1;
++    floats = n;
++    const size_t bytes = (size_t) n * sizeof(float);
++#if defined(STRATA_USE_HIP)
++    // [claude] STRATA_TP_INBOX=vram: the pages in the receiving card's VRAM (see tp.hpp).  Needs peer access both ways;
++    // any failure falls back to the pinned pages below with a note.
++    static const bool env_vram = [] { const char* v = std::getenv("STRATA_TP_INBOX"); return v != nullptr && std::strcmp(v, "vram") == 0; }();
++    if (env_vram || ask_vram) {
++        bool ok = true;
++        int can01 = 0, can10 = 0;
++        cudaDeviceCanAccessPeer(&can01, dev0, dev1);
++        cudaDeviceCanAccessPeer(&can10, dev1, dev0);
++        ok = can01 && can10;
++        for (int c = 0; ok && c < 2; ++c) {
++            const OnDevice on(dev[c]);
++            const cudaError_t e = cudaDeviceEnablePeerAccess(dev[1 - c], 0);
++            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) ok = false;
++            (void) cudaGetLastError();
++        }
++        for (int c = 0; ok && c < 2; ++c) {
++            const OnDevice on(dev[c]);
++            for (int p = 0; ok && p < 2; ++p) {
++                void* q = nullptr;
++                if (hipExtMallocWithFlags(&q, bytes, hipDeviceMallocUncached) != hipSuccess || hipMemset(q, 0, bytes) != hipSuccess) { ok = false; break; }
++                vram_owned[c][p] = q;
++                for (int d = 0; d < 2; ++d) inbox_d[c][p][d] = (float*) q;
++            }
++            void* f = nullptr;
++            if (ok && (hipExtMallocWithFlags(&f, 256, hipDeviceMallocUncached) != hipSuccess || hipMemset(f, 0, 256) != hipSuccess)) ok = false;
++            if (ok) {
++                vram_owned[c][2] = f;
++                for (int d = 0; d < 2; ++d) flag_d[c][d] = (uint32_t*) f;
++            }
++            if (ok && hipDeviceSynchronize() != hipSuccess) ok = false;
++        }
++        if (ok) {
++            vram = true;
++            std::fprintf(stderr, "strata generate: tensor parallel: the exchange pages are in each card's VRAM (STRATA_TP_INBOX=vram)\n");
++            return true;
++        }
++        (void) cudaGetLastError();
++        for (int c = 0; c < 2; ++c)
++            for (int i = 0; i < 3; ++i)
++                if (vram_owned[c][i] != nullptr) {
++                    const OnDevice on(dev[c]);
++                    cudaFree(vram_owned[c][i]);
++                    vram_owned[c][i] = nullptr;
++                }
++        std::memset(inbox_d, 0, sizeof(inbox_d));
++        std::memset(flag_d, 0, sizeof(flag_d));
++        std::fprintf(stderr, "strata generate: tensor parallel: STRATA_TP_INBOX=vram needs peer access between the two cards and "
++                             "fine-grained VRAM; the pinned pages are used\n");
++    }
++#endif
++    for (int c = 0; c < 2; ++c) {
++        for (int p = 0; p < 2; ++p) {
++            if (!pinned_coherent((void**) &inbox_h[c][p], bytes)) { err = "tp: the exchange inbox allocation failed"; return false; }
++            std::memset(inbox_h[c][p], 0, bytes);
++        }
++        if (!pinned_coherent((void**) &flag_h[c], 256)) { err = "tp: the exchange flag allocation failed"; return false; }
++        std::memset(flag_h[c], 0, 256);
++    }
++    for (int d = 0; d < 2; ++d) {
++        const OnDevice on(dev[d]);
++        for (int c = 0; c < 2; ++c) {
++            for (int p = 0; p < 2; ++p)
++                if (cudaHostGetDevicePointer((void**) &inbox_d[c][p][d], inbox_h[c][p], 0) != cudaSuccess) {
++                    err = "tp: the exchange inbox has no device address on CUDA" + std::to_string(dev[d]);
++                    return false;
++                }
++            if (cudaHostGetDevicePointer((void**) &flag_d[c][d], flag_h[c], 0) != cudaSuccess) {
++                err = "tp: the exchange flag has no device address on CUDA" + std::to_string(dev[d]);
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++// ---- the sliced weights
++TpWeights::~TpWeights() {
++    for (void* p : owned_) cudaFree(p);
++}
++
++void* TpWeights::take(uint64_t bytes, std::string& err) {
++    void* p = nullptr;
++    if (cudaMalloc(&p, bytes) != cudaSuccess) {
++        (void) cudaGetLastError();
++        err = "tp: " + std::to_string(bytes >> 20) + " MiB of VRAM for a sliced weight is not there";
++        return nullptr;
++    }
++    owned_.push_back(p);
++    bytes_ += bytes;
++    return p;
++}
++
++namespace {
++struct Range { uint64_t begin, count; };   // rows [begin, begin + count)
++// THE GDN HEAD SPLIT.  A v-head H reads k-head H % h_k (gdn_step_norm_multi_kernel: qh = head % h_k), so card r, which
++// holds k-heads [r * hk, (r + 1) * hk), must hold the v-heads whose H % h_k falls there: the h_v / h_k ranges
++// j * h_k + r * hk + [0, hk), in that (local) order - local v-head h then reads local k-head h % hk, as the kernel does.
++std::vector<Range> v_heads(const ModelGeometry& g, int rank, int nranks) {
++    (void) nranks;
++    int kb = 0, ke = 0;
++    k_range(g, rank, kb, ke);
++    const uint64_t HK = (uint64_t) g.ssm_k_heads;
++    std::vector<Range> v;
++    for (uint64_t j = 0; j < (uint64_t) g.ssm_v_heads / HK; ++j) v.push_back({j * HK + (uint64_t) kb, (uint64_t) (ke - kb)});
++    return v;
++}
++std::vector<Range> scaled(const std::vector<Range>& r, uint64_t per, uint64_t base = 0) {
++    std::vector<Range> o;
++    for (const Range& x : r) o.push_back({base + x.begin * per, x.count * per});
++    return o;
++}
++// the GDN qkv / conv channel order: q heads, k heads, v heads - card r's slices of each
++std::vector<Range> qkv_rows(const ModelGeometry& g, int rank, int nranks, uint64_t per_head) {
++    int kb = 0, ke = 0;
++    k_range(g, rank, kb, ke);
++    const uint64_t hk = (uint64_t) (ke - kb), kbh = (uint64_t) kb;
++    const uint64_t k0 = (uint64_t) g.ssm_k_heads * per_head, v0 = 2 * (uint64_t) g.ssm_k_heads * per_head;
++    std::vector<Range> r{{kbh * per_head, hk * per_head}, {k0 + kbh * per_head, hk * per_head}};
++    for (const Range& x : scaled(v_heads(g, rank, nranks), per_head, v0)) r.push_back(x);
++    return r;
++}
++}  // namespace
++
++bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank, int nranks,
++                      const std::vector<std::string>& shards, std::string& err, const WeightTable* other) {
++    if (!owned_.empty()) { err = "tp: weights already built"; return false; }
++    table_ = full;   // the map of references: the small tensors keep their (device) pointers
++    if (other != nullptr)
++        for (auto& [name, r] : table_.table_) {
++            if (r.data != nullptr || r.native_data != nullptr) continue;
++            const WeightRef* p = other->find(name);
++            if (p == nullptr || p->data == nullptr || p->bytes == 0) continue;
++            void* d = take(p->bytes, err);
++            if (d == nullptr) return false;
++            if (cudaMemcpy(d, p->data, p->bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
++                (void) cudaGetLastError();
++                err = "tp: " + name + ": the copy from the other card failed";
++                return false;
++            }
++            r.data = d;
++            r.bytes = p->bytes;
++        }
++    const uint64_t S = (uint64_t) g.ssm_state_size, HD = (uint64_t) g.head_dim;
++    int kb0 = 0, ke0 = 0;
++    k_range(g, rank, kb0, ke0);
++    const uint64_t hk = (uint64_t) (ke0 - kb0), hv = hk * ((uint64_t) g.ssm_v_heads / (uint64_t) g.ssm_k_heads);
++    const uint64_t nh = (uint64_t) g.n_head / nranks, nkv = (uint64_t) g.n_head_kv / nranks;
++    // ---- the small tensors (pack arena, f32 / bf16 bits): row slices by head
++    auto slice_rows = [&](const std::string& name, const std::vector<Range>& rows, int64_t want_ne1) -> bool {
++        auto it = table_.table_.find(name);
++        if (it == table_.table_.end()) { err = "tp: " + name + " is not in the table"; return false; }
++        WeightRef& r = it->second;
++        if (r.data == nullptr) { err = "tp: " + name + " has no bytes on this card (the arena must hold every layer)"; return false; }
++        if (r.elements <= 0 || r.ne1 <= 0 || r.bytes % (uint64_t) r.elements != 0) { err = "tp: " + name + ": odd element size"; return false; }
++        const uint64_t eb = r.bytes / (uint64_t) r.elements, row = (uint64_t) r.ne0 * eb;
++        uint64_t total = 0;
++        for (const Range& rg : rows) total += rg.count;
++        if ((int64_t) total != want_ne1) { err = "tp: " + name + ": the slice does not add up"; return false; }
++        void* dst = take(total * row, err);
++        if (dst == nullptr) return false;
++        uint64_t off = 0;
++        for (const Range& rg : rows) {
++            if (rg.begin + rg.count > (uint64_t) r.ne1) { err = "tp: " + name + ": slice past the end"; return false; }
++            if (cudaMemcpy((uint8_t*) dst + off, (const uint8_t*) r.data + rg.begin * row, rg.count * row,
++                           cudaMemcpyDeviceToDevice) != cudaSuccess) {
++                err = "tp: " + name + ": the slice copy failed";
++                return false;
++            }
++            off += rg.count * row;
++        }
++        r.data = dst;
++        r.ne1 = want_ne1;
++        r.elements = (int64_t) (total * (uint64_t) r.ne0);
++        r.bytes = total * row;
++        return true;
++    };
++    // a vector of per-head scalars: ne0 = heads (one row): slice along ne0
++    auto slice_vec = [&](const std::string& name, const std::vector<Range>& rs) -> bool {
++        auto it = table_.table_.find(name);
++        if (it == table_.table_.end()) { err = "tp: " + name + " is not in the table"; return false; }
++        WeightRef& r = it->second;
++        if (r.data == nullptr) { err = "tp: " + name + " has no bytes on this card"; return false; }
++        uint64_t count = 0;
++        for (const Range& x : rs) count += x.count;
++        if (r.elements <= 0 || r.bytes % (uint64_t) r.elements != 0) { err = "tp: " + name + ": odd vector"; return false; }
++        const uint64_t eb = r.bytes / (uint64_t) r.elements;
++        void* dst = take(count * eb, err);
++        if (dst == nullptr) return false;
++        uint64_t off = 0;
++        for (const Range& x : rs) {
++            if (x.begin + x.count > (uint64_t) r.elements) { err = "tp: " + name + ": slice past the end"; return false; }
++            if (cudaMemcpy((uint8_t*) dst + off, (const uint8_t*) r.data + x.begin * eb, x.count * eb, cudaMemcpyDeviceToDevice) != cudaSuccess) {
++                err = "tp: " + name + ": the slice copy failed";
++                return false;
++            }
++            off += x.count * eb;
++        }
++        r.data = dst;
++        r.ne0 = (int64_t) count;
++        r.elements = (int64_t) count;
++        r.bytes = count * eb;
++        return true;
++    };
++    for (int64_t l = 0; l < g.n_layers; ++l) {
++        const std::string pfx = "blk." + std::to_string(l) + ".";
++        if (!is_qsa_layer(g, l)) {
++            // alpha / beta: bf16 [h_v][n_embd]; dt bias / ssm_a: [h_v]; conv1d: [channels][d_conv]
++            const std::vector<Range> heads = v_heads(g, rank, nranks);
++            if (!slice_rows(pfx + "ssm_alpha.weight", heads, (int64_t) hv) ||
++                !slice_rows(pfx + "ssm_beta.weight", heads, (int64_t) hv) ||
++                !slice_vec(pfx + "ssm_dt.bias", heads) || !slice_vec(pfx + "ssm_a", heads) ||
++                !slice_rows(pfx + "ssm_conv1d.weight", qkv_rows(g, rank, nranks, S), (int64_t) (2 * hk * S + hv * S)))
++                return false;
++        }
++        // (q_norm / k_norm / ssm_norm are per head-dim: shared; the indexer, router, hyper-connections: replicated)
++    }
++    // ---- the dense projections from the GGUF shards at half width
++    // kind 0: GDN qkv rows; 1: rows [rank * n / nranks, ...); 2: an n_in slice [rank * n / nranks, ...); 3: the GDN
++    // v-head rows (attn_gate); 4: the GDN v-head columns of n_in (ssm_out)
++    struct Want { const char* suffix; int kind; };
++    // (the shared expert too: gate / up by ff unit, down over the ff units - each card's partial is added in the
++    // layer's second exchange)
++    static const Want wants[] = {{".attn_qkv.weight", 0}, {".attn_gate.weight", 3}, {".ssm_out.weight", 4},
++                                 {".attn_q.weight", 1}, {".attn_k.weight", 1}, {".attn_v.weight", 1}, {".attn_output.weight", 2},
++                                 {".ffn_gate_shexp.weight", 1}, {".ffn_up_shexp.weight", 1}, {".ffn_down_shexp.weight", 2}};
++    std::set<std::string> done;
++    uint64_t max_in = 0;
++    try {
++        for (const auto& path : shards) {
++            strata::GgufFile gguf(path);
++            for (const auto& t : gguf.tensors()) {
++                if (t.name.rfind("blk.", 0) != 0 || t.shape.size() != 2) continue;
++                int kind = -1;
++                for (const Want& w : wants) if (t.name.ends_with(w.suffix)) kind = w.kind;
++                if (kind < 0) continue;
++                const bool shexp = t.name.find("_shexp.") != std::string::npos;
++                if (shexp && !tp_shexp_split()) {
++                    // whole on one card: that card loads the layers its stage's table has no bytes for (kind 5)
++                    auto it0 = table_.table_.find(t.name);
++                    const bool mine = (tp_shexp_mode() == 1) == (rank == 1);
++                    if (!mine || (it0 != table_.table_.end() && it0->second.native_data != nullptr)) continue;
++                    kind = 5;
++                }
++                // a BF16 projection is served as Q8_0, as NativeDense::load serves it (#4741): the same quantizer, the same codes
++                const bool q8 = t.type == 30 && t.shape[0] % 32 == 0;
++                const uint32_t ty = q8 ? 8u : (uint32_t) t.type;
++                std::vector<uint8_t> q8_rows;
++                if (q8) q8_rows = NativeDense::q8_0_rows_of_bf16((const uint16_t*) gguf.tensor_data(t), t.shape[0] * t.shape[1]);
++                if (!strata::kernels::native_mmvq_supported((int) ty)) { err = "tp: " + t.name + ": format not native"; return false; }
++                if (!done.insert(t.name).second) { err = "tp: duplicate tensor " + t.name; return false; }
++                auto it = table_.table_.find(t.name);
++                if (it == table_.table_.end()) { err = "tp: " + t.name + " is not in the table"; return false; }
++                WeightRef& r = it->second;
++                const uint64_t n_in = t.shape[0], n_out = t.shape[1];
++                if (n_in != (uint64_t) r.ne0 || n_out != (uint64_t) r.ne1) { err = "tp: " + t.name + ": shape differs from the pack"; return false; }
++                int be = 0, bb = 0;
++                if (!strata::block_geometry(ty, be, bb) || n_in % (uint64_t) be) { err = "tp: " + t.name + ": block geometry"; return false; }
++                const uint64_t row_bytes = n_in / (uint64_t) be * (uint64_t) bb;
++                const uint8_t* src = q8 ? q8_rows.data() : (const uint8_t*) gguf.tensor_data(t);
++                uint64_t new_in = n_in, new_out = n_out;
++                std::vector<Range> rows, cols;   // cols: n_in element ranges (kind 2 / 4)
++                if (kind == 0) {
++                    rows = qkv_rows(g, rank, nranks, S);
++                    new_out = 2 * hk * S + hv * S;
++                } else if (kind == 1) {
++                    new_out = n_out / (uint64_t) nranks;
++                    if (new_out * (uint64_t) nranks != n_out) { err = "tp: " + t.name + ": rows do not divide"; return false; }
++                    rows = {{rank * new_out, new_out}};
++                } else if (kind == 3) {
++                    rows = scaled(v_heads(g, rank, nranks), S);
++                    new_out = hv * S;
++                } else if (kind == 5) {   // the whole matrix
++                    rows = {{0, n_out}};
++                } else if (kind == 2) {
++                    new_in = n_in / (uint64_t) nranks;
++                    if (new_in * (uint64_t) nranks != n_in) { err = "tp: " + t.name + ": the reduction does not divide"; return false; }
++                    cols = {{rank * new_in, new_in}};
++                } else {
++                    cols = scaled(v_heads(g, rank, nranks), S);
++                    new_in = hv * S;
++                }
++                for (const Range& c : cols)
++                    if (c.begin % (uint64_t) be || c.count % (uint64_t) be) { err = "tp: " + t.name + ": a reduction slice cuts a block"; return false; }
++                const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) ty, (int) new_in, (int) new_out);
++                // [claude] STRATA_TP_ALIAS (default on; 0 = copy every slice): a slice that is ONE contiguous range of
++                // rows of a full matrix this card already holds natively (the DP prompt path keeps every layer's dense
++                // weights on both cards) points into that matrix instead of a copy - the same bytes, no VRAM
++                static const bool alias_env = [] { const char* v = std::getenv("STRATA_TP_ALIAS"); return v == nullptr || v[0] != '0'; }();
++                if (alias_env && cols.empty() && rows.size() == 1 && r.native_data != nullptr && r.native_type == (int) ty &&
++                    strata::kernels::native_mmvq_weight_bytes((int) ty, (int) n_in, (int) n_out) == n_out * row_bytes &&
++                    bytes == rows[0].count * row_bytes && rows[0].begin + rows[0].count <= n_out &&
++                    (rows[0].begin * row_bytes) % 256 == 0 && [&] {
++                        // the full matrix must hold the file's bytes as they are (no repacked layout): its slice's first
++                        // and last 64 KiB against the GGUF's
++                        const uint64_t off = rows[0].begin * row_bytes, n = std::min<uint64_t>(bytes, 65536);
++                        std::vector<uint8_t> a(n);
++                        for (const uint64_t at : {(uint64_t) 0, bytes - n}) {
++                            if (cudaMemcpy(a.data(), (const uint8_t*) r.native_data + off + at, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
++                                (void) cudaGetLastError();
++                                return false;
++                            }
++                            if (std::memcmp(a.data(), src + off + at, n) != 0) return false;
++                        }
++                        return true;
++                    }()) {
++                    r.native_data = (const uint8_t*) r.native_data + rows[0].begin * row_bytes;
++                    r.ne0 = (int64_t) new_in;
++                    r.ne1 = (int64_t) new_out;
++                    r.elements = (int64_t) (new_in * new_out);
++                    r.data = nullptr;
++                    r.bytes = 0;
++                    aliased_ += bytes;
++                    if (new_in > max_in) max_in = new_in;
++                    continue;
++                }
++                void* dst = take(bytes, err);
++                if (dst == nullptr) return false;
++                cudaError_t st = cudaSuccess;
++                if (!cols.empty()) {   // every row's blocks of the column ranges: strided copies from the mapped file
++                    const uint64_t new_row = new_in / (uint64_t) be * (uint64_t) bb;
++                    uint64_t doff = 0;
++                    for (const Range& c : cols) {
++                        const uint64_t w = c.count / (uint64_t) be * (uint64_t) bb, so = c.begin / (uint64_t) be * (uint64_t) bb;
++                        st = cudaMemcpy2D((uint8_t*) dst + doff, new_row, src + so, row_bytes, w, n_out, cudaMemcpyHostToDevice);
++                        if (st != cudaSuccess) break;
++                        doff += w;
++                    }
++                } else {
++                    uint64_t off = 0;
++                    for (const Range& rg : rows) {
++                        if (rg.begin + rg.count > n_out) { err = "tp: " + t.name + ": slice past the end"; return false; }
++                        st = cudaMemcpy((uint8_t*) dst + off, src + rg.begin * row_bytes, rg.count * row_bytes, cudaMemcpyHostToDevice);
++                        if (st != cudaSuccess) break;
++                        off += rg.count * row_bytes;
++                    }
++                    if (off != bytes) { err = "tp: " + t.name + ": the slice bytes do not add up"; return false; }
++                }
++                if (st != cudaSuccess) { err = "tp: " + t.name + ": upload: " + cudaGetErrorString(st); return false; }
++                r.native_data = dst;
++                r.native_type = (int) ty;
++                r.ne0 = (int64_t) new_in;
++                r.ne1 = (int64_t) new_out;
++                r.elements = (int64_t) (new_in * new_out);
++                r.data = nullptr;   // the canonical form (if any) is the full matrix: never read it by mistake
++                r.bytes = 0;
++                if (new_in > max_in) max_in = new_in;
++            }
++        }
++    } catch (const std::exception& e) {
++        err = std::string("tp: ") + e.what();
++        return false;
++    }
++    if (done.size() < (size_t) (g.n_gdn_layers() * 3 + g.n_qsa_layers() * 4)) {
++        err = "tp: the shards hold " + std::to_string(done.size()) + " dense projections, not every layer's";
++        return false;
++    }
++    // the shared q8_1 scratch the table's references name (the window quantizes into its own buffers; the layer path's)
++    void* scratch = take(strata::kernels::native_q8_1_bytes((int) max_in, 8), err);
++    if (scratch == nullptr) return false;
++    for (auto& [name, r] : table_.table_)
++        if (r.native_data != nullptr) r.native_q8_1 = scratch;
++    (void) nh; (void) nkv; (void) HD;
++    return true;
++}
++
++// ---- the state hand-over (tp.hpp)
++namespace {
++// A strided copy between two devices through a pinned staging buffer (no GPU-to-GPU peer access needed): `height`
++// rows of `width` bytes, pitches in bytes.
++struct Stager {
++    uint8_t* h = nullptr;
++    size_t cap = 0;
++    // the direct path: every piece an asynchronous device-to-device copy (on the destination card's stream 0; a peer copy
++    // when the cards differ), waited for once at the end (finish).  Was: each piece through pinned host memory with two
++    // synchronous copies - 94 ms a hand-over at 2K cells, 150 ms at 32K (2026-10-22)
++    bool direct = false;
++    bool used[64] = {};
++    double bytes[2][2] = {};   // (STRATA_TP_TIMING) the direct copies' bytes, [source card][destination card] (cards 0 / 1)
++    ~Stager() { if (h) cudaFreeHost(h); }
++    bool ensure(size_t n) {
++        if (n <= cap) return true;
++        if (h) cudaFreeHost(h);
++        h = nullptr;
++        cap = 0;
++        if (cudaHostAlloc((void**) &h, n, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++        cap = n;
++        return true;
++    }
++    bool finish(std::string& err) {
++        for (int d = 0; d < 64; ++d) {
++            if (!used[d]) continue;
++            const OnDevice on(d);
++            if (cudaDeviceSynchronize() != cudaSuccess) { err = "tp: the hand-over copies failed"; return false; }
++            used[d] = false;
++        }
++        return true;
++    }
++};
++// The two cards can read each other's memory (the hand-over then copies device to device); STRATA_TP_MOVE_STAGED=1 keeps
++// the host-staged copies.
++bool peer_ready(int a, int b) {
++    if (a == b) return true;
++    static int ok[64][64] = {};   // 0 unknown, 1 yes, -1 no
++    if (a < 0 || b < 0 || a >= 64 || b >= 64) return false;
++    if (ok[a][b] == 0) {
++        int can_ab = 0, can_ba = 0;
++        cudaDeviceCanAccessPeer(&can_ab, a, b);
++        cudaDeviceCanAccessPeer(&can_ba, b, a);
++        bool good = can_ab && can_ba;
++        for (int k = 0; good && k < 2; ++k) {
++            const OnDevice on(k == 0 ? a : b);
++            const cudaError_t e = cudaDeviceEnablePeerAccess(k == 0 ? b : a, 0);
++            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) good = false;
++            (void) cudaGetLastError();
++        }
++        ok[a][b] = ok[b][a] = good ? 1 : -1;
++    }
++    return ok[a][b] > 0;
++}
++bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void* src, size_t spitch, size_t width,
++            size_t height, std::string& err) {
++    if (height == 0 || width == 0) return true;
++    if (st.direct) {
++        const OnDevice on(ddev);
++        if (cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDefault, 0) != cudaSuccess) {
++            err = "tp: a hand-over copy failed to start";
++            return false;
++        }
++        if (ddev >= 0 && ddev < 2 && sdev >= 0 && sdev < 2) st.bytes[sdev][ddev] += (double) width * (double) height;
++        if (ddev >= 0 && ddev < 64) st.used[ddev] = true;
++        if (sdev >= 0 && sdev < 64) st.used[sdev] = true;
++        return true;
++    }
++    if (!st.ensure(width * height)) { err = "tp: the hand-over staging buffer"; return false; }
++    {
++        const OnDevice on(sdev);
++        if (cudaMemcpy2D(st.h, width, src, spitch, width, height, cudaMemcpyDeviceToHost) != cudaSuccess) {
++            err = "tp: the hand-over read failed";
++            return false;
++        }
++    }
++    {
++        const OnDevice on(ddev);
++        if (cudaMemcpy2D(dst, dpitch, st.h, width, width, height, cudaMemcpyHostToDevice) != cudaSuccess) {
++            err = "tp: the hand-over write failed";
++            return false;
++        }
++    }
++    return true;
++}
++}  // namespace
++
++// [claude] the streamed K/V's host copies (pinned RAM on both sides): copied by CPU threads (STRATA_TP_MOVE_THREADS,
++// default 12; 0 = through cudaMemcpy2DAsync as before).  A 261,625-cell hand-over moved ~3 GB of them through the
++// copy engine (host -> host over the link) in ~250 ms, beside the late refill's copies on the same link.
++struct HostJob { uint8_t* dst; size_t dpitch; const uint8_t* src; size_t spitch; size_t w, h; };
++static int tp_move_threads() {
++    static const int v = [] { const char* e = std::getenv("STRATA_TP_MOVE_THREADS"); return e ? std::max(0, std::atoi(e)) : 12; }();
++    return v;
++}
++// [claude] STRATA_TP_PRECOPY_THREADS (default 4): the precopy's threads (it runs beside the prompt's last chunk: fewer
++// threads leave the memory bus to it, and the chunk takes far longer than the copy)
++static int tp_precopy_threads() {
++    static const int v = [] { const char* e = std::getenv("STRATA_TP_PRECOPY_THREADS"); return e ? std::max(1, std::atoi(e)) : 4; }();
++    return v;
++}
++// [claude] STRATA_TP_PRECOPY_CHECK=1 (a test): the hand-over compares the precopied pages with the stages' instead of
++// trusting them, and says how many rows differ (0: the precopy was exact)
++static bool tp_precopy_check() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_TP_PRECOPY_CHECK"); return e != nullptr && std::atoi(e) != 0; }();
++    return v;
++}
++static size_t check_host_jobs(const std::vector<HostJob>& jobs) {
++    size_t bad = 0;
++    for (const HostJob& j : jobs)
++        for (size_t r = 0; r < j.h; ++r)
++            if (std::memcmp(j.dst + r * j.dpitch, j.src + r * j.spitch, j.w) != 0) ++bad;
++    return bad;
++}
++static void run_host_jobs(const std::vector<HostJob>& jobs, int nt) {
++    size_t rows = 0;
++    for (const HostJob& j : jobs) rows += j.h;
++    if (rows == 0) return;
++    // row ranges of the concatenated jobs, one per thread
++    auto work = [&](size_t r0, size_t r1) {
++        size_t base = 0;
++        for (const HostJob& j : jobs) {
++            const size_t a = std::max(r0, base), b = std::min(r1, base + j.h);
++            for (size_t r = a; r < b; ++r) std::memcpy(j.dst + (r - base) * j.dpitch, j.src + (r - base) * j.spitch, j.w);
++            base += j.h;
++            if (base >= r1) break;
++        }
++    };
++    nt = (int) std::min<size_t>((size_t) std::max(1, nt), rows);
++    std::vector<std::thread> th;
++    const size_t per = (rows + (size_t) nt - 1) / (size_t) nt;
++    for (int t = 1; t < nt; ++t) th.emplace_back(work, (size_t) t * per, std::min(rows, (size_t) (t + 1) * per));
++    work(0, std::min(rows, per));
++    for (auto& x : th) x.join();
++}
++
++bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState* const* stage_ss, const int* stage_dev,
++                   int n_stages, const int64_t* stage_lb, SessionState* const* tp_ss, const int* tp_dev, int64_t cells,
++                   bool to_tp, std::string& err, int64_t host_skip_pages, int64_t host_only_pages) {
++    const bool check_only = host_only_pages <= -2;   // [claude] the precopy check (STRATA_TP_PRECOPY_CHECK)
++    if (check_only) host_only_pages = -2 - host_only_pages;
++    const bool host_only = host_only_pages >= 0;
++    using strata::kernels::QsaShapes;
++    Stager stg;
++    std::vector<HostJob> hjobs;
++    const bool host_threads = tp_move_threads() > 0;
++    const auto t_move0 = std::chrono::steady_clock::now();
++    const int R = 2;
++    {
++        static const bool staged = [] { const char* v = std::getenv("STRATA_TP_MOVE_STAGED"); return v != nullptr && v[0] == '1'; }();
++        bool direct = !staged;
++        for (int st = 0; direct && st < n_stages; ++st)
++            for (int r = 0; direct && r < R; ++r) direct = peer_ready(stage_dev[st], tp_dev[r]);
++        stg.direct = direct;
++    }
++    const uint64_t S = (uint64_t) g.ssm_state_size;
++    const uint64_t HV = (uint64_t) g.ssm_v_heads;
++    const uint64_t gfull = S * HV * S + (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1);
++    uint64_t hvr[2], ghalfr[2];
++    for (int r = 0; r < R; ++r) {
++        hvr[r] = (uint64_t) tg[r].ssm_v_heads;
++        ghalfr[r] = S * hvr[r] * S + (uint64_t) tg[r].ssm_conv_channels * (uint64_t) (tg[r].ssm_d_conv - 1);
++    }
++    const QsaShapes sf = [&] { QsaShapes s = strata::kernels::qsa_real_shapes(); s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads; s.idx_dim = g.idx_key_dim; return s; }();
++    auto stage_of = [&](int64_t l) { int st = 0; while (st + 1 < n_stages && l >= stage_lb[st + 1]) ++st; return st; };
++    int64_t gi = 0, qi = 0;
++    for (int64_t l = 0; l < g.n_layers; ++l) {
++        const int st = stage_of(l);
++        SessionState& S0 = *stage_ss[st];
++        const int d0 = stage_dev[st];
++        if (!is_qsa_layer(g, l) && host_only) {
++            ++gi;
++        } else if (!is_qsa_layer(g, l)) {
++            float* full = S0.gdn_state + (size_t) (gi - S0.gdn_ord0) * gfull;
++            for (int r = 0; r < R; ++r) {
++                const uint64_t hv = hvr[r];
++                float* half = tp_ss[r]->gdn_state + (size_t) gi * ghalfr[r];
++                // the recurrence [S][HV][S]: this card's v-head ranges (v_heads), in local order
++                uint64_t lh = 0;
++                for (const Range& vr : v_heads(g, r, R)) {
++                    float* f_st = full + vr.begin * S;
++                    float* h_st = half + lh * S;
++                    if (to_tp) { if (!copy2d(stg, tp_dev[r], h_st, hv * S * 4, d0, f_st, HV * S * 4, vr.count * S * 4, S, err)) return false; }
++                    else if (!copy2d(stg, d0, f_st, HV * S * 4, tp_dev[r], h_st, hv * S * 4, vr.count * S * 4, S, err)) return false;
++                    lh += vr.count;
++                }
++                // the conv history [C][d_conv - 1]: the q, k and v channel ranges of this card's heads
++                float* fconv = full + S * HV * S;
++                float* hconv = half + S * hv * S;
++                const uint64_t dc = (uint64_t) (g.ssm_d_conv - 1);
++                uint64_t ho = 0;
++                for (const Range& cr : qkv_rows(g, r, R, S)) {
++                    const size_t bytes = cr.count * dc * 4;
++                    if (to_tp) { if (!copy2d(stg, tp_dev[r], hconv + ho * dc, bytes, d0, fconv + cr.begin * dc, bytes, bytes, 1, err)) return false; }
++                    else if (!copy2d(stg, d0, fconv + cr.begin * dc, bytes, tp_dev[r], hconv + ho * dc, bytes, bytes, 1, err)) return false;
++                    ho += cr.count;
++                }
++            }
++            ++gi;
++        } else {
++            const QsaState& F = S0.qsa_states[qi];
++            const uint64_t NKV = (uint64_t) g.n_head_kv, nkv = (uint64_t) tg[0].n_head_kv, PS = (uint64_t) sf.page_size, HD = (uint64_t) g.head_dim;
++            const uint64_t pages_used = std::min<uint64_t>((uint64_t) F.n_pages, (uint64_t) ((cells + PS - 1) / PS) + 1);
++            const uint64_t scale_row = HD / (uint64_t) strata::kernels::KV_Q8_GROUP * 2, q4_row = strata::kernels::kv_q4_bytes_per_head((int) HD);
++            for (int r = 0; r < R; ++r) {
++                const QsaState& H = tp_ss[r]->qsa_states[qi];
++                if (H.n_pages != F.n_pages || H.n_slots != F.n_slots || H.kv_mode != F.kv_mode || H.kv_int8 != F.kv_int8 ||
++                    H.kv_q4 != F.kv_q4 || H.kv_hybrid != F.kv_hybrid) {
++                    err = "tp: the TP session's K/V differs from the stage's (layer " + std::to_string(l) + ")";
++                    return false;
++                }
++                // [page][kv_head][PS][...]: card r's kv-heads of every page
++                auto pool = [&](const void* fp, const void* hp, uint64_t per_head, uint64_t pages) -> bool {
++                    if (fp == nullptr || hp == nullptr || pages == 0) return true;
++                    const uint64_t fpitch = NKV * PS * per_head, hpitch = nkv * PS * per_head, w = nkv * PS * per_head;
++                    const uint8_t* f = (const uint8_t*) fp + r * w;
++                    if (to_tp) return copy2d(stg, tp_dev[r], (void*) hp, hpitch, d0, f, fpitch, w, pages, err);
++                    return copy2d(stg, d0, (void*) f, fpitch, tp_dev[r], hp, hpitch, w, pages, err);
++                };
++                // the VRAM pools: every slot (streamed) or the used pages (resident)
++                uint64_t vp = F.kv_mode == 1 ? (uint64_t) F.n_slots : pages_used;
++                if (F.kv_mode == 1 && pages_used < vp && !host_only) {   // a short conversation: only the slots its pages are in
++                    const QsaState& src = to_tp ? F : H;
++                    std::vector<int32_t> pt((size_t) pages_used);
++                    const OnDevice on(to_tp ? d0 : tp_dev[r]);
++                    if (cudaMemcpy(pt.data(), src.page_table, pt.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "tp: reading a page table failed"; return false; }
++                    int32_t top = -1;
++                    for (const int32_t x : pt) top = std::max(top, x);
++                    vp = std::min<uint64_t>(vp, (uint64_t) (top + 1));
++                }
++                if (host_only && F.kv_mode != 1) continue;
++                // [claude] STRATA_TP_MOVE_NOPOOL=1: a streamed layer's VRAM pool is a cache of the host copy (every writer
++                // writes the host copy): the receiving side starts with nothing resident (its map reset, the first
++                // windows' resolve reads the blocks they select back) instead of copying every slot - 4 x 131 MiB
++                // of device copies a hand-over on IQ4 TP (~17 ms each way at 1K)
++                static const bool nopool = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v != nullptr && v[0] == '1'; }();
++                const bool skip_pool = nopool && F.kv_mode == 1 && H.kv_mode == 1 && !check_only;
++                if (skip_pool && !host_only && (to_tp || r == 0)) {
++                    const int rd = to_tp ? tp_dev[r] : d0;
++                    const OnDevice on(rd);
++                    strata::kernels::kv_stream_reset(to_tp ? H.map : F.map, nullptr);
++                    if (cudaPeekAtLastError() != cudaSuccess) { err = "tp: the K/V map reset failed"; return false; }
++                    if (rd >= 0 && rd < 64) stg.used[rd] = true;
++                }
++                if (!host_only && !skip_pool &&
++                    (!pool(F.k_pool, H.k_pool, HD * 2, vp) || !pool(F.v_pool, H.v_pool, HD * 2, vp) ||
++                     !pool(F.k_q, H.k_q, HD, vp) || !pool(F.v_q, H.v_q, HD, vp) || !pool(F.k_scale, H.k_scale, scale_row, vp) ||
++                     !pool(F.v_scale, H.v_scale, scale_row, vp) || !pool(F.k_q4, H.k_q4, q4_row, vp) || !pool(F.v_q4, H.v_q4, q4_row, vp)))
++                    return false;
++                if (F.kv_mode == 1) {   // streamed: the host copy (the used pages), the page table, the slot map
++                    // [claude] both host copies are pinned RAM: CPU threads (run_host_jobs) unless STRATA_TP_MOVE_THREADS=0
++                    // [claude] pages [p0, p1) only: host_skip_pages / host_only_pages
++                    const uint64_t p0 = (uint64_t) std::max<int64_t>(0, host_skip_pages);
++                    const uint64_t p1 = host_only ? std::min<uint64_t>(pages_used, (uint64_t) host_only_pages) : pages_used;
++                    auto hpool = [&](const void* fp0, const void* hp0, uint64_t per_head, uint64_t) -> bool {
++                        if (fp0 == nullptr || hp0 == nullptr || p1 <= p0) return true;
++                        const uint64_t fpitch = NKV * PS * per_head, hpitch = nkv * PS * per_head, w = nkv * PS * per_head;
++                        const void* fp = (const uint8_t*) fp0 + p0 * fpitch;
++                        const void* hp = (const uint8_t*) hp0 + p0 * hpitch;
++                        const uint64_t pages = p1 - p0;
++                        if (!host_threads && !check_only) return pool(fp, hp, per_head, pages);
++                        uint8_t* f = (uint8_t*) fp + r * w;
++                        if (to_tp) hjobs.push_back({(uint8_t*) hp, (size_t) hpitch, f, (size_t) fpitch, (size_t) w, (size_t) pages});
++                        else hjobs.push_back({f, (size_t) fpitch, (const uint8_t*) hp, (size_t) hpitch, (size_t) w, (size_t) pages});
++                        return true;
++                    };
++                    if (!hpool(F.host.k_pool, H.host.k_pool, HD * 2, pages_used) || !hpool(F.host.v_pool, H.host.v_pool, HD * 2, pages_used) ||
++                        !hpool(F.host.k_q, H.host.k_q, HD, pages_used) || !hpool(F.host.v_q, H.host.v_q, HD, pages_used) ||
++                        !hpool(F.host.k_scale, H.host.k_scale, scale_row, pages_used) || !hpool(F.host.v_scale, H.host.v_scale, scale_row, pages_used) ||
++                        !hpool(F.host.k_q4, H.host.k_q4, q4_row, pages_used) || !hpool(F.host.v_q4, H.host.v_q4, q4_row, pages_used))
++                        return false;
++                    if (host_only || skip_pool) goto indexer;
++                    {
++                    auto words = [&](const int32_t* f, const int32_t* h, uint64_t n) -> bool {
++                        if (f == nullptr || h == nullptr || n == 0) return true;
++                        if (to_tp) return copy2d(stg, tp_dev[r], (void*) h, n * 4, d0, f, n * 4, n * 4, 1, err);
++                        return copy2d(stg, d0, (void*) f, n * 4, tp_dev[r], h, n * 4, n * 4, 1, err);
++                    };
++                    if (!words(F.page_table, H.page_table, (uint64_t) F.n_pages) || !words(F.map.slot_block, H.map.slot_block, (uint64_t) F.n_slots) ||
++                        !words(F.map.slot_stamp, H.map.slot_stamp, (uint64_t) F.n_slots) || !words(F.map.slot_ref, H.map.slot_ref, (uint64_t) F.n_slots) ||
++                        !words(F.map.miss_block, H.map.miss_block, (uint64_t) F.n_slots) || !words(F.map.miss_slot, H.map.miss_slot, (uint64_t) F.n_slots) ||
++                        !words(F.map.ctl, H.map.ctl, (uint64_t) strata::kernels::kKvCtlInts))
++                        return false;
++                    }
++                }
++            indexer:
++                if (host_only) continue;
++                // the indexer: replicated (both cards select identically)
++                const uint64_t ID = (uint64_t) g.idx_key_dim, TS = (uint64_t) (sf.idx_block - 1) * ID;
++                const uint64_t prow = std::min<uint64_t>((uint64_t) F.idx_pooled_rows, (uint64_t) (cells / sf.idx_block) + 2);
++                auto flat = [&](const void* f, const void* h, uint64_t bytes) -> bool {
++                    if (f == nullptr || h == nullptr || bytes == 0) return true;
++                    if (to_tp) return copy2d(stg, tp_dev[r], (void*) h, bytes, d0, f, bytes, bytes, 1, err);
++                    return copy2d(stg, d0, (void*) f, bytes, tp_dev[r], h, bytes, bytes, 1, err);
++                };
++                if (to_tp || r == 0) {   // back: rank 0's copy (both are the same)
++                    if (!flat(F.idx_tail, H.idx_tail, TS * 4) || !flat(F.idx_dead, H.idx_dead, ID * 4) ||
++                        !flat(F.idx_pooled, H.idx_pooled, prow * ID * 4) || !flat(F.idx_block_pos, H.idx_block_pos, 4))
++                        return false;
++                }
++            }
++            ++qi;
++        }
++    }
++    // the PLE history and token window (stage 0's session holds layer 1), replicated
++    if (!host_only) {
++        SessionState& S0 = *stage_ss[0];
++        const uint64_t hb = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4;
++        for (int r = 0; r < R; ++r) {
++            if (to_tp) {
++                if (!copy2d(stg, tp_dev[r], tp_ss[r]->ple_hist, hb, stage_dev[0], S0.ple_hist, hb, hb, 1, err)) return false;
++                tp_ss[r]->ple_prev[0] = S0.ple_prev[0];
++                tp_ss[r]->ple_prev[1] = S0.ple_prev[1];
++                tp_ss[r]->ple_token = S0.ple_token;
++            } else if (r == 0) {
++                if (!copy2d(stg, stage_dev[0], S0.ple_hist, hb, tp_dev[0], tp_ss[0]->ple_hist, hb, hb, 1, err)) return false;
++                S0.ple_prev[0] = tp_ss[0]->ple_prev[0];
++                S0.ple_prev[1] = tp_ss[0]->ple_prev[1];
++                S0.ple_token = tp_ss[0]->ple_token;
++            }
++        }
++    }
++    const auto t_issue = std::chrono::steady_clock::now();
++    if (!host_only && host_skip_pages > 0 && tp_precopy_check()) {
++        // the skipped pages [0, host_skip_pages) (precopied, or on the way back the stages' own): compared
++        std::string ce;
++        (void) tp_state_move(g, tg, stage_ss, stage_dev, n_stages, stage_lb, tp_ss, tp_dev, cells, to_tp, ce, 0, -2 - host_skip_pages);
++    }
++    if (check_only) {   // (the check pass: compare, copy nothing)
++        const size_t bad = check_host_jobs(hjobs);
++        size_t rows = 0;
++        for (const HostJob& j : hjobs) rows += j.h;
++        std::fprintf(stderr, "strata tp: skipped pages check (%s): %zu of %zu host K/V rows differ\n", to_tp ? "to TP" : "back", bad, rows);
++        return true;
++    }
++    run_host_jobs(hjobs, host_only ? tp_precopy_threads() : tp_move_threads());   // (the device copies run meanwhile; finish waits for them)
++    const auto t_host = std::chrono::steady_clock::now();
++    const bool ok = stg.finish(err);
++    static const bool say = std::getenv("STRATA_TP_TIMING") != nullptr;
++    if (say) {   // [claude] STRATA_TP_TIMING: the hand-over's parts
++        size_t hb = 0;
++        for (const HostJob& j : hjobs) hb += j.w * j.h;
++        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++        std::fprintf(stderr, "strata tp: %s parts: issue %.1f ms, host K/V %.1f ms (%.0f MiB), device copies' wait %.1f ms; "
++                             "device bytes (src->dst MiB): 0->0 %.0f 0->1 %.0f 1->0 %.0f 1->1 %.0f\n",
++                     host_only ? "precopy" : "hand-over", ms(t_move0, t_issue), ms(t_issue, t_host), hb / 1048576.0, ms(t_host, std::chrono::steady_clock::now()),
++                     stg.bytes[0][0] / 1048576.0, stg.bytes[0][1] / 1048576.0, stg.bytes[1][0] / 1048576.0, stg.bytes[1][1] / 1048576.0);
++    }
++    return ok;
++}
++
++}  // namespace strata::core
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 23c241fa7..02f64bec5 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -18,6 +18,8 @@
+ #include "strata/core/doorbell_res.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/verify.hpp"
++#include "strata/kernels/tp_exchange.hpp"
++#include "strata/core/tp.hpp"
+ #include "strata/core/r9700_q4.hpp"
+ #include "strata/core/kqp_parallel.hpp"
+ #include "strata/core/r9700_q4_draft.hpp"
+@@ -1020,7 +1022,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
+     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
+     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
+     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
+-    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
++    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_, tpl_.flag_h})   // + an overlapped split's hand-off wait, the TP exchange
+         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
+     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
+@@ -1028,6 +1030,8 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     strata_store_fence();
+     const OnDevice on_device(device_);
++    if (tp_ && tpl_.flag_h == nullptr && tp_flag_cs_ != nullptr) (void) tp_flag_store(nullptr, tpl_.flag, device_, UINT32_MAX, tp_flag_cs_);
++    if (tp_ && tp_head_ && tpl_.head_flag != nullptr && tp_flag_cs_ != nullptr) (void) tp_flag_store(nullptr, tpl_.head_flag, device_, UINT32_MAX, tp_flag_cs_);
+     const Clock::time_point t0 = Clock::now();
+     for (cudaStream_t s : {cs_, copy_}) {
+         if (s == nullptr) continue;
+@@ -2186,7 +2190,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
+     all_resident_ = false;
+     ar_off_ = false;
+-    h_res_ = hits.h_res;
++    h_res_ = tp_ ? nullptr : hits.h_res;   // (TP: its own tables, checked in tp_next_epoch)
+     if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
+         strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
+     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+@@ -2218,6 +2222,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         } else
+             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
+     }
++    if (tp_) {
++        if (!tp_init(err)) return false;
++        all_resident_ = true;
++    }
+     if (g_side_mixer() > 0 &&
+         (((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
+         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
+@@ -2592,6 +2600,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     const bool side_mixer = side_mixer_mode >= 1;
+     const bool batch_side = batch_rec_ && batch_side_mixer_on();
+     const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
++    // TENSOR PARALLEL: exchange k of the window (the same numbering on both cards); `tp_pub`: the blocks published so far
++    const bool tp_sh = !tp_ || (tp_shexp_mode() == 1) == (tpl_.rank == 1);   // the shared expert runs whole on one card
++    uint32_t tp_k = 0, tp_pub = 0;
++    if (tp_) {
++        if (loop_on || batch_rec_ || tree_rec_ || G != 1) { err = "verify: tensor parallel runs one conversation's plain windows only"; return false; }
++        tp_window_begin(tp_epoch_d_, tp_cnt_, m_tp_epoch_, cs);
++    }
++    auto tp_add = [&](float* buf, int64_t n) {   // buf = this card's partial + the other card's
++        ++tp_k;
++        tp_pub += (uint32_t) tp_exchange_blocks(n);
++        tp_exchange(buf, tpl_.peer_inbox[tp_k & 1u], tpl_.inbox[tp_k & 1u], tpl_.peer_flag, tpl_.flag, tp_epoch_d_, tp_k, tp_pub,
++                    tp_cnt_, n, tpl_.rank, 0, cs, tpl_.flag_h == nullptr);
++    };
+     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
+         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
+         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
+@@ -4813,6 +4834,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
+                                 LoopTarget::kAttn, n, cs, cd_omega_ + tb);
+ #endif
++        if (tp_) tp_add(bo_ + tb * N, (int64_t) n * N);   // TP: the mixer's two half-width partial sums
+         stamp(l, 16, grp);
+         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
+         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
+@@ -4865,7 +4887,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+             !sh9_want &&
+ #endif
+-            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
++            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr && tp_sh;
+ #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+         sh9_[grp].forked = sh_fork;
+ #endif
+@@ -4885,9 +4907,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
+         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
+ #ifdef STRATA_WITH_LOOP
+-        const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
++        const WeightRef* w_sgi = (!tp_ && !has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+ #else
+-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
++        const WeightRef* w_sgi = !tp_ && lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+ #endif
+         bool sg_ready = false;
+         bool rsh_coop_done = false;
+@@ -4895,7 +4917,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #ifdef STRATA_Q4_OPT
+         bool plan_fused = false;
+ #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+-        if (ar_on() && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
++        if (ar_on() && !tp_ && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
+             q8_ffn && hits_.d_res != nullptr && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
+             w_router->data != nullptr && strata::kernels::cpu::expert_layout().native &&
+             (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+@@ -4995,8 +5017,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 const int ar_router_exact = strata::core::ar_router_exact_mode();
+                 const bool rp_supported = (ar_on() && !rs_on_ && hits_.d_res != nullptr) && route_and_plan_256x8_supported();
+                 const bool ar_want_fused_plan = strata::core::ar_router_want_fused_plan(
+-                    ar_on(), rs_on_, hits_.d_res != nullptr, rp_supported, ar_router_exact);
+-                if (ar_router_exact != 0 && ar_on() && NE == 256 && K == 8) {
++                    ar_on() && !tp_, rs_on_, hits_.d_res != nullptr, rp_supported, ar_router_exact);   // (TP: tp_assign_res plans)
++                if (ar_router_exact != 0 && ar_on() && !tp_ && NE == 256 && K == 8) {
+                     const bool rf_on = router_gemv_and_plan_256x8_enabled();
+                     static const bool ar_router_logged = [ar_router_exact, rf_on]() noexcept {
+                         const char* desc = (ar_router_exact == 1)
+@@ -5136,6 +5158,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         }
+         if (layer_ar_here) {
+ #ifdef STRATA_Q4_OPT
++            if (tp_) {   // both cards share the layer's experts out alike; each plans its own
++                const bool helper = l < tpl_.own_lb || l >= tpl_.own_le;
++                static const int sh_cost = [] { const char* e = std::getenv("STRATA_TP_SH_COST"); return e != nullptr ? std::atoi(e) : 0; }();
++                tp_assign_res(ids_ + tb * K, n * (int) K, tpl_.own_res + l * g.n_expert, tpl_.copy_res + l * g.n_expert, helper,
++                              tp_res_, m_plan_err_, cs, (helper == tp_sh ? -1 : 1) * sh_cost * n);
++                resident_plan(ids_ + tb * K, n * (int) K, (int) K, tp_res_, (int) g.n_expert, hits_.cache_base, slot_off_d_,
++                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
++                              nullptr, 0, cs, nullptr, true);
++            } else
+             if (!plan_fused)
+ #endif
+             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+@@ -5197,7 +5228,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         stamp(l, 17, grp);
+         if (ssw && !ar_on() && !device_plan_) gpu_stamp(m_ss_, ssi(l, grp, 0), cs);   // [claude] E990: the doorbell has rung
+         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
+-        if (!rsh_coop_done) {
++        if (!tp_sh) sg_gated_[grp] = false;   // TP: the other card runs it; this card's `shared_` rows stay zero (tp_init)
++        if (!rsh_coop_done && tp_sh) {
+             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+             if (!wgi || !wsg || !wsu || !wsd) return false;
+@@ -5714,7 +5746,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+             sh9_[grp].forked &&
+ #endif
+-            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
++            tp_sh && sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+             cudaStreamWaitEvent(cs, ev_join_, 0);
+         }
+ #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+@@ -5731,6 +5763,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         }
+ #endif
+         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
++        if (tp_) tp_combine(parts_out, ids_ + tb * K, tp_res_, w_ + tb * K, tp_sh ? shared_ + tb * N : nullptr, bo_ + tb * N, N, (int) K, n, cs);
++        else
+         if (moe_ac_done_[grp]) {
+             // Fused atomic combine already accumulated shared + weighted MoE directly into bo_ + tb * N!
+         } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
+@@ -5774,6 +5808,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
+                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
+ #endif
++        if (tp_) tp_add(bo_ + tb * N, (int64_t) n * N);   // TP: each card's experts (and the shared expert, on one)
+         stamp(l, 24, grp);
+ #ifdef STRATA_WITH_LOOP
+         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
+@@ -5874,6 +5909,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+ #endif
+         }
++    if (tp_ && !tp_head_) {   // TP: both cards hold the same residual; the other one runs the head (or its first rows)
++        if (tpl_.head_half == nullptr) return true;
++        const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"), *hu = wt.find("output_hc_up.weight");
++        if (!hn || !hd || !hu || hn->data == nullptr || hd->data == nullptr || hu->data == nullptr || hd->kind != WeightKind::Bf16InF32) {
++            err = "verify: tensor parallel: the head split needs the output_hc_* weights on both cards";
++            return false;
++        }
++        const int rows = (int) tpl_.head_rows;
++        try {
++            for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
++                const int HT = std::min(T - h0, (int) kFusedGrMaxT);
++                FusedGrArgs fa[kFusedGrWideT];
++                for (int t = h0; t < h0 + HT; ++t) {
++                    FusedGrArgs& a = fa[t - h0];
++                    a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
++                    a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data; a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
++                    a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
++                    if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
++                }
++                if (!gr_read(fa, HT, xn_ + (size_t) h0 * HC * N, cs)) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);
++                native_mmvq(tpl_.head_half->type(), tpl_.head_half->weights(), xq_, tp_logits_ + (size_t) h0 * rows, (int) N, rows, HT, cs);
++            }
++        } catch (const std::exception& e) { err = std::string("verify head (split): ") + e.what(); return false; }
++        const int64_t nf = (int64_t) T * rows;
++        tp_pub += (uint32_t) tp_exchange_blocks(nf);
++        tp_exchange(tp_logits_, tpl_.head_inbox, nullptr, tpl_.head_flag, nullptr, tp_epoch_d_, kTpHeadK, tp_pub, tp_cnt_, nf, 0, 1, cs, true);
++        return true;
++    }
+ #ifdef STRATA_WITH_LOOP
+     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
+         float* hout = cyc_out_[(size_t) cyc_visit_];
+@@ -5944,10 +6007,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 need_full_logits = true;
+             }
+         }
+-        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
++        const bool use_bitplane = !tp_ && head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
+                                   T <= kVerifyMaxT && bitplane_type_ok && !need_full_logits;
+         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
+-        const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
++        const bool single_pass_head = !tp_ && head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
+                                       !(head_->is_split() && T <= head_->max_split_t());
+         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+         const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
+@@ -6044,11 +6107,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
+                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                         rec_bitplane = true;
+-                    } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
++                    } else if (!tp_ && g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
+                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
+                                                         (int) n_vocab_, (int) HT, cs);
+                     } else {
++                        if (tp_ && tpl_.head_inbox != nullptr)   // TP: the first rows here, the others arrive from rank 0 (joined below)
++                            native_mmvq(head_->type(), head_->weights(), xq_, tp_logits_ + (size_t) h0 * tpl_.head_row0, (int) N, (int) tpl_.head_row0, HT, cs);
++                        else
+                         native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                     }
+                 }
+@@ -6058,6 +6124,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             }
+         }
+       }   // the head's column chunks
++        if (tp_ && tpl_.head_inbox != nullptr)
++            tp_head_join(tp_logits_, tpl_.head_inbox, tpl_.head_flag, tp_epoch_d_, kTpHeadK, T, (int) tpl_.head_row0, (int) tpl_.head_rows, head_logits_, cs);
+         if (single_pass_head) {
+             try {
+                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
+@@ -6210,6 +6278,7 @@ void Verifier::invalidate_solo_graphs() {
+ // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
+ // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
+ void Verifier::refresh_ar() {
++    if (tp_) return;   // every expert is on its owner card (tp_next_epoch); no doorbell variant
+     if (all_resident_ && h_res_ != nullptr && g_ != nullptr) {
+         const int64_t ne = g_->n_expert;
+         const int32_t* r = h_res_ + lb_ * ne;
+@@ -6878,6 +6947,7 @@ bool Verifier::handoff_failed(std::string& err) const {
+ 
+ bool Verifier::chain_overlap() const {
+ #ifdef STRATA_WITH_LOOP
++    if (tp_) return next_ != nullptr;   // TP: both cards run the window at once, joined by the exchanges in their graphs
+     return next_ != nullptr && !cyclic() && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
+ #else
+     return next_ != nullptr && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
+@@ -6885,6 +6955,60 @@ bool Verifier::chain_overlap() const {
+            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
+ }
+ 
++// ================================ TENSOR PARALLEL (verify.hpp set_tp, core/tp.hpp) ================================
++bool Verifier::set_tp(const TpLink& link, std::string& err) {
++    if (g_ != nullptr) { err = "verify: set_tp must come before init"; return false; }
++    if ((link.rank != 0 && link.rank != 1) || (link.rank == 0) != (next_ != nullptr) || link.flag == nullptr || link.peer_flag == nullptr ||
++        link.inbox[0] == nullptr || link.peer_inbox[0] == nullptr || link.own_res == nullptr || link.copy_res == nullptr ||
++        link.own_res_h == nullptr) { err = "verify: set_tp arguments"; return false; }
++    if (always_publish_ || tp_shexp_split()) { err = "verify: tensor parallel: not with pipelined windows or a split shared expert"; return false; }
++    tp_ = true;
++    tp_head_ = link.rank == 1;
++    tpl_ = link;
++    return true;
++}
++
++bool Verifier::tp_init(std::string& err) {
++    void *h = nullptr, *d = nullptr;
++    const size_t ne = (size_t) g_->n_expert;
++    if (cudaHostAlloc(&h, 64, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess ||
++        cudaMalloc((void**) &tp_epoch_d_, 64) != cudaSuccess || cudaMalloc((void**) &tp_cnt_, 64) != cudaSuccess ||
++        cudaMalloc((void**) &tp_res_, ne * sizeof(int32_t)) != cudaSuccess || cudaMemset(tp_epoch_d_, 0, 64) != cudaSuccess ||
++        cudaMemset(tp_cnt_, 0, 64) != cudaSuccess || cudaMemset(tp_res_, 0xff, ne * sizeof(int32_t)) != cudaSuccess ||
++        cudaMemset(shared_, 0, (size_t) max_t_ * (size_t) g_->n_embd * sizeof(float)) != cudaSuccess) {
++        (void) cudaGetLastError();
++        err = "verify: the tensor-parallel words could not be allocated";
++        return false;
++    }
++    if ((tpl_.flag_h == nullptr || tpl_.head_flag != nullptr) && cudaStreamCreateWithFlags(&tp_flag_cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "verify: the tensor-parallel flag stream"; return false; }
++    h_tp_epoch_ = (uint32_t*) h;
++    if (tpl_.head_inbox != nullptr &&
++        cudaMalloc((void**) &tp_logits_, (size_t) max_t_ * (size_t) (tp_head_ ? tpl_.head_row0 : tpl_.head_rows) * sizeof(float)) != cudaSuccess) {
++        (void) cudaGetLastError();
++        err = "verify: the split head's logits could not be allocated";
++        return false;
++    }
++    m_tp_epoch_ = (uint32_t*) d;
++    *(volatile uint32_t*) h_tp_epoch_ = 0;
++    split_ = false;   // one token group: the exchanges are in window order on both cards
++    return true;
++}
++
++// The value the window's exchanges count from, on both cards; nothing runs on either when it moves.
++void Verifier::tp_next_epoch() {
++    if (tp_epoch_ > 0xF0000000u) {   // (long before it could wrap)
++        for (Verifier* v : {this, next_}) {
++            const OnDevice on(v->device_);
++            (void) tp_flag_store(v->tpl_.flag_h, v->tpl_.flag, v->device_, 0, nullptr);
++            if (v->tp_head_ && v->tpl_.head_flag != nullptr) (void) tp_flag_store(nullptr, v->tpl_.head_flag, v->device_, 0, nullptr);
++        }
++        tp_epoch_ = 0;
++    }
++    tp_epoch_ += 256;
++    *(volatile uint32_t*) h_tp_epoch_ = tp_epoch_;
++    *(volatile uint32_t*) next_->h_tp_epoch_ = tp_epoch_;
++}
++
+ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+     const OnDevice on_device(device_);
+     prelaunched_ = 0;
+@@ -7048,6 +7172,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     }
+     const bool chain = chain_overlap();
+     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
++        if (tp_) {
++            tp_next_epoch();
++            for (int64_t i = 0; i < g.n_layers * g.n_expert; ++i)
++                if (tpl_.own_res_h[i] < 0) { err = "verify: tensor parallel: an expert is not in VRAM (a prompt loan is still out)"; return false; }
++        }
+         const OnDevice on_next(next_->device_);
+         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
+         next_->sel_long_ = sel_long_;
+@@ -8307,7 +8436,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
+         // only its own layers' state (and the PLE history, on the stage with layer 1), never a hand-off or the final
+         // rows, on the stage's own stream - which its next window follows, and run() syncs before the next stage
+         // starts.  Each stage records its own event; wait_commit walks them all.
+-        if (!g_commit_async || (next_ != nullptr && !g_split_commit_async)) {
++        if (!tp_ && (!g_commit_async || (next_ != nullptr && !g_split_commit_async))) {   // (TP: the next window follows on the same streams)
+             const cudaError_t se = cudaStreamSynchronize(cs_);
+             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+         } else {
+diff --git a/engine/src/kernels/cuda/tp_exchange.cu b/engine/src/kernels/cuda/tp_exchange.cu
+new file mode 100644
+index 000000000..3c9e4567a
+--- /dev/null
++++ b/engine/src/kernels/cuda/tp_exchange.cu
+@@ -0,0 +1,228 @@
++// src/kernels/cuda/tp_exchange.cu - see include/strata/kernels/tp_exchange.hpp.  Its own file: the kernels of the default
++// path (verify_kernels.cu) stay as they are.  From nicejunjie/Strata-rdna3 (verify_kernels.cu).
++#include "strata/kernels/tp_exchange.hpp"
++#include "strata/kernels/dp4a.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++namespace strata::kernels {
++namespace {
++void check(const char* what) {
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
++}
++}  // namespace
++
++// ---- TENSOR PARALLEL (verify_kernels.hpp): the cross-card exchange through coherent pinned host memory
++namespace {
++__global__ void tp_window_begin_kernel(uint32_t* epoch_d, unsigned* cnt, const volatile uint32_t* epoch_h) {
++    *epoch_d = *epoch_h;
++    *cnt = 0u;
++}
++constexpr int kTpThreads = 256;
++// The stores into the peer's inbox are plain stores into mapped host memory followed by a system fence (as the doorbell
++// publish does); the inbox is read with volatile loads (as copy_from_mapped does: fine-grained host memory is not
++// cached, and the volatile keeps the compiler from hoisting them over the wait).  The flag store is volatile and fenced
++// on both sides (#697: on RDNA a plain store can sit in L2 until the stream syncs).
++// [claude] VRAM (STRATA_TP_INBOX=vram): the flag word is in the receiving card's VRAM (uncached) and the inbox fine-grained
++// VRAM there, written by the peer over PCIe: the flag is raised with a system-scope release store and polled with
++// system-scope acquire loads (p2p_pingpong's recipe); the data path is the same.
++template <int MODE, bool VRAM>
++__global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restrict__ mine, float4* peer_inbox,
++                                                                   const volatile float4* my_inbox,
++                                                                   volatile uint32_t* peer_flag,
++                                                                   const volatile uint32_t* my_flag,
++                                                                   const uint32_t* __restrict__ epoch_d, uint32_t k,
++                                                                   uint32_t pub, unsigned* cnt, int rank, int n4) {
++    const uint32_t want = *epoch_d + k;
++    const int stride = gridDim.x * blockDim.x;
++    if (MODE != 2) {
++        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) peer_inbox[i] = mine[i];
++        __threadfence_system();
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            const unsigned done = atomicAdd(cnt, 1u) + 1u;
++            if (done == pub) {   // the last block of this exchange to have stored (pub: the card's sends' blocks so far, this one's included)
++                __threadfence_system();
++#if defined(__HIP_PLATFORM_AMD__)
++                if (VRAM) __hip_atomic_store((uint32_t*) peer_flag, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++                else
++#endif
++                *peer_flag = want;
++                __threadfence_system();
++            }
++        }
++    }
++    if (MODE != 0 && MODE != 2) return;
++    if (threadIdx.x == 0) {
++#if defined(__HIP_PLATFORM_AMD__)
++        if (VRAM) { while (__hip_atomic_load((const uint32_t*) my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
++        else
++#endif
++        while (*my_flag < want) strata_spin_pause();
++        __threadfence_system();
++    }
++    __syncthreads();
++    __threadfence_system();   // every wave's acquire (RDNA3: else stale lines of the reused inbox)
++    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
++        const float4 b = const_cast<const float4*>(my_inbox)[i];
++        if (MODE == 2) { mine[i] = b; continue; }
++        const float4 a = mine[i];
++        float4 r;
++        if (rank == 0) { r.x = a.x + b.x; r.y = a.y + b.y; r.z = a.z + b.z; r.w = a.w + b.w; }
++        else { r.x = b.x + a.x; r.y = b.y + a.y; r.z = b.z + a.z; r.w = b.w + a.w; }
++        mine[i] = r;
++    }
++}
++__global__ void tp_wait_epoch_kernel(const volatile uint32_t* flag, const uint32_t* __restrict__ epoch_d, uint32_t k) {
++    const uint32_t want = *epoch_d + k;
++    while (*flag < want) strata_spin_pause();
++    __threadfence_system();
++}
++}  // namespace
++
++void tp_window_begin(uint32_t* epoch_d, unsigned* cnt, const uint32_t* epoch_h, void* stream) {
++    tp_window_begin_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(epoch_d, cnt, (const volatile uint32_t*) epoch_h);
++    check("tp_window_begin");
++}
++
++int tp_exchange_blocks(int64_t n) {
++    int blocks = (int) ((n / 4 + kTpThreads - 1) / kTpThreads);
++    if (blocks > 16) blocks = 16;
++    if (blocks < 1) blocks = 1;
++    return blocks;
++}
++
++void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t* peer_flag, const uint32_t* my_flag,
++                 const uint32_t* epoch_d, uint32_t k, uint32_t pub, unsigned* cnt, int64_t n, int rank, int mode,
++                 void* stream, bool vram) {
++    if (mine == nullptr || epoch_d == nullptr || cnt == nullptr || n <= 0 || (n & 3) != 0 || ((uintptr_t) mine & 15) != 0 ||
++        (mode != 2 && (peer_inbox == nullptr || peer_flag == nullptr)) || (mode != 1 && (my_inbox == nullptr || my_flag == nullptr))) {
++        std::fprintf(stderr, "tp_exchange: invalid arguments\n");
++        std::exit(1);
++    }
++    const int n4 = (int) (n / 4);
++    const int blocks = tp_exchange_blocks(n);
++    const dim3 grid((unsigned) blocks), block(kTpThreads);
++    cudaStream_t cs = (cudaStream_t) stream;
++    float4* m4 = (float4*) mine;
++    float4* p4 = (float4*) peer_inbox;
++    const volatile float4* i4 = (const volatile float4*) my_inbox;
++    volatile uint32_t* pf = (volatile uint32_t*) peer_flag;
++    const volatile uint32_t* mf = (const volatile uint32_t*) my_flag;
++    if (vram) {
++        if (mode == 0) tp_exchange_kernel<0, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
++        else if (mode == 1) tp_exchange_kernel<1, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
++        else tp_exchange_kernel<2, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
++    } else {
++        if (mode == 0) tp_exchange_kernel<0, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
++        else if (mode == 1) tp_exchange_kernel<1, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
++        else tp_exchange_kernel<2, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
++    }
++    check("tp_exchange");
++}
++
++namespace {
++__global__ void tp_assign_res_kernel(const int32_t* __restrict__ ids, int n, const int32_t* __restrict__ own,
++                                     const int32_t* __restrict__ copy, int helper, int32_t* __restrict__ res,
++                                     volatile uint32_t* plan_err, int bias) {
++    __shared__ int s_id[kTpAssignMax], s_all[kTpAssignMax], s_can[kTpAssignMax];
++    const int t = threadIdx.x;
++    const bool on = t < n;
++    const int e = on ? ids[t] : -1;
++    if (on) s_id[t] = e;
++    __syncthreads();
++    int f = t, rows = 0;
++    if (on)
++        for (int j = n - 1; j >= 0; --j)
++            if (s_id[j] == e) { f = j; ++rows; }
++    const bool first = on && f == t;
++    const int cost = first ? 1 + rows : 0;
++    const int cs = first ? copy[e] : -1;
++    if (on) { s_all[t] = cost; s_can[t] = cs >= 0 ? cost : 0; }
++    __syncthreads();
++    if (!first) return;
++    int all = 0, before = 0;
++    for (int j = 0; j < n; ++j) { all += s_all[j]; if (j < t) before += s_can[j]; }
++    const bool help = cs >= 0 && 2 * before + cost <= all + bias;
++    const int os = own[e];
++    res[e] = helper ? (help ? cs : -1) : (help ? -1 : os);
++    if (!help && os < 0 && plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
++}
++}  // namespace
++
++void tp_assign_res(const int32_t* ids, int n, const int32_t* own, const int32_t* copy, bool helper, int32_t* res,
++                   uint32_t* plan_err, void* stream, int bias) {
++    if (n < 1 || n > kTpAssignMax) { std::fprintf(stderr, "tp_assign_res: %d entries, at most %d\n", n, kTpAssignMax); std::exit(1); }
++    tp_assign_res_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(ids, n, own, copy, helper ? 1 : 0, res, plan_err, bias);
++    check("tp_assign_res");
++}
++
++namespace {
++__global__ void tp_combine_kernel(const float4* __restrict__ parts, const int32_t* __restrict__ ids, const int32_t* __restrict__ res,
++                                  const float* __restrict__ w, const float4* __restrict__ shared, float4* __restrict__ out,
++                                  int n4, int k) {
++    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n4) return;
++    float4 a = shared != nullptr ? shared[(size_t) t * n4 + i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    for (int j = 0; j < k; ++j) {
++        if (res[ids[t * k + j]] < 0) continue;
++        const float4 p = parts[((size_t) t * k + j) * n4 + i];
++        const float s = w[t * k + j];
++        a.x += s * p.x; a.y += s * p.y; a.z += s * p.z; a.w += s * p.w;
++    }
++    out[(size_t) t * n4 + i] = a;
++}
++}  // namespace
++
++void tp_combine(const float* parts, const int32_t* ids, const int32_t* res, const float* weights, const float* shared,
++                float* out, int64_t n_embd, int k, int n, void* stream) {
++    const int n4 = (int) (n_embd / 4);
++    if (n < 1 || (n_embd & 3) != 0 || (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) out) & 15u) != 0) {
++        std::fprintf(stderr, "tp_combine: invalid arguments\n");
++        std::exit(1);
++    }
++    tp_combine_kernel<<<dim3((unsigned) ((n4 + 127) / 128), (unsigned) n), 128, 0, (cudaStream_t) stream>>>(
++        (const float4*) parts, ids, res, weights, (const float4*) shared, (float4*) out, n4, k);
++    check("tp_combine");
++}
++
++namespace {
++__global__ void __launch_bounds__(256) tp_head_join_kernel(const float4* __restrict__ own, const volatile float4* inbox, const volatile uint32_t* flag,
++                                                            const uint32_t* __restrict__ epoch_d, uint32_t k, int own4, int peer4,
++                                                            float4* __restrict__ out) {
++    const int t = blockIdx.y, stride = gridDim.x * blockDim.x, i0 = blockIdx.x * blockDim.x + threadIdx.x, w = own4 + peer4;
++    for (int i = i0; i < own4; i += stride) out[(size_t) t * w + i] = own[(size_t) t * own4 + i];
++    if (threadIdx.x == 0) {
++        const uint32_t want = *epoch_d + k;
++#if defined(__HIP_PLATFORM_AMD__)
++        while (__hip_atomic_load((const uint32_t*) flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause();
++#else
++        while (*flag < want) strata_spin_pause();
++#endif
++        __threadfence_system();
++    }
++    __syncthreads();
++    __threadfence_system();   // every wave's acquire
++    for (int i = i0; i < peer4; i += stride) out[(size_t) t * w + own4 + i] = const_cast<const float4*>(inbox)[(size_t) t * peer4 + i];
++}
++}  // namespace
++
++void tp_head_join(const float* own, const float* inbox, const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, int n, int n_own,
++                  int n_peer, float* out, void* stream) {
++    if ((n_own & 3) != 0 || (n_peer & 3) != 0) { std::fprintf(stderr, "tp_head_join: rows of 4\n"); std::exit(1); }
++    tp_head_join_kernel<<<dim3(16u, (unsigned) n), 256, 0, (cudaStream_t) stream>>>((const float4*) own, (const volatile float4*) inbox,
++        (const volatile uint32_t*) flag, epoch_d, k, n_own / 4, n_peer / 4, (float4*) out);
++    check("tp_head_join");
++}
++
++void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream) {
++    tp_wait_epoch_kernel<<<1, 1, 0, (cudaStream_t) stream>>>((const volatile uint32_t*) flag, epoch_d, k);
++    check("tp_wait_epoch");
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 86ee710ed..5d374982d 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -178,6 +178,8 @@
+ #include "strata/program/gpu_report.hpp"
+ #include "strata/program/kv_stream_telemetry.hpp"
+ #include "strata/prefill/loan_rules.hpp"
++#include "strata/core/tp.hpp"
++#include "strata/program/replica_pool.hpp"
+ #include "strata/prefill/fit_out_rule.hpp"
+ #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+ #include "strata/prefill/equal_cut_rule.hpp"
+@@ -8869,7 +8871,11 @@ int main(int argc, char** argv) {
+     // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
+     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
+     // estimate).  Allocated after the caches, so kept out of them.
+-    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
++    // [claude] STRATA_TP_DECODE=1 (opt-in): a request that is alone decodes tensor parallel - both cards run every layer at
++    // half the heads and share out each window's experts (core/tp.hpp, Verifier::set_tp).  The prompt path, the batch slots
++    // and the conversation cache keep the layer split: the state moves over after the prompt and back at the reply's end.
++    static const bool tp_env = [] { const char* v = std::getenv("STRATA_TP_DECODE"); return v != nullptr && v[0] == '1'; }();
++    const int64_t kPipeWindowMib = (o.pipeline_windows > 0 ? 160 : 0) + (tp_env ? 224 : 0);
+     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
+     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
+         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+@@ -10344,6 +10350,38 @@ int main(int argc, char** argv) {
+                      (long long) st.lb, (long long) st.le, last ? " and the head" : "", (double) fb / 1073741824.0);
+     }
+ 
++    bool tp_on = false;
++    strata::core::ModelGeometry tp_g[2];
++    strata::core::SessionState tp_ss[2];
++    strata::core::TpWeights tp_w[2];
++    strata::core::TpPages tp_pages, tp_head_pages;
++    strata::core::NativeHead tp_head_half;   // STRATA_TP_HEAD_SPLIT (on; =0 off): vocabulary rows [V/2, V) on CUDA0
++    int64_t tp_head_v = 0;
++    int32_t* tp_copy_res[2] = {nullptr, nullptr};   // device: the hot experts' second copies (tp_assign), both cards alike
++    int tp_dev[2] = {0, 0};
++    if (tp_env) {
++        const char* why = !multi_gpu || stages.size() != 1 || split_same ? "it needs a layer split on two GPUs"
++                        : !o.serve ? "it needs --serve"
++                        : o.mtp.empty() || o.spec < 2 ? "it needs --mtp with --spec 2 or more"
++                        : o.peer_device >= 0 ? "not with --peer-device"
++                        : o.native_dense_gguf.empty() ? "it needs native dense weights"
++                        : batch_direct_slot ? "not with STRATA_BATCH_DIRECT_SLOT" : nullptr;
++        if (why != nullptr) std::fprintf(stderr, "strata generate: STRATA_TP_DECODE is off: %s\n", why);
++        tp_on = why == nullptr;
++    }
++    // The pair's sessions and the batch slots' are never live together (a request alone, or slots), so they share one room a
++    // card (tp_room): 1.4 GiB at 1M that the experts keep.  Whoever takes it over resets what the other wrote (tp_room_take).
++    uint64_t tp_bytes[2] = {0, 0};
++    void* tp_room[2] = {nullptr, nullptr};
++    bool tp_room_shared = false, tp_room_tp = true;   // tp_room_tp: the pair's sessions are what the room holds
++    if (tp_on) {
++        tp_dev[1] = stages[0]->dev;
++        for (int r = 0; r < 2; ++r) {
++            if (!strata::core::tp_geometry(g, r, 2, tp_g[r], err)) { std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: %s\n", err.c_str()); return 1; }
++            tp_bytes[r] = strata::core::session_bytes(tp_g[r], o.max_context, K, 0, g.n_layers, nullptr, true);
++        }
++    }
++
+     // The dual data-parallel prompt path (STRATA_DP_PREFILL=1; nicejunjie's design, nicejunjie/Strata-rdna3): two GPUs, each
+     // also holds the state of the layers it does not own in decode (a "foreign" session), so both can read every layer on
+     // alternating chunks.  The streamed QSA layers' K/V host copy is the owner's (shared): both paths' appends land in it,
+@@ -11137,13 +11175,20 @@ int main(int argc, char** argv) {
+             if (slot_rope_share && !use_shared_k && !slot_slim && slot_cfg_ptr != nullptr && slot_cfg.share_rope_from != nullptr)
+                 std::fprintf(stderr, "strata generate: STRATA_SLOT_ROPE_SHARE=1: CUDA%d's slot sessions borrow its main "
+                                      "session's RoPE table\n", dev);
++            const uint64_t slot_stride = (bytes + 255) / 256 * 256;
++            if (tp_on && fit >= 2 && !slot_kv_elastic && !slot_gdn_elastic && !use_shared_k &&
++                cudaMalloc(&tp_room[k], std::max<uint64_t>(slot_stride * (uint64_t) fit, tp_bytes[k])) != cudaSuccess) {
++                (void) cudaGetLastError();
++                tp_room[k] = nullptr;
++            }
+             for (int b = 0; b < fit; ++b) {
+                 auto u = std::make_unique<strata::core::SessionState>();
+-                void* buf = nullptr;
+-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
++                void* buf = tp_on && tp_room[k] != nullptr ? (uint8_t*) tp_room[k] + slot_stride * (uint64_t) b : nullptr;
++                const bool own_buf = buf == nullptr;
++                if ((own_buf && cudaMalloc(&buf, bytes) != cudaSuccess) || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
+                     strata::core::session_release(*u);
+                     cudaGetLastError();
+-                    if (buf != nullptr) cudaFree(buf);
++                    if (own_buf && buf != nullptr) cudaFree(buf);
+                     size_t fb = 0, tb = 0;
+                     cudaMemGetInfo(&fb, &tb);
+                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
+@@ -11239,6 +11284,86 @@ int main(int argc, char** argv) {
+                          (double) bytes0 * o.batch / 1073741824.0);
+         }
+     }
++    if (tp_on) {
++        GpuStage& st0 = *stages[0];
++        auto tp_fail = [&](const std::string& m) { std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: %s\n", m.c_str()); return 1; };
++        for (int r = 0; r < 2; ++r) {
++            const strata::core::OnDevice on(tp_dev[r]);
++            strata::core::SessionState& own = r == 0 ? ss : st0.ss;
++            const uint64_t bytes = tp_bytes[r];
++            void* buf = tp_room[r];   // (null: no batch slots, a room of its own)
++            if (buf != nullptr) tp_room_shared = true;
++            if ((buf == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
++                strata::core::session_init(tp_g[r], o.max_context, K, buf, tp_ss[r], 0, g.n_layers, nullptr, true,
++                                           &own.qsa_states[own.qsa_primary()]) == 0)
++                return tp_fail("CUDA" + std::to_string(tp_dev[r]) + "'s session (" + std::to_string(bytes >> 20) + " MiB) failed");
++            strata::core::session_zero(tp_ss[r], tp_g[r], nullptr, r == 0 ? main_cs : (void*) st0.stream);
++            if (cudaDeviceSynchronize() != cudaSuccess) return tp_fail("zeroing a session failed");
++            // the weights: this card's layers as they are, the other card's small tensors copied over, the projections at half width
++            if (!tp_w[r].build(r == 0 ? wt : st0.wt, g, r, 2, o.native_dense_gguf, err, r == 0 ? &st0.wt : &wt)) return tp_fail(err);
++            const int64_t fl = r == 0 ? split_at[0] : 0, fh = r == 0 ? g.n_layers : split_at[0];
++            if (hc_i8 && !make_hc_i8(tp_w[r].table(), fl, fh, tp_dev[r])) return tp_fail(err);
++            if (cudaMalloc((void**) &tp_copy_res[r], (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t)) != cudaSuccess ||
++                cudaMemset(tp_copy_res[r], 0xff, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t)) != cudaSuccess)
++                return tp_fail("the copy table failed");
++            size_t fb = 0, tb = 0;
++            cudaMemGetInfo(&fb, &tb);
++            std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: CUDA%d: session %llu MiB%s (%lld of %lld GDN k-heads, %lld of %lld "
++                                 "kv-heads, every layer), %.0f MiB of weights, %.0f MiB read in place; %.2f GiB free\n", tp_dev[r],
++                         (unsigned long long) (bytes >> 20), tp_room[r] != nullptr ? " in the batch slots' room" : "", (long long) tp_g[r].ssm_k_heads, (long long) g.ssm_k_heads,
++                         (long long) tp_g[r].n_head_kv, (long long) g.n_head_kv, (double) tp_w[r].bytes() / 1048576.0,
++                         (double) tp_w[r].aliased() / 1048576.0, (double) fb / 1073741824.0);
++        }
++        if (ss.ple.ready()) {   // both cards run layer 1: each session its own PLE run
++            tp_ss[0].ple = ss.ple;
++            tp_ss[0].ple.hist = tp_ss[0].ple_hist;
++            const strata::core::OnDevice on(st0.dev);
++            strata::core::PleRun& P = tp_ss[1].ple;
++            P = ss.ple;
++            auto fw = [&](const char* name) { return st0.wt.find(name); };
++            const strata::core::WeightRef *wk = fw("blk.1.ple_key.weight"), *wv = fw("blk.1.ple_value.weight"),
++                                          *wnk = fw("blk.1.ple_norm_key.weight"), *wnq = fw("blk.1.ple_norm_query.weight"),
++                                          *wnc = fw("blk.1.ple_norm_conv.weight"), *wc = fw("blk.1.ple_conv1d.weight");
++            float *emb = nullptr, *scr = nullptr;
++            if (!wk || !wv || !wnk || !wnq || !wnc || !wc ||
++                cudaMalloc((void**) &emb, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
++                cudaMalloc((void**) &scr, strata::core::ple_run_scratch_bytes()) != cudaSuccess)
++                return tp_fail("CUDA" + std::to_string(st0.dev) + "'s PLE run failed");
++            P.w = strata::kernels::PleWeights{};
++            if (!wk->quantized()) P.w.key_bf16 = (const uint16_t*) wk->data;
++            else if (wk->data != nullptr) {
++                P.w.key_codes = (const uint8_t*) wk->data;
++                P.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
++            }
++            if (ss.ple.w.key_native_data != nullptr && wk->quantized() && wk->native_data != nullptr) {
++                P.w.key_native_data = wk->native_data;
++                P.w.key_native_type = wk->native_type;
++                P.w.key_native_q8_1 = wk->native_q8_1;
++            }
++            P.w.value_bf16 = (const uint16_t*) wv->data;
++            P.w.norm_key = (const float*) wnk->data;
++            P.w.norm_query = (const float*) wnq->data;
++            P.w.norm_conv = (const float*) wnc->data;
++            P.w.conv1d_f16 = (const uint16_t*) wc->data;
++            P.hist = tp_ss[1].ple_hist;
++            P.emb_dev = emb;
++            P.scratch = scr;
++            if (!P.ready()) return tp_fail("CUDA" + std::to_string(st0.dev) + "'s PLE run is not ready");
++        }
++        if (!tp_pages.alloc(tp_dev[0], tp_dev[1], (int64_t) strata::kernels::kVerifyMaxT * g.n_embd, err)) return tp_fail(err);
++        const char* hs = std::getenv("STRATA_TP_HEAD_SPLIT");
++        const strata::core::WeightRef* wo = wt.find("output.weight");
++        if (!(hs != nullptr && hs[0] == '0') && st0.head.loaded() && wo != nullptr && wo->ne1 % 8 == 0 && !o.native_head_shards.empty()) {
++            const int64_t v = wo->ne1, r0 = v / 2;
++            const strata::core::OnDevice on(tp_dev[0]);
++            if (!tp_head_pages.alloc(tp_dev[0], tp_dev[1], (int64_t) std::min<int64_t>(8, strata::kernels::kVerifyMaxT) * (v - r0), err, true)) return tp_fail(err);
++            if (tp_head_pages.vram && !tp_head_half.load_rows(o.native_head_shards, g.n_embd, v, r0, v, err)) return tp_fail(err);
++            if (tp_head_pages.vram) tp_head_v = v;
++            std::fprintf(stderr, "strata generate: STRATA_TP_DECODE: the head split %s (CUDA%d: rows %lld-%lld, %.0f MiB)\n", tp_head_v > 0 ? "on" : "off: no peer access",
++                         tp_dev[0], (long long) r0, (long long) v - 1, (double) tp_head_half.weight_bytes() / 1048576.0);
++        }
++    }
++
+     if (batch_direct_slot) {
+         const auto post_bds = eval_batch_direct_slot(batch_df2_wanted, batch_mtp);
+         if (!post_bds.active || o.batch < 2 || bslot_ss.empty() || bslot_ss[0].size() < 2) {
+@@ -13144,7 +13269,9 @@ int main(int argc, char** argv) {
+         // STRATA_MAIN_CACHE_PAD=<MiB> (a number > 1) sets the spare bytes instead.
+         if (const char* mp = std::getenv("STRATA_MAIN_CACHE_PAD");
+             mp != nullptr && mp[0] != '0' && !sized_slots.empty() && sized_slots.size() == profile.size() && o.prefill_chunk > 0 && pf_borrow) {
+-            const int64_t big = *std::max_element(sized_slots.begin(), sized_slots.end());
++            // (STRATA_TP_DECODE: the spare slots also hold copies of the other card's experts, whose blobs can be larger)
++            const int64_t big = tp_on ? std::max<int64_t>(*std::max_element(sized_slots.begin(), sized_slots.end()), (int64_t) strata::kernels::cpu::expert_layout().max_blob)
++                                      : *std::max_element(sized_slots.begin(), sized_slots.end());
+             const int64_t bs = strata::core::ExpertCache::slot_stride(big, slot_guard);
+             const int64_t small = strata::core::ExpertCache::slot_stride(*std::min_element(sized_slots.begin(), sized_slots.end()), slot_guard);
+             const long long mv = std::atoll(mp);
+@@ -14208,7 +14335,7 @@ int main(int argc, char** argv) {
+         // STRATA_STAGE_CACHE_PAD_MIB=N overrides the rule: N MiB of spare slots (0: none).
+         if (native_pack && sized.size() == st.profile.size() && !sized.empty()) {
+             const char* pv = std::getenv("STRATA_STAGE_CACHE_PAD_MIB");
+-            const int64_t big = *std::max_element(sized.begin(), sized.end());
++            const int64_t big = tp_on ? std::max<int64_t>(*std::max_element(sized.begin(), sized.end()), (int64_t) strata::kernels::cpu::expert_layout().max_blob) : *std::max_element(sized.begin(), sized.end());   // (tp_on: as the main card's)
+             const int64_t b = strata::core::ExpertCache::slot_stride(big, slot_guard);
+             int64_t pad_cap = 0;
+             int64_t need = 0;
+@@ -18649,6 +18776,168 @@ int main(int argc, char** argv) {
+             return 1;
+         }
+         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
++        std::unique_ptr<strata::core::Verifier> tpv[2];
++        if (tp_on && (host_res.empty() || d_res == nullptr || std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))) {
++            std::fprintf(stderr, "strata serve: STRATA_TP_DECODE is off: it needs every expert in VRAM on its layer's card\n");
++            tp_on = false;
++        }
++        if (tp_on) {
++            GpuStage& st0 = *stages[0];
++            for (int r = 0; r < 2; ++r) tpv[r] = std::make_unique<strata::core::Verifier>(resolved_policy);
++            tpv[0]->set_next(tpv[1].get(), nullptr);
++            for (int r = 1; r >= 0; --r) {
++                const strata::core::OnDevice on(tp_dev[r]);
++                strata::core::Verifier::TpLink L;
++                L.rank = r;
++                for (int p = 0; p < 2; ++p) { L.inbox[p] = tp_pages.inbox_d[r][p][r]; L.peer_inbox[p] = tp_pages.inbox_d[1 - r][p][r]; }
++                L.flag = tp_pages.flag_d[r][r];
++                L.flag_h = tp_pages.flag_h[r];
++                L.peer_flag = tp_pages.flag_d[1 - r][r];
++                L.own_lb = r == 0 ? 0 : split_at[0];
++                L.own_le = r == 0 ? split_at[0] : g.n_layers;
++                L.own_res = r == 0 ? d_res : st0.d_res;
++                L.copy_res = tp_copy_res[r];
++                L.own_res_h = host_res.data();
++                if (tp_head_v > 0 && o.spec <= 8) {
++                    L.head_half = r == 0 ? &tp_head_half : nullptr;
++                    L.head_row0 = tp_head_v / 2;
++                    L.head_rows = tp_head_v - L.head_row0;
++                    L.head_inbox = tp_head_pages.inbox_d[1][0][r];
++                    L.head_flag = tp_head_pages.flag_d[1][r];
++                }
++                strata::core::VerifyHits vt = vh;
++                if (r == 1) {
++                    vt.d_res = st0.d_res;
++                    vt.cache_base = st0.cache.device_slot(0);
++                    vt.slot_off = st0.cache.slot_offsets();
++                    vt.n_slots = st0.cache.slots();
++                }
++                if (!tpv[r]->set_tp(L, err) ||
++                    !tpv[r]->init(tp_w[r].table(), tp_g[r], tp_ss[r], vt, r == 1 && st0.head.loaded() ? &st0.head : nullptr, o.spec, err)) {
++                    std::fprintf(stderr, "strata serve: STRATA_TP_DECODE: CUDA%d: %s\n", tp_dev[r], err.c_str());
++                    return 1;
++                }
++            }
++            std::fprintf(stderr, "strata serve: STRATA_TP_DECODE=1: a request alone decodes on both cards at once (every layer at half the "
++                                 "heads, two exchanges a layer); --pipeline-windows and the batch slots serve the others\n");
++        }
++        // STRATA_TP_DECODE: the second copies of the hot experts (replica_pool.hpp).  Each card's spare tail slots (the prompt
++        // path's loan room, PAD) hold copies of the OTHER card's hottest experts while a reply is written.  They are the lowest
++        // class of the card's VRAM: a loan takes their slots without a refill, and the copies come back from the pinned arena
++        // beside the next reply's windows, hottest first.  STRATA_TP_COPIES=0: none; N: at most N a card.
++        struct TpCopies {
++            struct CardC {
++                std::unique_ptr<strata::program::ReplicaPool> pool;
++                cudaStream_t st = nullptr;
++                cudaEvent_t ev = nullptr;
++                std::vector<strata::program::ReplicaPool::Fill> flight;
++            } c[2];
++            std::vector<int32_t> table;   // both pools' tables in one (their layers are disjoint)
++            int64_t filled = 0;
++            bool on = false;
++        } tpc;
++        auto tpc_upload = [&](std::string& e) -> bool {
++            for (size_t i = 0; i < tpc.table.size(); ++i) tpc.table[i] = std::max(tpc.c[0].pool->table()[i], tpc.c[1].pool->table()[i]);
++            for (int r = 0; r < 2; ++r) {
++                const strata::core::OnDevice on(tp_dev[r]);
++                if (res_table_put(tp_copy_res[r], tpc.table.data(), tpc.table.size()) != cudaSuccess) { e = "tensor parallel: the copy table's upload failed"; return false; }
++            }
++            return true;
++        };
++        // card r's slots from `lo` on are about to hold something else (no window runs): the copies in flight land, then go
++        auto tpc_drop = [&](int r, int64_t lo, std::string& e) -> bool {
++            if (!tpc.on) return true;
++            TpCopies::CardC& c = tpc.c[r];
++            if (!c.flight.empty()) {
++                const strata::core::OnDevice on(tp_dev[r]);
++                if (cudaStreamSynchronize(c.st) != cudaSuccess) { e = "tensor parallel: an expert copy failed"; return false; }
++                c.flight.clear();   // (not published: the slot may be lent below)
++            }
++            return c.pool->lend(lo, INT32_MAX) == 0 || tpc_upload(e);
++        };
++        // before a window (nothing runs on either card): what has landed is published, the next copies are queued
++        auto tpc_tick = [&](std::string& e) -> bool {
++            if (!tpc.on) return true;
++            bool changed = false;
++            const auto& lay = strata::kernels::cpu::expert_layout();
++            for (int r = 0; r < 2; ++r) {
++                TpCopies::CardC& c = tpc.c[r];
++                const strata::core::OnDevice on(tp_dev[r]);
++                if (!c.flight.empty()) {
++                    const cudaError_t q = cudaEventQuery(c.ev);
++                    if (q == cudaErrorNotReady) continue;
++                    if (q != cudaSuccess) { e = "tensor parallel: an expert copy failed"; return false; }
++                    for (const auto& f : c.flight) if (c.pool->publish(f)) { changed = true; ++tpc.filled; }
++                    c.flight.clear();
++                }
++                c.flight = c.pool->missing(64);
++                strata::core::ExpertCache& xc = r == 0 ? xcache : stages[0]->cache;
++                for (const auto& f : c.flight) {
++                    const uint8_t* b = srcp->blob_stable(f.layer, f.expert);
++                    const size_t nb = (size_t) lay.blob_bytes(f.layer);
++                    if (b == nullptr || nb > xc.slot_capacity((int32_t) f.slot) ||
++                        cudaMemcpyAsync(xc.device_slot((int32_t) f.slot), b, nb, cudaMemcpyHostToDevice, c.st) != cudaSuccess) {
++                        e = "tensor parallel: queueing an expert copy failed";
++                        return false;
++                    }
++                }
++                if (!c.flight.empty() && cudaEventRecord(c.ev, c.st) != cudaSuccess) { e = "tensor parallel: an expert copy's event failed"; return false; }
++            }
++            return !changed || tpc_upload(e);
++        };
++        if (tp_on) {
++            const char* v = std::getenv("STRATA_TP_COPIES");
++            const int64_t cap = v != nullptr && v[0] != '\0' ? std::max(0LL, std::atoll(v)) : INT32_MAX;
++            GpuStage& st0 = *stages[0];
++            tpc.table.assign((size_t) (g.n_layers * g.n_expert), -1);
++            tpc.on = cap > 0;
++            for (int r = 0; r < 2; ++r) {
++                const int64_t la = r == 0 ? 0 : split_at[0], lb = r == 0 ? split_at[0] : g.n_layers;
++                int64_t lo = 0;   // past the card's own experts
++                for (int64_t i = la * g.n_expert; i < lb * g.n_expert; ++i) lo = std::max<int64_t>(lo, host_res[(size_t) i] + 1);
++                const int64_t hi = std::min<int64_t>((r == 0 ? xcache : st0.cache).slots(), lo + cap);
++                size_t cap_b = SIZE_MAX;
++                for (int64_t sl = lo; sl < hi; ++sl) cap_b = std::min(cap_b, (r == 0 ? xcache : st0.cache).slot_capacity((int32_t) sl));
++                std::vector<std::pair<int32_t, int32_t>> fit;   // hottest first, the ones a spare slot can hold
++                for (const auto& pr : r == 0 ? st0.profile : profile)
++                    if ((size_t) strata::kernels::cpu::expert_layout().blob_bytes(pr.first) <= cap_b) fit.push_back(pr);
++                tpc.c[r].pool = std::make_unique<strata::program::ReplicaPool>((int) g.n_layers, (int) g.n_expert, lo, hi, fit);
++                const strata::core::OnDevice on(tp_dev[r]);
++                if (tpc.on && (cudaStreamCreateWithFlags(&tpc.c[r].st, cudaStreamNonBlocking) != cudaSuccess ||
++                               cudaEventCreateWithFlags(&tpc.c[r].ev, cudaEventDisableTiming) != cudaSuccess)) {
++                    std::fprintf(stderr, "strata serve: STRATA_TP_DECODE: the copies' stream failed\n");
++                    return 1;
++                }
++                std::fprintf(stderr, "strata serve: STRATA_TP_DECODE: CUDA%d: room for %lld copies of CUDA%d's %zu experts (slots %lld-%lld, the prompt "
++                                     "path's loan room)\n", tp_dev[r], (long long) (tpc.on ? tpc.c[r].pool->size() : 0), tp_dev[1 - r],
++                             (r == 0 ? st0.profile : profile).size(), (long long) lo, (long long) hi);
++            }
++            tpv[0]->set_pre_launch([&](cudaStream_t, std::string& e) { return tpc_tick(e); });
++        }
++        // the conversation's state between the stages' sessions and the pair's (cells [0, cells))
++        int64_t tp_moved_cells = 0;   // the cells the last move to the pair carried: the stages' host K/V still holds them
++        // The tokens whose K/V the pair's host copies hold (since its last reply).  A next request that starts with the same
++        // tokens needs only the pages after them; pictures and control vectors are not in the tokens, so those move in full.
++        // STRATA_TP_MOVE_FULL=1: every page, every time.
++        std::vector<int32_t> tp_same;
++        static const bool tp_move_full = [] { const char* v = std::getenv("STRATA_TP_MOVE_FULL"); return v != nullptr && v[0] == '1'; }();
++        auto tp_move = [&](bool to_tp, int64_t cells, std::string& e, int64_t same = 0) -> bool {
++            const auto t0 = std::chrono::steady_clock::now();
++            strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
++            strata::core::SessionState* tst[2] = {&tp_ss[0], &tp_ss[1]};
++            const int64_t slb[2] = {0, split_at[0]};
++            for (int r = 0; r < 2; ++r) {
++                const strata::core::OnDevice on(tp_dev[r]);
++                if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: a device sync before the state move failed"; return false; }
++            }
++            if (!strata::core::tp_state_move(g, tp_g, sst, tp_dev, 2, slb, tst, tp_dev, std::min<int64_t>(cells, o.max_context), to_tp, e,
++                                             std::max<int64_t>(0, (to_tp ? same : tp_moved_cells) - 1) / strata::kernels::qsa_real_shapes().page_size)) return false;
++            tp_moved_cells = to_tp ? cells : 0;
++            static const bool say = std::getenv("STRATA_TP_TIMING") != nullptr;
++            if (say) std::fprintf(stderr, "strata tp: state %s in %.1f ms (%lld cells)\n", to_tp ? "to the pair" : "back to the stages",
++                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (long long) cells);
++            return true;
++        };
+         if (peer.valid()) {
+             peer.set_target_flag(ver.h_flag());
+             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+@@ -23211,6 +23500,7 @@ int main(int argc, char** argv) {
+         // (Idle) and its job is idle, then every card drains.  E729: with only a quiesce, a round's copies still landed in
+         // the slots a grow had just refilled (non-finite logits in the next window, ~3% of grows; 0 of 150 with the tier off).
+         auto adapt_stop = [&](std::string& e) -> bool {
++            if (!tpc_drop(0, 0, e) || !tpc_drop(1, 0, e)) return false;   // [claude] STRATA_TP_DECODE: a cache is about to move
+             adapt_quiesce();
+             for (int k = 0; k < 10000 && astate != AState::Idle; ++k)
+                 if (!adapt_tick(true)) { e = "VRAM: an adaptive round failed while the cache was settling"; return false; }
+@@ -23827,7 +24117,8 @@ int main(int argc, char** argv) {
+                 for (size_t i = 0; i < stages.size(); ++i)
+                     kv_stream_collect_session(stages[i]->dev, &stages[i]->ss);
+                 // STRATA_SLOT_LAZY: an idle slot's session is expert-cache memory, so its counters would be weight bytes
+-                for (size_t k = 0; !slot_lazy && k < bslot_ss.size(); ++k) {
++                // STRATA_TP_DECODE: the same while the pair's sessions are laid over the slots'
++                for (size_t k = 0; !slot_lazy && !(tp_on && tp_room_shared && tp_room_tp) && k < bslot_ss.size(); ++k) {
+                     const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+                     for (const auto& u : bslot_ss[k]) kv_stream_collect_session(dev, u.get());
+                 }
+@@ -23836,7 +24127,7 @@ int main(int argc, char** argv) {
+             return kv_stream_tracker.totals();
+         };
+         auto sample_slot_kv_stream = [&](int slot, bool mark_reset_after) {
+-            if (o.batch <= 1 || g.n_qsa_layers() <= 0 || slot < 0 || bslot_ss.empty() || slot_lazy) return;   // as in sample_batch_kv_stream
++            if (o.batch <= 1 || g.n_qsa_layers() <= 0 || slot < 0 || bslot_ss.empty() || slot_lazy || (tp_on && tp_room_shared && tp_room_tp)) return;   // as in sample_batch_kv_stream
+             kv_stream_tracker.begin_pass();
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                 if ((size_t) slot >= bslot_ss[k].size()) continue;
+@@ -24128,6 +24419,17 @@ int main(int argc, char** argv) {
+         auto slot_room_ok = [&]() { return !slot_fit_on || !slot_borrowed || slot_cells_held() + 512 <= slot_cells; };
+         auto slot_borrow = [&](std::string& e, int64_t need) -> bool {
+             refill_async_poll(true);   // [claude] E751: no copy may still land in a slot the region takes
++            if (tp_on && tp_room_shared && tp_room_tp) {   // STRATA_TP_DECODE: the pair's sessions were laid over the slots'
++                for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
++                    for (auto& u : bslot_ss[k]) {
++                        strata::core::session_zero(*u, g, nullptr, nullptr);
++                        strata::core::session_reset_tables(*u, g);
++                    }
++                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: resetting the slot sessions failed"; return false; }
++                }
++                tp_room_tp = false;
++            }
+             if (!slot_lazy) return true;
+             if (slot_borrowed) return slot_grow(need, e);   // [claude] E1263
+             const auto t0 = Clock::now();
+@@ -31828,6 +32130,8 @@ int main(int argc, char** argv) {
+                 }
+                 for (const PfPart& p : pf_parts)
+                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
++                for (const PfPart& p : pf_parts)   // [claude] STRATA_TP_DECODE: the copies in the lent slots go first
++                    if (p.first_now >= 0 && !tpc_drop(p.dev < 0 ? 0 : 1, p.first_now, e)) return false;
+                 if (any) res_upload();
+                 if (itl_lent_capped) {
+                     int64_t n_lent = 0;
+@@ -34429,7 +34733,14 @@ int main(int argc, char** argv) {
+             // and a window row computes what it would in any other window, so every emitted token is the serial loop's
+             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
+             bool pl_ran = false;
+-            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
++            // (admit_slot: the first token of a request that goes on in a slot; lent_slot: a slot's checkpoint is mounted)
++            const char* tp_not = !tp_on || cancelled || produced_n >= cap_now() ? ""
++                               : admit_slot >= 0 ? "" : batch_on() ? "a slot is running"
++                               : req_loop_on || use_df2 ? "another drafter or adapter"
++                               : !std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }) ? "an expert is not in VRAM" : nullptr;
++            const bool tp_now = tp_not == nullptr;
++            if (tp_not != nullptr && tp_not[0] != '\0') std::fprintf(stderr, "strata tp: this request decodes on the layer split: %s\n", tp_not);
++            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok && !tp_now;
+             const char* pl_serial = !pl_want ? nullptr
+                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
+                                   : mtp.coupled() ? "coupled draft sampling"
+@@ -36117,6 +36428,48 @@ int main(int argc, char** argv) {
+                     dm.set_chain_rule(mtp.chain_rule_);
+                 }
+             }
++            strata::core::Verifier& ver_layers = ver;
++            if (tp_now) {
++                if (tp_room_shared && !tp_room_tp) {   // the idle slots' conversations are parked, then the pair takes their room
++                    for (int b = 0; b < (int) bs.size(); ++b) {
++                        park_slot(b);
++                        BSlot& sl = bs[(size_t) b];
++                        sl.cached = false;
++                        sl.partial = false;
++                        sl.partial_plan = ConvCheckpoint::PromptPlan{};
++                        sl.partial_dp_step = 0;
++                        sl.partial_dp_small = false;
++                        if (ckpt_pool.on())
++                            for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
++                        sl.checks.clear();
++                    }
++                    lent_slot = -1;   // (the main session has what was mounted from it)
++                    for (int r = 0; r < 2; ++r) {
++                        const strata::core::OnDevice on(tp_dev[r]);
++                        strata::core::session_zero(tp_ss[r], tp_g[r], nullptr, nullptr);
++                        strata::core::session_reset_tables(tp_ss[r], tp_g[r]);
++                        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR tensor parallel: resetting the pair's sessions failed\n"); return 1; }
++                    }
++                    tp_room_tp = true;
++                    tp_same.clear();
++                }
++                int64_t same = 0;
++                if (!tp_move_full && req_imgs.empty() && !strata::kernels::cvec().loaded())
++                    same = std::min<int64_t>(p, std::mismatch(consumed.begin(), consumed.end(), tp_same.begin(), tp_same.end()).first - consumed.begin());
++                tp_same.clear();
++                if (!tp_move(true, p + 1, err, same) || !tpv[0]->set_logit_bias(req_bias, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
++                if (tpc.on)
++                    for (int r = 0; r < 2; ++r) {   // no loan is out now; a cache that is smaller than it was keeps the copies below its end
++                        tpc.c[r].pool->reclaim();
++                        (void) tpc.c[r].pool->lend((r == 0 ? xcache : stages[0]->cache).slots(), INT32_MAX);
++                    }
++                if (req_imgs.empty()) tp_same.assign(consumed.begin(), consumed.begin() + (std::ptrdiff_t) std::min<int64_t>(p, (int64_t) consumed.size()));
++                tpv[0]->set_sampling(req_sp);
++                tpv[0]->set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
++                if (use_mtp) mtp.set_source_R(tpv[0]->final_R_all());
++            }
++            {
++            strata::core::Verifier& ver = tp_now ? *tpv[0] : ver_layers;   // (the loop below: this request's verifier)
+             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                 int T = 1;
+                 policy.set_context(p);
+@@ -37337,6 +37690,17 @@ int main(int argc, char** argv) {
+                 x = outv[(size_t) a];
+                 p += a + 1;
+             }
++            if (tp_now) {
++                if (!ver.wait_commit(err) || !tp_move(false, p + 1, err)) { exit_if_gpu_fatal(err); std::printf("ERR %s\n", err.c_str()); return 1; }
++                if (!cancelled && req_imgs.empty())
++                    tp_same.assign(consumed.begin(), consumed.begin() + (std::ptrdiff_t) std::min<int64_t>(p, (int64_t) consumed.size()));
++                if (use_mtp) mtp.set_source_R(ver_layers.final_R_all());
++                if (tpc.on && dec_timing)
++                    std::fprintf(stderr, "strata tp: copies usable at the reply's end: %lld + %lld of %lld + %lld (%lld filled so far)\n",
++                                 (long long) tpc.c[0].pool->valid(), (long long) tpc.c[1].pool->valid(), (long long) tpc.c[0].pool->size(),
++                                 (long long) tpc.c[1].pool->size(), (long long) tpc.filled);
++            }
++            }
+             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
+             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
+             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
+@@ -37526,7 +37890,7 @@ int main(int argc, char** argv) {
+                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
+                                  (long long) aov_flips, ver.ms_gate);
+                 for (int st = 0; st < n_stages; ++st) {   // every stage's GPU profile, not only the first card's
+-                    const std::string pr = stage_ver(st).profile_report();
++                    const std::string pr = tp_now && st < 2 ? tpv[st]->profile_report() : stage_ver(st).profile_report();
+                     if (pr.empty()) continue;
+                     if (st == 0) std::fprintf(stderr, "strata decode GPU stages (ms/window):%s\n", pr.c_str());   // text as before
+                     else std::fprintf(stderr, "strata decode GPU stages, stage %d (ms/window):%s\n", st, pr.c_str());
+diff --git a/engine/tests/core/tp_assign_test.cpp b/engine/tests/core/tp_assign_test.cpp
+new file mode 100644
+index 000000000..1b845a4af
+--- /dev/null
++++ b/engine/tests/core/tp_assign_test.cpp
+@@ -0,0 +1,66 @@
++// tests/core/tp_assign_test.cpp - tp_assign: every routed expert on exactly one card that has it; optional: a routing
++// trace (generate --dump-routing) gives the slower card's share.  usage: tp_assign_test [route.bin copies0 copies1 split]
++#include "strata/kernels/tp_assign.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iterator>
++#include <random>
++#include <vector>
++
++using strata::kernels::tp_assign;
++
++int main(int argc, char** argv) {
++    int fail = 0;
++    std::mt19937 r(3);
++    for (int it = 0; it < 200000; ++it) {
++        const int n = 1 + (int) (r() % 64), E = 1 + (int) (r() % 40);
++        std::vector<int32_t> ids((size_t) n), copy((size_t) E);
++        for (auto& c : copy) c = r() % 3 ? -1 : 5;
++        for (auto& i : ids) i = (int32_t) (r() % (unsigned) E);
++        std::vector<uint8_t> h((size_t) n, 9), h2((size_t) n, 7);
++        tp_assign(ids.data(), n, copy.data(), 2, 1, h.data());
++        tp_assign(ids.data(), n, copy.data(), 2, 1, h2.data());
++        if (h != h2) ++fail;
++        for (int i = 0; i < n; ++i) {
++            if (h[(size_t) i] > 1 || (h[(size_t) i] == 1 && copy[(size_t) ids[(size_t) i]] < 0)) ++fail;
++            for (int j = 0; j < i; ++j) if (ids[(size_t) i] == ids[(size_t) j] && h[(size_t) i] != h[(size_t) j]) ++fail;
++        }
++    }
++    std::printf("tp_assign_test: %s\n", fail ? "FAIL" : "ok");
++    if (argc < 5) return fail != 0;
++    std::ifstream f(argv[1], std::ios::binary);
++    std::vector<char> raw((std::istreambuf_iterator<char>(f)), {});
++    const int32_t* d = (const int32_t*) raw.data();
++    const size_t N = raw.size() / 72;   // layer, k = 8, 8 ids, 8 weights
++    const int split = std::atoi(argv[4]);
++    std::vector<int64_t> cnt(40 * 256, 0);
++    for (size_t i = 0; i < N / 2; ++i) for (int j = 0; j < 8; ++j) ++cnt[(size_t) (d[i * 18] * 256 + d[i * 18 + 2 + (size_t) j])];
++    std::vector<int32_t> copy(40 * 256, -1);
++    for (int c = 0; c < 2; ++c) {   // card c holds copies of the OTHER card's layers
++        std::vector<int> p;
++        for (int i = 0; i < 40 * 256; ++i) if ((i / 256 < split) == (c == 1)) p.push_back(i);
++        std::stable_sort(p.begin(), p.end(), [&](int a, int b) { return cnt[(size_t) a] > cnt[(size_t) b]; });
++        for (int i = 0; i < std::atoi(argv[2 + c]) && i < (int) p.size(); ++i) copy[(size_t) p[(size_t) i]] = i;
++    }
++    for (int fixed = 0; fixed <= 2; ++fixed) {
++        int64_t tot = 0, slow = 0;
++        for (size_t a = N / 2; a < N;) {
++            size_t b = a;
++            std::vector<int32_t> ids;
++            for (; b < N && d[b * 18] == d[a * 18]; ++b) ids.insert(ids.end(), d + b * 18 + 2, d + b * 18 + 10);
++            if (b - a <= 5) {
++                std::vector<uint8_t> h(ids.size());
++                tp_assign(ids.data(), (int) ids.size(), copy.data() + d[a * 18] * 256, fixed, 1, h.data());
++                int64_t w[2] = {0, 0};
++                for (size_t i = 0; i < ids.size(); ++i) w[h[i]] += 1 + (std::find(ids.begin(), ids.begin() + (long) i, ids[i]) == ids.begin() + (long) i ? fixed : 0);
++                tot += w[0] + w[1]; slow += std::max(w[0], w[1]);
++            }
++            a = b;
++        }
++        std::printf("  cost %d + rows: slower card %.3f of the expert work\n", fixed, (double) slow / (double) tot);
++    }
++    return fail != 0;
++}
+diff --git a/engine/tests/core/tp_geometry_test.cpp b/engine/tests/core/tp_geometry_test.cpp
+new file mode 100644
+index 000000000..7d6bbcb1b
+--- /dev/null
++++ b/engine/tests/core/tp_geometry_test.cpp
+@@ -0,0 +1,20 @@
++// tests/core/tp_geometry_test.cpp - the two cards' half geometries add up to the model's (no GPU).
++#include "strata/core/tp.hpp"
++
++#include <cstdio>
++
++int main() {
++    using namespace strata::core;
++    const ModelGeometry g = kCompiledGeometry;   // (ModelGeometry{} is the Flash-Next shape in every build)
++    ModelGeometry h[2];
++    std::string err;
++    for (int r = 0; r < 2; ++r)
++        if (!tp_geometry(g, r, 2, h[r], err)) { std::fprintf(stderr, "FAIL: rank %d: %s\n", r, err.c_str()); return 1; }
++    const bool ok = h[0].ssm_k_heads + h[1].ssm_k_heads == g.ssm_k_heads && h[0].ssm_v_heads + h[1].ssm_v_heads == g.ssm_v_heads &&
++                    h[0].n_head + h[1].n_head == g.n_head && h[0].n_head_kv + h[1].n_head_kv == g.n_head_kv &&
++                    h[0].ssm_conv_channels + h[1].ssm_conv_channels == g.ssm_conv_channels && h[0].n_layers == g.n_layers &&
++                    h[0].n_embd == g.n_embd && h[0].n_head / h[0].n_head_kv == g.n_head / g.n_head_kv;
++    std::printf("tp_geometry_test: %s (k %lld v %lld heads %lld kv %lld a card)\n", ok ? "ok" : "FAIL", (long long) h[0].ssm_k_heads,
++                (long long) h[0].ssm_v_heads, (long long) h[0].n_head, (long long) h[0].n_head_kv);
++    return ok ? 0 : 1;
++}
+diff --git a/engine/tests/program/replica_pool_test.cpp b/engine/tests/program/replica_pool_test.cpp
+new file mode 100644
+index 000000000..0a1c26bd8
+--- /dev/null
++++ b/engine/tests/program/replica_pool_test.cpp
+@@ -0,0 +1,62 @@
++// tests/program/replica_pool_test.cpp - the hot experts' second copies: loans, refills, late copies (no GPU).
++#include "strata/program/replica_pool.hpp"
++#include "strata/program/vram_ledger.hpp"
++
++#include <cstdio>
++#include <random>
++#include <vector>
++
++using strata::program::ReplicaPool;
++static int g_fail = 0;
++static void check(bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; } }
++
++int main() {
++    std::vector<std::pair<int32_t, int32_t>> ranked;
++    for (int e = 0; e < 8; ++e) for (int l = 2; l < 4; ++l) ranked.push_back({l, e});
++    {   // the hottest copy is in the lowest slot; nothing is usable before it is published
++        ReplicaPool p(4, 8, 100, 110, ranked);
++        check(p.size() == 10 && p.valid() == 0, "size / empty");
++        auto f = p.missing(3);
++        check(f.size() == 3 && f[0].slot == 100 && f[0].layer == 2 && f[0].expert == 0, "hottest first");
++        for (auto& x : p.missing(100)) check(p.publish(x), "publish");
++        check(p.valid() == 10 && p.table()[2 * 8 + 0] == 100 && p.table()[0] == -1, "table");
++        // a tail loan drops the coldest copies only
++        check(p.lend(106, 120) == 4 && p.valid() == 6 && p.table()[2 * 8 + 0] == 100, "tail loan");
++        check(p.missing(100).empty(), "a lent slot is not refilled");
++        p.give_back(106, 120);
++        auto g = p.missing(100);
++        check(g.size() == 4 && g[0].slot == 106, "refill after the loan");
++        // a loan while the copy runs: the late copy is refused, also after the slot came back
++        check(p.lend(106, 107) == 0, "nothing valid to drop");
++        check(!p.publish(g[0]), "late copy, slot lent");
++        p.give_back(106, 107);
++        check(!p.publish(g[0]), "late copy, slot lent and back");
++        check(p.publish(g[1]) && p.publish(p.missing(1)[0]), "the others and a fresh fill");
++        // overlapping loans: usable only after both are back
++        p.lend(100, 105); p.lend(103, 110); p.give_back(100, 105);
++        check(p.missing(100).size() == 3, "overlap");
++        check(p.lend(0, 100) == 0 && p.lend(110, 200) == 0, "outside the pool");
++    }
++    {   // against the ledger: random prompt loans; a usable copy is never inside an active loan
++        using namespace strata::program::vram_ledger;
++        std::mt19937 r(7);
++        Card c(64, {}, 1);
++        ReplicaPool p(4, 8, 50, 64, ranked);
++        std::vector<int> out;
++        for (int i = 0; i < 20000; ++i) {
++            if (r() % 2 && out.size() < 3) {
++                const int id = c.lend_tail("prompt", 1 + r() % 20, 4);
++                if (id >= 0) { const Lease& l = c.leases()[(size_t) id]; p.lend(l.lo, l.hi); out.push_back(id); }
++            } else if (!out.empty()) {
++                const size_t k = r() % out.size();
++                const Lease l = c.leases()[(size_t) out[k]];
++                c.release(l.id); p.give_back(l.lo, l.hi); out.erase(out.begin() + (long) k);
++            }
++            for (auto& f : p.missing(r() % 4)) p.publish(f);
++            for (int32_t s : p.table())
++                for (int id : out) { const Lease& l = c.leases()[(size_t) id]; if (s >= l.lo && s < l.hi) { check(false, "copy inside a loan"); i = 20000; } }
++        }
++    }
++    if (g_fail == 0) std::printf("replica_pool_test: ok\n");
++    return g_fail != 0;
++}
