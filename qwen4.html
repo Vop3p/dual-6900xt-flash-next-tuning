@@ -60,7 +60,7 @@ nav a:hover{color:var(--ink)}
 .tip b{display:block;font-size:12.5px}
 .tip span{display:flex;align-items:center;gap:6px;font-family:var(--f-data);font-size:12px}
 .now-sub{margin-top:-4px;color:var(--muted);font-size:14px}
-.now2{display:grid;grid-template-columns:3fr 1.25fr;gap:12px}
+.now2{display:grid;grid-template-columns:1.2fr 1fr;gap:12px}
 .now2 .grp{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:12px 16px 14px;display:grid;gap:6px;min-width:0}
 .now2 .lbl{font-size:13px;color:var(--muted);font-weight:500}
 .now2 .row{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:12px}
@@ -99,7 +99,7 @@ code{font-family:var(--f-data);font-size:.92em}
 <body>
 <div class="layout">
 <aside>
-  <div class="eyebrow">AiBox · 2× RX 6900 XT · Qwen4-35B-A3B Q4_K_S / UD-Q4_K_XL · 12-03 → 12-19</div>
+  <div class="eyebrow">AiBox · 2× RX 6900 XT · Qwen4-35B-A3B Q4_K_S / UD-Q4_K_XL · 12-03 → 12-23</div>
   <h1><span class="zh">Qwen4-35B-A3B 调优时间线</span><span class="en">Qwen4-35B-A3B tuning timeline</span></h1>
   <div class="pages"><a href="./">Flash-Next</a><a href="qwen4.html" aria-current="page">Qwen4-35B-A3B</a></div>
   <p class="lede"><span class="zh">Qwen4-35B-A3B 12-03 开源后，在同一台机器上先用 llama.cpp 跑起来，次日换到 Strata，再一步步叠加改动。每一步写了当时为什么这么做和实测效果；虚线框是试过但没采用的方向。速度一律指两张卡、parallel 1。之前的 Flash-Next 在另一个页面（上面的切换）。</span><span class="en">Qwen4-35B-A3B was released on 12-03; on the same machine it ran on llama.cpp first, moved to Strata the next day, then gained one change at a time. Each step says why it was tried and what it measured; dashed cards are directions tried and not adopted. Speeds are two cards, parallel 1. The earlier Flash-Next work is on the other page (switch above).</span></p>
@@ -116,14 +116,14 @@ code{font-family:var(--f-data);font-size:.92em}
 <main>
 <section id="now-q4">
   <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Qwen4-35B-A3B Q4_K_S</h2>
-  <p class="now-sub"><span class="zh">Strata 0.2.17 生产树 + 补丁 0009（上游 PR #7774 的 Qwen4 支持移植）+ 0010（SSD 会话层、Q8_0 PLE 表压缩上传、交替读 K/V 修复）+ 0011（K 量化 / i 量化专家走 int8、整数刻度折叠、草稿层宽组、交替读加深暂存环、草稿层 prompt K/V 两张卡各自批量算）+ 0012（读 prompt 注意力用 #10118 排布、误差 FP32 级）+ 0013（主卡空槽免回填、hyper-connection 读融合、稠密 int8 split-K）+ 0014（双卡读对齐头走验证窗、按块借用、恢复点检查点、空闲预停放）· GSQ-RCO Q4_K_S，层切分 23/17，1M 上下文 · 12-19 实测（E1216）</span><span class="en">Strata 0.2.17 production tree + patch 0009 (port of upstream PR #7774's Qwen4 support) + 0010 (SSD conversation tier, compact upload of the Q8_0 PLE table, data-parallel K/V fix) + 0011 (K-quant / i-quant experts on int8, integer scale folding, wide draft-layer groups, a deeper staging ring for the data-parallel read, draft-layer prompt K/V batched on both cards) + 0012 (prompt attention on #10118's layout at FP32-level error) + 0013 (spare slots on the main card so short reads skip the refill, fused hyper-connection read, dense int8 split-K) + 0014 (data-parallel alignment head through the verify windows, per-chunk loan, checkpoint at restore, idle park) · GSQ-RCO Q4_K_S, layer split 23/17, 1M context · measured 12-19 (E1216)</span></p>
+  <p class="now-sub"><span class="zh">12-22 起：Strata 0.2.38 + 补丁 0018 · GSQ-RCO Q4_K_S，层切分 23/17，1M 上下文 · 12-23 实测（E1299）</span><span class="en">Since 12-22: Strata 0.2.38 + patch 0018 · GSQ-RCO Q4_K_S, layer split 23/17, 1M context · measured 12-23 (E1299)</span></p>
   <div class="now2">
     <div class="grp"><span class="lbl"><span class="zh">读 prompt tok/s</span><span class="en">prompt tok/s</span></span>
-      <div class="row"><div><b>3,634</b><small>4K</small></div><div><b>5,907</b><small>16K</small></div><div><b>6,135</b><small>32K</small></div><div><b>6,280</b><small>128K</small></div></div></div>
+      <div class="row"><div><b>3,850</b><small>4K</small></div><div><b>6,173</b><small>16K</small></div><div><b>6,290</b><small>32K</small></div><div><b>6,265</b><small>128K</small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">解码 tok/s</span><span class="en">decode tok/s</span></span>
-      <div class="row"><div><b>168</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>162</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div><div><b>152</b><small><span class="zh">32K 之后</span><span class="en">after 32K</span></small></div><div><b>145</b><small><span class="zh">128K 之后</span><span class="en">after 128K</span></small></div></div></div>
+      <div class="row"><div><b>174</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>165</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div><div><b>161</b><small><span class="zh">32K 之后</span><span class="en">after 32K</span></small></div><div><b>150</b><small><span class="zh">128K 之后</span><span class="en">after 128K</span></small></div></div></div>
   </div>
-  <p class="foot now-src"><span class="zh">和 Flash-Next 页面"现在"卡片同一个口径（benchmark.py：合成 prompt、每条生成 256 token、parallel 1），12-19 实测（E1216）：两次冷启动 × 每档两次，取中位数；0 停转。范围：读 3,623–3,647 / 5,867–5,956 / 6,130–6,149 / 6,272–6,297，解码 158–179 / 151–173 / 152 / 144–145；草稿接受率 74%。12-18 夜同口径（E1187）是读 3,607 / 5,268 / 5,810 / 6,104，16K 涨 12% 来自双卡读的对齐头和按块借用；12-17（E1130）是 2,582 / 4,358 / 4,881 / 5,272。重启后同一 prompt 从 SSD 读回：32K 首 token 0.8 s（冷读 5.5 s）。128K 每次启动里第二遍都比第一遍慢约 2%，原因没查。同一版读纯文档（E1124）32K 4,972、128K 5,319，文本不同所以略高。同口径 12-04 的数（UD-IQ4_XS）是读 2,398 / 4,222 / 4,772、解码 149 / 136 / 128；中间换过量化、草稿头和二进制，差值不能归到某一项。准确度：对 UD-Q4_K_XL 同档，不是更准（4,051 个位置平均 NLL 4.285 对 4.235–4.267，噪声地板 0.06）；16K 检索 30 题 0 错；12 题门 8–9/12，没过的是值对但包在代码块里。</span><span class="en">The same protocol as the Flash-Next card above (benchmark.py: synthetic prompts, 256 tokens generated per request, parallel 1), measured 12-19 (E1216): two cold starts × two runs each, medians; 0 stalls. Ranges: prompt 3,623–3,647 / 5,867–5,956 / 6,130–6,149 / 6,272–6,297, decode 158–179 / 151–173 / 152 / 144–145; drafts accepted 74%. The same protocol on 12-18 night (E1187): 3,607 / 5,268 / 5,810 / 6,104, the 12% at 16K coming from the data-parallel read's alignment head and per-chunk loan; on 12-17 (E1130): 2,582 / 4,358 / 4,881 / 5,272. The same prompt read back from the SSD after a restart: first token at 32K in 0.8 s (5.5 s cold). At 128K the second run of each start was about 2% slower than the first; not investigated. Plain document reads on the same build (E1124): 4,972 at 32K, 5,319 at 128K, slightly higher because the text differs. The same protocol on 12-04 (UD-IQ4_XS): prompt 2,398 / 4,222 / 4,772, decode 149 / 136 / 128; the quant, the draft head and the binary changed in between, so the difference cannot be assigned to one of them. Accuracy: the same tier as UD-Q4_K_XL, not better (mean NLL 4.285 against 4.235–4.267 on 4,051 positions, noise floor 0.06); 16K retrieval 0 wrong of 30; sanity set 8–9 of 12, the misses being right values inside a code fence.</span></p>
+  <p class="foot now-src"><span class="zh">和 Flash-Next 页面"现在"卡片同一个口径（benchmark.py：合成 prompt、每条生成 256 token、parallel 1），12-23 实测（E1299）：两次冷启动 × 每档两次，取中位数；0 停转。范围：读 3,734–3,960 / 6,136–6,234 / 6,274–6,301 / 6,254–6,268，解码 169–178 / 162–167 / 159–163 / 145–155。12-19 同口径（E1216，0.2.17 + 补丁）是读 3,634 / 5,907 / 6,135 / 6,280、解码 168 / 162 / 152 / 145。12-18 夜同口径（E1187）是读 3,607 / 5,268 / 5,810 / 6,104，之后 16K 涨 12% 来自双卡读的对齐头和按块借用；12-17（E1130）是 2,582 / 4,358 / 4,881 / 5,272。重启后同一 prompt 从 SSD 读回：32K 首 token 0.8 s（冷读 5.5 s）。12-17 版读纯文档（E1124）32K 4,972、128K 5,319，文本不同所以略高。同口径 12-04 的数（UD-IQ4_XS）是读 2,398 / 4,222 / 4,772、解码 149 / 136 / 128；中间换过量化、草稿头和二进制，差值不能归到某一项。准确度：对 UD-Q4_K_XL 同档，不是更准（4,051 个位置平均 NLL 4.285 对 4.235–4.267，噪声地板 0.06）；16K 检索 30 题 0 错；12 题门 8–9/12，没过的是值对但包在代码块里。</span><span class="en">The same protocol as the Flash-Next card above (benchmark.py: synthetic prompts, 256 tokens generated per request, parallel 1), measured 12-23 (E1299): two cold starts × two runs each, medians; 0 stalls. Ranges: prompt 3,734–3,960 / 6,136–6,234 / 6,274–6,301 / 6,254–6,268, decode 169–178 / 162–167 / 159–163 / 145–155. The same protocol on 12-19 (E1216, 0.2.17 + patches): prompt 3,634 / 5,907 / 6,135 / 6,280, decode 168 / 162 / 152 / 145. The same protocol on 12-18 night (E1187): 3,607 / 5,268 / 5,810 / 6,104, the later 12% at 16K coming from the data-parallel read's alignment head and per-chunk loan; on 12-17 (E1130): 2,582 / 4,358 / 4,881 / 5,272. The same prompt read back from the SSD after a restart: first token at 32K in 0.8 s (5.5 s cold). Plain document reads on the 12-17 build (E1124): 4,972 at 32K, 5,319 at 128K, slightly higher because the text differs. The same protocol on 12-04 (UD-IQ4_XS): prompt 2,398 / 4,222 / 4,772, decode 149 / 136 / 128; the quant, the draft head and the binary changed in between, so the difference cannot be assigned to one of them. Accuracy: the same tier as UD-Q4_K_XL, not better (mean NLL 4.285 against 4.235–4.267 on 4,051 positions, noise floor 0.06); 16K retrieval 0 wrong of 30; sanity set 8–9 of 12, the misses being right values inside a code fence.</span></p>
   <p class="foot"><span class="zh"><b>单卡（12-20，E1251）：</b>同一构建只用一张 6900 XT，读 4K / 16K / 32K / 64K 2,817 / 3,254 / 3,311 / 3,353 tok/s，解码 121~128；显存放下 63% 的专家，解码命中 95.5~98%。每档一次，详见 <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning/blob/main/docs/qwen4-35b.zh-CN.md">文档</a>。</span><span class="en"><b>One card (12-20, E1251):</b> the same build on a single 6900 XT reads 2,817 / 3,254 / 3,311 / 3,353 tok/s at 4K / 16K / 32K / 64K and decodes at 121–128; 63% of the experts fit in VRAM, decode hit rate 95.5–98%. One run per length; details in the <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning/blob/main/docs/qwen4-35b.md">notes</a>.</span></p>
 </section>
 
@@ -136,7 +136,7 @@ code{font-family:var(--f-data);font-size:.92em}
     <span><i class="dot" style="background:var(--l-decode)"></i><span class="zh">解码（下图）</span><span class="en">decode (lower panel)</span></span>
   </div>
   <div class="panel"><div class="chart" id="q4speed"></div><p class="swipe"><span class="zh">← 图可以左右滑动 →</span><span class="en">← the chart scrolls sideways →</span></p>
-  <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。各点来自不同实验，条件不完全相同：llama.cpp 是 12-04 同一批请求的对照（E1009，MTP 深度 2）；前四个 Strata 点是 12-04 逐级加开关的实验臂（E1001 / E1002 / E1004，UD-IQ4_XS，没测 128K）；"Q4_K down int8"是 12-04 上线的槽（E1009）；"交替读修复"是 12-16 中午的生产（UD-Q4_K_XL，E1110 的对照值，约数）；"Q4_K_S 全 int8"是 E1110；最后一点是 E1130（benchmark.py，和 12-04 那几点同口径；同一版读纯文档是 4,972 / 5,319，所以 32K 这条线最后一段的涨幅比实际 A/B 的 +8% 小）。解码取 4K 之后的值；12-04 到 12-17 之间没有按同一口径测过，虚线和空点表示没测，不表示不变。</span><span class="en">Hover a step for all of its numbers. The points come from different experiments under different conditions: llama.cpp is the 12-04 comparison on the same requests (E1009, MTP depth 2); the first four Strata points are the 12-04 arms that add switches one group at a time (E1001 / E1002 / E1004, UD-IQ4_XS, 128K not measured); "Q4_K down int8" is the slot that went live on 12-04 (E1009); "DP read fix" is production at noon on 12-16 (UD-Q4_K_XL, the reference values of E1110, approximate); "Q4_K_S all int8" is E1110; the last point is E1130 (benchmark.py, the protocol of the 12-04 points; plain document reads on the same build give 4,972 / 5,319, so the last segment of the 32K line shows less than the +8% of the actual A/B). Decode is the value after 4K; it was not measured in this protocol between 12-04 and 12-17, and a dashed line or a gap means not measured, not unchanged.</span></p></div>
+  <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。各点来自不同实验，条件不完全相同：llama.cpp 是 12-04 同一批请求的对照（E1009，MTP 深度 2）；前四个 Strata 点是 12-04 逐级加开关的实验臂（E1001 / E1002 / E1004，UD-IQ4_XS，没测 128K）；"Q4_K down int8"是 12-04 上线的槽（E1009）；"交替读修复"是 12-16 中午的生产（UD-Q4_K_XL，E1110 的对照值，约数）；"Q4_K_S 全 int8"是 E1110；12-17 那点是 E1130（benchmark.py，和 12-04 那几点同口径；同一版读纯文档是 4,972 / 5,319，所以 32K 这条线到 12-17 那一段的涨幅比实际 A/B 的 +8% 小）；12-18、12-19、12-22 三点是 E1187、E1216、E1299，同一口径。解码取 4K 之后的值；12-04 到 12-17 之间没有按同一口径测过，虚线和空点表示没测，不表示不变。</span><span class="en">Hover a step for all of its numbers. The points come from different experiments under different conditions: llama.cpp is the 12-04 comparison on the same requests (E1009, MTP depth 2); the first four Strata points are the 12-04 arms that add switches one group at a time (E1001 / E1002 / E1004, UD-IQ4_XS, 128K not measured); "Q4_K down int8" is the slot that went live on 12-04 (E1009); "DP read fix" is production at noon on 12-16 (UD-Q4_K_XL, the reference values of E1110, approximate); "Q4_K_S all int8" is E1110; the 12-17 point is E1130 (benchmark.py, the protocol of the 12-04 points; plain document reads on the same build give 4,972 / 5,319, so the 32K line’s segment up to 12-17 shows less than the +8% of the actual A/B). Decode is the value after 4K; it was not measured in this protocol between 12-04 and 12-17, and a dashed line or a gap means not measured, not unchanged. The 12-18, 12-19 and 12-22 points are E1187, E1216 and E1299, the same protocol.</span></p></div>
 </section>
 
 <section id="steps-q4">
@@ -202,6 +202,8 @@ const M=[
   {k:['0217\n11-22','0217\n11-22'],p4:1240,p32:2422,p128:2743,d:103.5},
   {k:['int8 稠密\n11-29','int8 dense\n11-29'],p4:1330,p32:2778,p128:3237,d:107.3},
   {k:['RoPE 共享\n11-30','RoPE share\n11-30'],p4:1332,p32:2928,p128:3294,d:104.0},
+  {k:['Qwen4 树\n12-20','Qwen4 tree\n12-20'],p4:1354,p32:3184,p128:null,d:93},
+  {k:['0.2.38\n12-23','0.2.38\n12-23'],p4:1344,p32:3160,p128:3429,d:93},
 ];
 const SPEED_SER=[['p4','var(--l-stable)',['4K','4K']],['p32','var(--l-prompt)',['32K–37K','32K–37K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
 
@@ -217,13 +219,15 @@ function drawSpeedOn(id,M,SER,PMAX,PTICKS,DMIN,DSPAN,DTICKS){
   svg.append(el('text',{x:L,y:PT-8,style:'font-size:11.5px'},LANG==='en'?'prompt tok/s':'读 prompt tok/s'));
   svg.append(el('text',{x:L,y:DT-10,style:'font-size:11.5px'},LANG==='en'?'decode tok/s':'解码 tok/s'));
   M.forEach((m,i)=>L2(m.k).split('\n').forEach((s,j)=>svg.append(el('text',{x:xs(i),y:DB+20+j*13+(i%2)*30,'text-anchor':'middle',style:'font-size:10px'},s))));
+  const ends=[];
   SER.forEach(([key,col,name])=>{
     const y=key==='d'?yd:yp; let last=null, end=null;
     M.forEach((m,i)=>{const v=m[key]; if(v==null) return;
       if(last){const at={x1:xs(last.i),y1:y(last.v),x2:xs(i),y2:y(v),stroke:col,'stroke-width':2}; if(i-last.i>1) at['stroke-dasharray']='4 4'; svg.append(el('line',at));}
       last={i,v}; end={i,v};});
     M.forEach((m,i)=>{const v=m[key]; if(v==null) return; svg.append(el('circle',{cx:xs(i),cy:y(v),r:3.6,fill:col,stroke:'var(--panel)','stroke-width':1.5}));});
-    svg.append(el('text',{x:xs(end.i)+8,y:y(end.v)+4,style:`fill:${col};font-size:11.5px;font-weight:500`},fmt(end.v)));
+    let ly=y(end.v)+4; while(ends.some(e=>e.i===end.i&&Math.abs(e.y-ly)<13)) ly+=1; ends.push({i:end.i,y:ly});
+    svg.append(el('text',{x:xs(end.i)+8,y:ly,style:`fill:${col};font-size:11.5px;font-weight:500`},fmt(end.v)));
   });
   const cross=el('line',{x1:0,x2:0,y1:PT,y2:DB,stroke:'var(--muted)','stroke-dasharray':'2 3',visibility:'hidden'});svg.append(cross);
   box.append(svg);
@@ -253,6 +257,7 @@ const MQ4=[
   {k:['草稿 K/V 两卡\n12-17','draft K/V, 2 cards\n12-17'],p4:2582,p32:4881,p128:5272,d:170},
   {k:['主卡空槽\n12-18','main-card spare slots\n12-18'],p4:3607,p32:5810,p128:6104,d:168},
   {k:['双卡读对齐头/借用\n12-19','DP head + loan\n12-19'],p4:3634,p32:6135,p128:6280,d:168},
+  {k:['0.2.38\n12-22','0.2.38\n12-22'],p4:3850,p32:6290,p128:6265,d:174},
 ];
 const Q4_SER=[['p4','var(--l-stable)',['4K','4K']],['p32','var(--l-prompt)',['32K','32K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
 function drawQ4Speed(){drawSpeedOn('q4speed',MQ4,Q4_SER,7000,[0,1000,2000,3000,4000,5000,6000,7000],60,100,[60,80,100,120,140,160]);}

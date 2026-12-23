@@ -28,6 +28,16 @@ llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP wi
 
 Two cold starts per build, one request at a time. On three short requests whose text is the same on both, a decode window takes 3.6 to 7.7% less time. NLL is within noise (−0.019), the sanity questions that fail are the same ones, and 0 stalls. Later the same day three fixes went in that do not change the arithmetic: the expert table upload has its own stream, a kept cache loan is checked against the next segment's length, and the table is uploaded again after a loan is returned.
 
+**Full curve on the production build (E1299, 12-23):**
+
+| | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| prompt tok/s, median | **3,850** | **6,173** | **6,290** | **6,265** |
+| prompt, range | 3,734–3,960 | 6,136–6,234 | 6,274–6,301 | 6,254–6,268 |
+| decode tok/s, median | 174 | 165 | 161 | 150 |
+
+Two cold starts × two runs, one request at a time, 256 generated tokens, 0 stalls. Data: [`data/qwen4-35b-benchmark-e1299.csv`](../data/qwen4-35b-benchmark-e1299.csv).
+
 **Settings:** the 12-19 ones plus `STRATA_HIP_DYNAMIC_QUEUES=1`, `STRATA_GFX103_DEFAULTS=0`, `STRATA_HIP_VMM=1`, `STRATA_HCP_CSGPR=1`, `STRATA_DENSE_I8_ROT_BLOCK=512` and `STRATA_DENSE_I8_ROT_BLOCK_K=8192:128`. The published json was from 12-04 until now; it is the current one again: [`qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json).
 
 ## Update (2026-12-21): the production patches on Strata 0.2.36 (superseded by 0.2.38, above)

@@ -25,6 +25,16 @@
 
 Two cold starts per build for the speed rows, order old / new / new / old, one request at a time. The two-slot rows are one start of the old build and three of the new one. 0 stalls in all of them.
 
+**Full curve on the new build (E1299, 12-23):**
+
+| | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| prompt tok/s, median | **1,344** | **2,901** | **3,160** | **3,429** |
+| prompt, range | 1,291–1,402 | 2,880–2,911 | 3,143–3,165 | 3,352–3,496 |
+| decode tok/s, median | 89 | 96 | 93 | 81 |
+
+Two cold starts × two runs, one request at a time, 256 generated tokens. Four editing tasks decode at 191.1 / 189.4 tok/s. Data: [`data/flash-next-benchmark-e1299.csv`](../data/flash-next-benchmark-e1299.csv).
+
 **What it fixes:**
 - **Empty answers.** When the model's thoughts held an unclosed quote or code fence, the server took the whole answer for thoughts and returned nothing. Of 14 such shapes the old server failed 7, the new one 0. The fix is upstream's.
 - **A 60 s hang on the first request after a cold start.** The first upload of the expert table waited forever while a decode window was in flight. It now has its own stream (sent upstream as [#11025](https://github.com/Niko1221/Strata/pull/11025)). This one was already in the 12-22 build.
@@ -84,7 +94,7 @@ The NLL gain from mode 8 is a surprise: on the synthetic parity test mode 1's er
 
 | | |
 |---|---|
-| Engine | `strata-0217dec-10260374` (since 12-02): Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8, 0007 the DP read shares each card's RoPE table instead of rebuilding it on the host, 0008 decode: mode 9 expert kernels and a fused GDN pre-step, both bitwise); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217dec` |
+| Engine | Since 12-23: upstream **0.2.38** + patch 0018 (see the update above). The rest of this row describes the 12-02 build it grew from, `strata-0217dec-10260374`: Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8, 0007 the DP read shares each card's RoPE table instead of rebuilding it on the host, 0008 decode: mode 9 expert kernels and a fused GDN pre-step, both bitwise); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217dec` |
 | Model | GSQ-RCO IQ3_S, 262,144 context, KV int8 |
 | Cards | layer split 27 / 21 with dense-weight trim; prompts of **9,216 tokens and more** are read by both cards together (on-demand DP); the picture encoder borrows VRAM only while it reads a picture and runs with one hardware queue |
 | Decode | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2 --lookup-max-t 8` + `STRATA_PIPELINE_LOOKUP_RUN=1`, two slots (`--parallel 2 --batch-mtp`), greedy sampling |
@@ -94,17 +104,17 @@ The NLL gain from mode 8 is a surprise: on the synthetic parity test mode 1's er
 
 | Length | tok/s | Source |
 |---|---|---|
-| 4K | 1,332 | `bench/benchmark.py`, parallel 1, production 256k json, two runs × two cold starts (E970) |
-| 16K | 2,631 | same (E970) |
-| 32K | 2,928 | same (E970) |
-| 128K | 3,294 | same (E970) |
+| 4K | 1,344 | `bench/benchmark.py`, parallel 1, production 256k json, two runs × two cold starts (E1299, 12-23) |
+| 16K | 2,901 | same (E1299) |
+| 32K | 3,160 | same (E1299) |
+| 128K | 3,429 | same (E1299) |
 | 250K | 2,645 | production config before 0006 (E772, not re-measured) |
 
-**Decode:** 98.4–102.3 tok/s at 4K, 109.2–112.9 at 16K, 102.5–105.5 at 32K, 95–98 after a 128K prompt (`bench/benchmark.py`, parallel 1, E970); 84.4 after a 250K prompt (E772). A verify window takes 22.0–22.2 ms (25.0 before the 11-06 kernel batch, 23.5 on 11-07 with pictures enabled).
+**Decode (E1299, 12-23):** 89 / 96 / 93 / 81 tok/s after 4K / 16K / 32K / 128K, about 190 on edits. Earlier, on the 11-30 build: 98.4–102.3 tok/s at 4K, 109.2–112.9 at 16K, 102.5–105.5 at 32K, 95–98 after a 128K prompt (`bench/benchmark.py`, parallel 1, E970); 84.4 after a 250K prompt (E772). A verify window takes 22.0–22.2 ms (25.0 before the 11-06 kernel batch, 23.5 on 11-07 with pictures enabled).
 
 **Edits (since 12-02, E996):** replies that rewrite or copy large parts of the prompt (edit code, fix a document, rename) decode **+31.7%** against the 11-30 build (142.5 → 187.7 tok/s over four edit tasks, two interleaved pairs +31.6 / +31.7%, texts identical): lookup windows up to 8 tokens instead of 5, and a fully accepted lookup window proposes the next one right away. 24 replayed real requests +1.6%, plain generation ~+1%, prompt reading unchanged.
 
-**From the start:** same model, decode 26 → 98–113 tok/s (llama.cpp on 09-21 → today, short prompts), 32K prompt 274 → ~2,930 tok/s.
+**From the start:** same model, decode 26 → 81–96 tok/s (llama.cpp on 09-21 → today), 32K prompt 274 → ~3,160 tok/s.
 
 ## Reproduce
 
