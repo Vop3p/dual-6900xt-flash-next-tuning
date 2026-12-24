@@ -310,7 +310,7 @@ Applies on top of `0018`; both together on a clean `v0.2.38` give exactly the tr
 
 | Setting | What it does | Measured here |
 |---|---|---|
-| `STRATA_TP_DECODE=1` | a request that runs alone decodes on both cards, half the heads each; prompts and two requests at once are unchanged. Needs every expert in VRAM, otherwise it says so in the log and stays off | 12-turn tool loops −10.9% (50K) / −5.9% (128K) total time (E1304); unset, the same speed as before and 12 of 13 texts identical (the other is a concurrent request) (E1303) |
+| `STRATA_TP_DECODE=1` | a request that runs alone decodes on both cards, half the heads each; prompts are read the same way (1 to 6% slower, fewer spare expert slots) and two requests at once are unchanged. Needs every expert in VRAM, otherwise it says so in the log and stays off | 12-turn tool loops −10.9% (50K) / −5.9% (128K) total time (E1304); 600-token replies +9 to +13% decode, **256-token replies after a fresh prompt −2 to −10%** (E1307); unset, the same speed as before and 12 of 13 texts identical (the other is a concurrent request) (E1303) |
 | `STRATA_TP_SH_COST=3` | counts the shared expert, which runs whole on one card, when the experts are shared out | 154 → 156 tok/s (three prompts, E1303) |
 | `STRATA_SPEC_FIXED=1`, `STRATA_SPEC_FIXED_TABLE=9.6,10.8,12.3,13.9,15.5,17,18.6,20` | fixed window costs for the draft length instead of the running estimate | the estimate switched between two draft lengths from run to run; not measured alone |
 | `STRATA_TP_HEAD_SPLIT=0` | turns the split output head off (on by default) | with it 162, without 158 tok/s |

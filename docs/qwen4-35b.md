@@ -28,7 +28,18 @@ llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP wi
 
 Two cold starts per arm (E1304). The turn sizes (1 to 9,296 new tokens, 98 to 4,000 reply tokens) are 12 quantiles of this machine's own requests; the texts are synthetic. Totals are normalised to the scripted reply lengths, temperature 0, thinking off, pauses between turns not counted. The tensor-parallel arm also fixes the draft-length table, so that is part of the difference.
 
-**By load (E1303, an earlier build of the same branch, two cold starts, medians):**
+**Short replies right after a fresh prompt are slower (E1307).** The benchmark.py protocol reads a new prompt and writes only 256 tokens. Two cold starts × two runs per build, interleaved, 0 stalls:
+
+| | 4K | 16K | 32K | 128K |
+|---|--:|--:|--:|--:|
+| prompt tok/s, before → now | 3,862 → **3,693** | 6,206 → **5,846** | 6,311 → **6,020** | 6,286 → **6,194** |
+| | −4% | −6% | −5% | −1% |
+| decode tok/s, before → now | 174 → **164** | 165 → **161** | 161 → **154** | 150 → **135** |
+| | −5% | −2% | −5% | −10% |
+
+The likely cause (inferred from the log, not isolated): a prompt read empties the slots that hold the expert copies, about 1,900 of them refill while the reply is being written, and 256 tokens are over in about 1.6 s. At 128K the state move adds about 0.18 s. With 600-token replies the same build is 9 to 13% faster (next table), and tool loops that reuse the conversation are faster in total (table above). With the production setting of two slots the numbers are the same: decode 166 / 167 / 156 / 136 (E1308). Planned fix, not built: start on the layer split and switch once the copies are back.
+
+**By load, 600-token replies (E1303, an earlier build of the same branch, two cold starts, medians):**
 
 | decode tok/s | short | 4K | 32K | short, temperature 0.8 | two at once, short / 4K (sum) |
 |---|--:|--:|--:|--:|--:|
@@ -60,9 +71,9 @@ Two cold starts per arm (E1304). The turn sizes (1 to 9,296 new tokens, 98 to 4,
 
 Every picture costs about 1 s more. By estimate that pays back only if more than about 1,300 tokens are written in the two minutes after it.
 
-**Not measured:** contexts above 180K, hours of continuous use, long replies with thinking on, and the benchmark.py curve below, which is from the build before this one. The branch has one commit more than the production binary; it only removes false `OVERFLOW` lines from the log.
+**Not measured:** contexts above 180K, hours of continuous use, and long replies with thinking on. The branch has one commit more than the production binary; it only removes false `OVERFLOW` lines from the log.
 
-Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35b-tp-load-e1303.csv), [`pictures`](../data/qwen4-35b-picture-idle-e1306.csv). Settings: [`qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json).
+Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35b-tp-load-e1303.csv), [`pictures`](../data/qwen4-35b-picture-idle-e1306.csv), [`benchmark`](../data/qwen4-35b-benchmark-e1307.csv). Settings: [`qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json).
 
 ## Update (2026-12-22): production on Strata 0.2.38
 
@@ -343,7 +354,7 @@ UD-IQ4_XS, two cards, parallel 1, upstream main `51c71e19b` with the RX 6900 XT 
 - **The Q4_K down layers were the 4K prompt bottleneck.** In UD-IQ4_XS every expert layer is IQ4_XS gate/up with **Q4_K down**. Strata's int8 expert kernels accept Q4_K only as gate/up, so the whole expert layer fell back to dequantize + one FP16 GEMM per expert: 64% of each card's prompt time at 4K, about 0.28 TFLOPS. Adding Q4_K to the down formats is a few lines, since the decode already exists (upstream [#7617](https://github.com/Niko1221/Strata/pull/7617) makes the same change; ours is opt-in as `STRATA_I8_Q4K_DOWN=1`). Result: one expert layer 4.7–6.2x faster, and prompt reading at 4K and 8K +70%.
 - **The data-parallel prompt read** (both cards read alternating chunks) gives +41% at 32K here, against +14~17% on Flash-Next. It only starts at about 8,450 tokens: the last chunk must have at least 4,224 tokens for the drafter. Lowering `STRATA_DP_MIN` below that changes nothing.
 - **The drafter belongs on the last card.** `STRATA_MTP_STAGE0=1` (drafter on the first card) was 11% slower. Without the drafter, `--pipeline-windows 2` turns itself off.
-- **Tensor-parallel decode** was estimated at +3% at most for this 3B-active model on PCIe 4.0 x8, so it was not built. **Corrected 12-23:** built and measured, +9 to +13% for a single request (top of this page).
+- **Tensor-parallel decode** was estimated at +3% at most for this 3B-active model on PCIe 4.0 x8, so it was not built. **Corrected 12-23:** built and measured, +9 to +13% for a single request with 600-token replies, −2 to −10% for 256-token replies after a fresh prompt (top of this page).
 
 ## Precision of the int8 expert path
 
@@ -400,3 +411,4 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - 2026-12-19: update section for the data-parallel head window and loan step, idle park, checkpoint at restore (E1198-E1216), the conversation cache across a restart, patch 0014, two more mistakes.
 - 2026-12-20: update section for the prompt loan sized for the read (E1232-E1236) and the trimmed draft pack with the layer-split re-check (E1253, E1257-E1259); two more mistakes.
 - 2026-12-23: tensor-parallel decode for a single request (E1303-E1305), patch 0019, picture VRAM returned after 1 s (E1306); the +3% estimate corrected.
+- 2026-12-23 (evening): the benchmark.py curve re-measured before and after tensor-parallel decode (E1307, E1308): slower for 256-token replies.

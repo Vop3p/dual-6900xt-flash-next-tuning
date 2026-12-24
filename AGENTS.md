@@ -121,7 +121,9 @@ Since 12-23 Qwen4 production is `Vop3p/Strata:prod/v0238-tp` (= `prod/v0238` + `
 STRATA_TP_SH_COST=3 STRATA_SPEC_FIXED=1 STRATA_SPEC_FIXED_TABLE=9.6,10.8,12.3,13.9,15.5,17,18.6,20` and `vision.elastic_idle_s: 1`: a single
 request decodes tensor parallel, 12-turn tool loops take 10.9% / 5.9% less time at 50K / 128K (E1304). It needs every expert in VRAM; grep the
 log for `state to the pair` before believing a measurement. gfx1030 has room for 8 compute queues per card: with more, every window took ~30 ms
-(E1298). The benchmark.py numbers above are from `prod/v0238`.
+(E1298). benchmark.py protocol on it (E1307): prompt 3,693 / 5,846 / 6,020 / 6,194, decode 164 / 161 / 154 / 135, i.e.
+slower than `prod/v0238` in the same session (3,862 / 6,206 / 6,311 / 6,286 and 174 / 165 / 161 / 150): a 256-token reply after a fresh prompt ends before
+the expert copies are back; 600-token replies are 9-13% faster. Do not retry: `DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1` (decode and prompt within noise, E1308).
 
 ## Do not retry (measured, closed on this hardware)
 
