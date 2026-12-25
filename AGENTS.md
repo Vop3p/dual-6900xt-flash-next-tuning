@@ -117,6 +117,8 @@ protocol (E1216): prompt 3,634 / 5,907 / 6,135 / 6,280 at 4K / 16K / 32K / 128K,
 start adopts the first start's conversations from the SSD (4K "10,375 tok/s"). Do not retry: a layer split of 21/19 or 20/20 (4K -2%,
 8K/16K 1-4% slower, E1212); `STRATA_DP_MIN_LAST` (non-finite logits).
 
+On a gfx1030 card with fewer than 40 WGPs (V620, W6800, RX 6800 / 6800 XT) use `Vop3p/Strata:prod/v0242` (`patches/strata/0020`, upstream 0.2.42), not `prod/v0238`: there `STRATA_HC_I8ONLY=1` ends the engine at start. Same speed as `prod/v0238` on 2x RX 6900 XT (E1316), so production did not move.
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs

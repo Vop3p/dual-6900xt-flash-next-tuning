@@ -9,6 +9,32 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
+## Update (2026-12-25): Strata 0.2.42, and smaller gfx1030 cards (not in production)
+
+**Result:** the same patches on upstream **v0.2.42** (branch [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242), patch [`0020`](../patches/strata/README.md)) run at the speed of the 0.2.38 build, and they now start on gfx1030 cards with fewer than 40 WGPs. Production stays on 0.2.38: on two RX 6900 XT there is nothing to gain.
+
+**What was wrong.** With `STRATA_HC_PERSIST_Q8=2` and `STRATA_HC_I8ONLY=1` the engine stopped at start on a V620 ([report](https://github.com/Niko1221/Strata/issues/10117)). All blocks of that kernel must be on the card at once, and the 8-token version needs 176 or more vector registers where a smaller card has room for 168. One version that did not fit turned the whole read off, and there were no other weights to use. Now the read keeps the widest token count that fits and splits wider reads. If none fits, the BF16 weights are loaded. The log says which of the two happened.
+
+| Flash-Next IQ3_S / Qwen4 Q4_K_S, our cards limited with `HSA_CU_MASK` | int8 read | starts | 12 questions |
+|---|---|---|---|
+| 40 WGPs (RX 6900 XT, no limit) | all 8 token counts | yes | 12 / 9 |
+| 36 WGPs (as V620, RX 6800 XT), Flash-Next only | at most 7 tokens at a time | yes | 12 |
+| 30 WGPs (as RX 6800, W6800) | at most 7 | yes | 12 / 9 |
+| 8 WGPs (forces the fallback), Flash-Next only | off, BF16 weights loaded | yes | 12 |
+
+The three Qwen4 misses are the picture questions, the same ones as on the full card. **No smaller card was tested, only ours with compute units masked.** A split read is not bit-identical: the token that runs alone differs in the last float bit (at most 1.3e-7 relative).
+
+**Against the 0.2.38 build (E1316, two cold starts each, interleaved):**
+
+| | 4K | 16K | 32K |
+|---|--:|--:|--:|
+| Qwen4 prompt | −1.3% | +0.9% | −0.5% |
+| Qwen4 decode | 0% | 0% | 0% |
+| Flash-Next prompt | −4.6% | −0.2% | −0.1% |
+| Flash-Next decode | +2.0% | −0.6% | −3.0% |
+
+The −4.6% comes from one request, the first after the first start; the second start is level. The Flash-Next texts differ between the builds; per decode window it is 0.4 to 1.6% slower. On a fixed text both models give bit-identical results to 0.2.38 when the expert slots are equal. A first start has about 140 fewer Flash-Next slots, because 0.2.42 reserves 256 MiB more until it has measured the card. 0 stalls.
+
 ## Update (2026-12-23): production on Strata 0.2.38
 
 **Result:** Flash-Next now runs on upstream **v0.2.38** plus our patches (branch [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch [`0018`](../patches/strata/README.md)), the same source tree as Qwen4. It is not faster. It fixes two bugs and ends the split between two old trees.
