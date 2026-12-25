@@ -164,12 +164,7 @@
   "STRATA_HIP_DYNAMIC_QUEUES": "1",
   "STRATA_HCP_CSGPR": "1",
   "STRATA_GFX103_DEFAULTS": "0",
-  "STRATA_HIP_VMM": "1",
-  "STRATA_TP_DECODE": "1",
-  "STRATA_TP_SH_COST": "3",
-  "STRATA_SPEC_FIXED": "1",
-  "STRATA_SPEC_FIXED_TABLE": "9.6,10.8,12.3,13.9,15.5,17,18.6,20",
-  "STRATA_TP_TIMING": "1"
+  "STRATA_HIP_VMM": "1"
  },
  "gpu_order": "as_given",
  "parallel": 2,

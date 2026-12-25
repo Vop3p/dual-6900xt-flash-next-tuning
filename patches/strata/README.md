@@ -304,15 +304,4 @@ One diff against upstream tag `v0.2.38` = the tree of [`Vop3p/Strata:prod/v0238`
 
 **rocBLAS tables** ([`rocblas-tables/`](rocblas-tables/)): the two tables production uses, only for rocBLAS `5.6.0.8d1ae90e` (ROCm 10.0). Rename each to `gfx1030-rocblas-5.6.0.8d1ae90e.txt` in a folder of its own and point `STRATA_ROCBLAS_TUNING` at that folder.
 
-## `0019-v0238-tp-decode-qwen4-2x6900xt.patch` - tensor-parallel decode for a single request (Qwen4, production since 12-23)
-
-Applies on top of `0018`; both together on a clean `v0.2.38` give exactly the tree of [`Vop3p/Strata:prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp). Build with `-DSTRATA_GEOMETRY=q4_lite` for gfx1030. Numbers and limits: [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md). The half geometry, weight slices, state hand-over and exchange kernels are from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3) (MIT). Production runs the branch without its last commit, which only changes log lines.
-
-| Setting | What it does | Measured here |
-|---|---|---|
-| `STRATA_TP_DECODE=1` | a request that runs alone decodes on both cards, half the heads each; prompts are read the same way (1 to 6% slower, fewer spare expert slots) and two requests at once are unchanged. Needs every expert in VRAM, otherwise it says so in the log and stays off | 12-turn tool loops −10.9% (50K) / −5.9% (128K) total time (E1304); 600-token replies +9 to +13% decode, **256-token replies after a fresh prompt −2 to −10%** (E1307); unset, the same speed as before and 12 of 13 texts identical (the other is a concurrent request) (E1303) |
-| `STRATA_TP_SH_COST=3` | counts the shared expert, which runs whole on one card, when the experts are shared out | 154 → 156 tok/s (three prompts, E1303) |
-| `STRATA_SPEC_FIXED=1`, `STRATA_SPEC_FIXED_TABLE=9.6,10.8,12.3,13.9,15.5,17,18.6,20` | fixed window costs for the draft length instead of the running estimate | the estimate switched between two draft lengths from run to run; not measured alone |
-| `STRATA_TP_HEAD_SPLIT=0` | turns the split output head off (on by default) | with it 162, without 158 tok/s |
-| `STRATA_TP_MOVE_FULL=1` | copies the whole host K/V at each move instead of the new pages | 209 ms instead of 50 at 177K |
-| `STRATA_TP_PRECOPY_CHECK=1`, `STRATA_TP_TIMING=1` | compares every skipped page; prints the moves | 0 rows differ on directly continued conversations |
+**No patch 0019.** Tensor-parallel decode for a single Qwen4 request was here on 12-23 and was withdrawn on 12-24: slower in total on real agent sessions. The code is on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp) (half heads, weight slices and exchange kernels from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3), MIT); results in [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).

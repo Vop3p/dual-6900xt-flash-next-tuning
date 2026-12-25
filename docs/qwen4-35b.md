@@ -15,65 +15,32 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
-## Update (2026-12-23): a single request decodes on both cards at once (tensor parallel)
+## Tried 12-23, rolled back 12-24: tensor-parallel decode for a single request
 
-**Result:** when one request runs alone, both cards now compute every layer of the decode together, half the attention heads each. Replaying 12 tool-loop turns takes **10.9% less model time at 50K context and 5.9% less at 128K**, first-token time included. In production since 12-23 (branch [`Vop3p/Strata:prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp), patch [`0019`](../patches/strata/README.md) on top of 0018). Prompts are still read the old way, and two requests at once still decode the old way.
+**Result:** both cards computing every layer together is faster on hard-to-predict text and slower on real agent sessions, so production is back on the pipelined layer split ([`prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch 0018). The code stays on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp).
 
-| 12 turns, one request at a time | layer split (before) | tensor parallel | |
-|---|--:|--:|--:|
-| 50K start (59K–97K): total | 181.4 / 181.6 s | 162.8 / 160.7 s | **−10.9%** |
-| 128K start (138K–178K): total | 186.4 / 186.6 s | 177.0 / 174.0 s | **−5.9%** |
-| decode, 50K / 128K | 130 / 127 tok/s | 148 / 138 tok/s | +14% / +9% |
-| first token, mean, 50K / 128K | 0.75 / 0.87 s | 0.87 / 1.13 s | slower |
+| tensor parallel against the layer split | change |
+|---|--:|
+| two recorded agent sessions replayed, 36 turns, 18K–97K context, total time (E1309) | **2.7% slower** (383.4 / 383.7 → 395.5 / 392.4 s) |
+| of that, the session with a 12.7K-token copy / the other one | 5.4% slower / 0.9% faster |
+| the copy-heavy reply | 362–365 → 296 tok/s |
+| time to first token, all turns | 7% later |
+| 12 synthetic tool-loop turns, 50K / 128K, total time (E1304) | 10.9% / 5.9% faster |
+| 600-token replies (E1303) | decode +9 to +13% |
+| 256-token replies after a fresh prompt (E1307) | decode −2 to −10%, prompt −1 to −6% |
+| two requests at once (E1303) | −1 to −2% |
 
-Two cold starts per arm (E1304). The turn sizes (1 to 9,296 new tokens, 98 to 4,000 reply tokens) are 12 quantiles of this machine's own requests; the texts are synthetic. Totals are normalised to the scripted reply lengths, temperature 0, thinking off, pauses between turns not counted. The tensor-parallel arm also fixes the draft-length table, so that is part of the difference.
+Two cold starts per arm. Session totals are normalised to the recorded reply lengths; the texts differ between arms.
 
-**Short replies right after a fresh prompt are slower (E1307).** The benchmark.py protocol reads a new prompt and writes only 256 tokens. Two cold starts × two runs per build, interleaved, 0 stalls:
+**Why it loses there:** about 80% of the draft tokens were accepted in those sessions, against 58% in the synthetic turns. When drafts are right, the pipeline works on two windows at once: in the copy-heavy reply it finished one every 12.8 ms. Tensor parallel runs them one after another, 16.7 ms to verify plus 2.4 ms to draft. It cannot halve a window either: by estimate about a quarter of the work is done on both cards, plus about 80 exchanges.
 
-| | 4K | 16K | 32K | 128K |
-|---|--:|--:|--:|--:|
-| prompt tok/s, before → now | 3,862 → **3,693** | 6,206 → **5,846** | 6,311 → **6,020** | 6,286 → **6,194** |
-| | −4% | −6% | −5% | −1% |
-| decode tok/s, before → now | 174 → **164** | 165 → **161** | 161 → **154** | 150 → **135** |
-| | −5% | −2% | −5% | −10% |
+**Why short replies were slow:** a prompt read empties the slots that hold the expert copies, and refilling them was queued right before each verify window. Moving the refill beside the draft, 12 copies at a time, removes that: 58–71 → about 0 ms a turn, and replies of 60–300 tokens go from 163–164 to 174–177 tok/s (E1311, E1312). Total time was still about 0.9% behind the layer split, comparing runs from two different days. That change is not published.
 
-The likely cause (inferred from the log, not isolated): a prompt read empties the slots that hold the expert copies, about 1,900 of them refill while the reply is being written, and 256 tokens are over in about 1.6 s. At 128K the state move adds about 0.18 s. With 600-token replies the same build is 9 to 13% faster (next table), and tool loops that reuse the conversation are faster in total (table above). With the production setting of two slots the numbers are the same: decode 166 / 167 / 156 / 136 (E1308). Planned fix, not built: start on the layer split and switch once the copies are back.
+**What stays:** `vision.elastic_idle_s: 1`. The picture encoder returns its VRAM after 1 s instead of 120 s; a new picture takes about 1 s longer (E1306).
 
-**By load, 600-token replies (E1303, an earlier build of the same branch, two cold starts, medians):**
+**What the rollback costs:** a cold start takes 71–75 s instead of 37–48 s, and long hard-to-predict replies lose the 9–13%.
 
-| decode tok/s | short | 4K | 32K | short, temperature 0.8 | two at once, short / 4K (sum) |
-|---|--:|--:|--:|--:|--:|
-| layer split | 147 | 142 | 130 | 146 | 250 / 240 |
-| tensor parallel | 166 | 157 | 141 | 163 | 247 / 236 |
-| | +13% | +11% | +9% | +12% | −1% / −2% |
-
-**How it works:**
-
-- The prompt is read as before (layer split, data parallel from 9,216 tokens). Then the conversation state moves to a pair of half-size sessions, and it moves back when the reply ends.
-- The attention and recurrence heads are split in half, and so is the output head. The cards add their parts twice a layer.
-- Experts stay on the card that owns the layer. Spare expert slots hold copies of the hottest experts of the other card, so both cards can share that work. A prompt read takes those slots back at once, and they refill during the next reply.
-- The half heads, sliced weights, state hand-over and exchange kernels come from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3) (MIT). The expert copies, the split of experts per window, the split output head and the partial state move were added here.
-
-**The first token is later.** The move costs time and more experts have to be refilled after a read. The table above was measured with a build that copied the whole host K/V each time; production copies only the new pages (209 → 50 ms at 177K). One run of the production build gave −9.8% and −5.8% in total (E1305). Its mean first token did not improve, because some turns re-read more of the conversation.
-
-**Accuracy (E1305):** on 36 texts with 1,000 forced tokens each, mean NLL moves by +0.0007 ± 0.0010 and +0.0010 ± 0.0008 in two runs, and the top token agrees 96.1–96.2% of the time; two tensor-parallel runs agree with each other 96.4%. The output is not byte-identical, not even between two of its own runs. The feature checks (pictures, SSD restore, switching conversations) score the same as before, with the same wrong answers. 0 stalls.
-
-**When it steps aside:** with a second request, while the picture encoder holds VRAM, or if any expert is not in VRAM, the engine uses the layer split. Weights with larger expert blocks (about 2.1 MB instead of 1.6) did not fit next to the pair's sessions: the mode turned itself off, its memory stayed taken, and decode was 9% slower. Leave it off there. Check the log for `state to the pair`; a run that never prints it is measuring the old path.
-
-**Pictures now give their VRAM back after 1 s instead of 120 s** (`vision.elastic_idle_s: 1`), so the text after a picture can use both cards (E1306, two cold starts each, all answers correct):
-
-| | 120 s | 1 s |
-|---|--:|--:|
-| a new picture, total | 11.8 s | 12.7 s |
-| follow-up 3 s later | 147 tok/s, 2.68 s | 165 tok/s, 2.42 s |
-| 8K of text 3 s later | 148 tok/s, 4.61 s | 170 tok/s, 4.23 s |
-| follow-up at once | 140 tok/s, 2.81 s | 147 tok/s, 2.86 s |
-
-Every picture costs about 1 s more. By estimate that pays back only if more than about 1,300 tokens are written in the two minutes after it.
-
-**Not measured:** contexts above 180K, hours of continuous use, and long replies with thinking on. The branch has one commit more than the production binary; it only removes false `OVERFLOW` lines from the log.
-
-Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35b-tp-load-e1303.csv), [`pictures`](../data/qwen4-35b-picture-idle-e1306.csv), [`benchmark`](../data/qwen4-35b-benchmark-e1307.csv). Settings: [`qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json).
+Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35b-tp-load-e1303.csv), [`pictures`](../data/qwen4-35b-picture-idle-e1306.csv), [`benchmark`](../data/qwen4-35b-benchmark-e1307.csv). The recorded sessions are private, so only their totals are given.
 
 ## Update (2026-12-22): production on Strata 0.2.38
 
@@ -88,7 +55,7 @@ Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35
 
 Two cold starts per build, one request at a time. On three short requests whose text is the same on both, a decode window takes 3.6 to 7.7% less time. NLL is within noise (−0.019), the sanity questions that fail are the same ones, and 0 stalls. Later the same day three fixes went in that do not change the arithmetic: the expert table upload has its own stream, a kept cache loan is checked against the next segment's length, and the table is uploaded again after a loan is returned.
 
-**Full curve on this build (E1299, 12-23, before tensor-parallel decode):**
+**Full curve on the production build (E1299, 12-23):**
 
 | | 4K | 16K | 32K | 128K |
 |---|--:|--:|--:|--:|
@@ -354,7 +321,7 @@ UD-IQ4_XS, two cards, parallel 1, upstream main `51c71e19b` with the RX 6900 XT 
 - **The Q4_K down layers were the 4K prompt bottleneck.** In UD-IQ4_XS every expert layer is IQ4_XS gate/up with **Q4_K down**. Strata's int8 expert kernels accept Q4_K only as gate/up, so the whole expert layer fell back to dequantize + one FP16 GEMM per expert: 64% of each card's prompt time at 4K, about 0.28 TFLOPS. Adding Q4_K to the down formats is a few lines, since the decode already exists (upstream [#7617](https://github.com/Niko1221/Strata/pull/7617) makes the same change; ours is opt-in as `STRATA_I8_Q4K_DOWN=1`). Result: one expert layer 4.7–6.2x faster, and prompt reading at 4K and 8K +70%.
 - **The data-parallel prompt read** (both cards read alternating chunks) gives +41% at 32K here, against +14~17% on Flash-Next. It only starts at about 8,450 tokens: the last chunk must have at least 4,224 tokens for the drafter. Lowering `STRATA_DP_MIN` below that changes nothing.
 - **The drafter belongs on the last card.** `STRATA_MTP_STAGE0=1` (drafter on the first card) was 11% slower. Without the drafter, `--pipeline-windows 2` turns itself off.
-- **Tensor-parallel decode** was estimated at +3% at most for this 3B-active model on PCIe 4.0 x8, so it was not built. **Corrected 12-23:** built and measured, +9 to +13% for a single request with 600-token replies, −2 to −10% for 256-token replies after a fresh prompt (top of this page).
+- **Tensor-parallel decode** was estimated at +3% at most for this 3B-active model on PCIe 4.0 x8, so it was not built. **Corrected 12-24:** built and measured; faster on hard-to-predict text, 2.7% slower on real agent sessions, rolled back (top of this page).
 
 ## Precision of the int8 expert path
 
@@ -400,6 +367,7 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - **I shared a persistent spill directory between cold starts twice in one day.** Once the SSD tier was back on, the second start adopted the first start's conversations and read 4K at "10,375 tok/s". Every cold start in a benchmark gets an empty spill directory.
 - **I copied a benchmark script without its model line (12-19).** The run counted tokens with Flash-Next's tokenizer and had to be repeated (about 10 minutes of GPU).
 - **I queued layer-split arms without checking the closed-directions list (12-20).** Splits below 23 had been measured and closed on 12-18. The trimmed pack frees room only on the last card, so it did not change either reason they were closed; the 22 arm could only confirm the old result.
+- **I put tensor-parallel decode into production on synthetic turns (12-23).** Their draft acceptance was 58%; recorded sessions had about 80%, and there it was slower. Check the acceptance of a test load against real traffic, not only its lengths.
 
 ## Changelog
 
@@ -410,5 +378,4 @@ The Flash-Next build of `prod/q4dec` gives logits byte-identical to `prod/0217de
 - 2026-12-18 (night): update section for the main card's spare slots, the fused hyper-connection read and dense int8 split-K (E1171-E1187), patch 0013, benchmark-protocol table for both files, two more mistakes.
 - 2026-12-19: update section for the data-parallel head window and loan step, idle park, checkpoint at restore (E1198-E1216), the conversation cache across a restart, patch 0014, two more mistakes.
 - 2026-12-20: update section for the prompt loan sized for the read (E1232-E1236) and the trimmed draft pack with the layer-split re-check (E1253, E1257-E1259); two more mistakes.
-- 2026-12-23: tensor-parallel decode for a single request (E1303-E1305), patch 0019, picture VRAM returned after 1 s (E1306); the +3% estimate corrected.
-- 2026-12-23 (evening): the benchmark.py curve re-measured before and after tensor-parallel decode (E1307, E1308): slower for 256-token replies.
+- 2026-12-24: tensor-parallel decode rolled back after replaying real sessions (E1303-E1313); patch 0019 removed, branch and data kept; one more mistake.
