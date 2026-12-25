@@ -304,9 +304,9 @@ One diff against upstream tag `v0.2.38` = the tree of [`Vop3p/Strata:prod/v0238`
 
 **rocBLAS tables** ([`rocblas-tables/`](rocblas-tables/)): the two tables production uses, only for rocBLAS `5.6.0.8d1ae90e` (ROCm 10.0). Rename each to `gfx1030-rocblas-5.6.0.8d1ae90e.txt` in a folder of its own and point `STRATA_ROCBLAS_TUNING` at that folder.
 
-## `0020-v0242-smaller-gfx1030-cards.patch` - the same patches on upstream 0.2.42, and smaller gfx1030 cards (not in production)
+## `0020-v0242-smaller-gfx1030-cards.patch` - both production engines on upstream 0.2.42 (since 12-25), and smaller gfx1030 cards
 
-One diff against upstream tag `v0.2.42` = the tree of [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242). `git apply` on a clean `v0.2.42` gives exactly that tree. It replaces `0018`, not on top of it. Same build options and the same [`configs/`](configs/) as `0018`. Numbers and limits: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md).
+One diff against upstream tag `v0.2.42` = the tree of [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242). `git apply` on a clean `v0.2.42` gives exactly that tree. It replaces `0018`, not on top of it. `0018` can answer a long prompt with HTTP 400 when it arrives about a second after a picture; this one is fixed. Same build options and the same [`configs/`](configs/) as `0018`. Numbers and limits: [`docs/linux-dual-6900xt.md`](../../docs/linux-dual-6900xt.md).
 
 - **V620, W6800, RX 6800, RX 6800 XT:** use this one. With `STRATA_HC_PERSIST_Q8=2` it splits reads that do not fit the card, and `STRATA_HC_I8ONLY=1` falls back to the BF16 weights instead of ending the engine. Tested only on RX 6900 XT with compute units masked.
 - **`STRATA_SIDE_MIXER=2` in the configs is an RX 6900 XT setting.** Here it makes Qwen4 decode 2.3 to 3.2% faster; on 2x V620 it was [slower](https://github.com/Niko1221/Strata/issues/10117), so try `0` there.

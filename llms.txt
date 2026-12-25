@@ -4,7 +4,7 @@
 
 Start with AGENTS.md for how to reproduce and what not to retry. English docs are `*.md`, Chinese `*.zh-CN.md` (same content).
 
-Since 2026-12-04 the same machine also runs Qwen4-35B-A3B on Strata (docs/qwen4-35b.md, patches/strata/0009-0018; 0020 = the same on Strata 0.2.42 for smaller gfx1030 cards): prompt 3,634 / 5,907 / 6,135 / 6,280 tok/s at 4K / 16K / 32K / 128K and decode 168 / 162 / 152 / 145 tok/s after them, as of 2026-12-19 (benchmark.py protocol, medians of two cold starts x two runs). index.html has a Qwen4 "Now" card, a step chart and a 22-entry timeline.
+Since 2026-12-04 the same machine also runs Qwen4-35B-A3B on Strata (docs/qwen4-35b.md, patches/strata/0009-0018; 0020 = production since 2026-12-25, on Strata 0.2.42, also for smaller gfx1030 cards): prompt 3,634 / 5,907 / 6,135 / 6,280 tok/s at 4K / 16K / 32K / 128K and decode 168 / 162 / 152 / 145 tok/s after them, as of 2026-12-19 (benchmark.py protocol, medians of two cold starts x two runs). index.html has a Qwen4 "Now" card, a step chart and a 22-entry timeline.
 
 ## Docs
 - [README.md](README.md): one-page overview and which document fits which hardware.

@@ -111,13 +111,13 @@ card's weights per card).
 
 Since 12-19 production is `Vop3p/Strata:prod/q4dec-parkidle` (= `prod/q4dec-batch` + `patches/strata/0014`), adding
 `STRATA_DP_HEAD_WIN=1 STRATA_DP_LOAN_STEP=1 STRATA_CKPT_AT_RESTORE=1 STRATA_PARK_IDLE_MS=300` and `--prompt-cache-spread`. Benchmark
-protocol (E1216): prompt 3,634 / 5,907 / 6,135 / 6,280 at 4K / 16K / 32K / 128K, decode 168 / 162 / 152 / 145. Current production
-(0.2.38, `prod/v0238`, E1299): Qwen4 prompt 3,850 / 6,173 / 6,290 / 6,265, decode 174 / 165 / 161 / 150; Flash-Next prompt 1,344 / 2,901 / 3,160 / 3,429, decode 89 / 96 / 93 / 81, edits ~190. When benchmarking with
+protocol (E1216): prompt 3,634 / 5,907 / 6,135 / 6,280 at 4K / 16K / 32K / 128K, decode 168 / 162 / 152 / 145. Current production is
+0.2.42 (`prod/v0242`, patch 0020, since 12-25), level with 0.2.38 (E1316), where these were measured (E1299): Qwen4 prompt 3,850 / 6,173 / 6,290 / 6,265, decode 174 / 165 / 161 / 150; Flash-Next prompt 1,344 / 2,901 / 3,160 / 3,429, decode 89 / 96 / 93 / 81, edits ~190. When benchmarking with
 `--conversation-spill-persist`, give every cold start an empty spill directory: benchmark.py repeats its prompts by label, and a second
 start adopts the first start's conversations from the SSD (4K "10,375 tok/s"). Do not retry: a layer split of 21/19 or 20/20 (4K -2%,
 8K/16K 1-4% slower, E1212); `STRATA_DP_MIN_LAST` (non-finite logits).
 
-On a gfx1030 card with fewer than 40 WGPs (V620, W6800, RX 6800 / 6800 XT) use `Vop3p/Strata:prod/v0242` (`patches/strata/0020`, upstream 0.2.42), not `prod/v0238`: there `STRATA_HC_I8ONLY=1` ends the engine at start. Same speed as `prod/v0238` on 2x RX 6900 XT (E1316), so production did not move.
+On a gfx1030 card with fewer than 40 WGPs (V620, W6800, RX 6800 / 6800 XT) use `Vop3p/Strata:prod/v0242` (`patches/strata/0020`, upstream 0.2.42), not `prod/v0238`: there `STRATA_HC_I8ONLY=1` ends the engine at start. Same speed as `prod/v0238` on 2x RX 6900 XT (E1316); production uses it since 12-25. `prod/v0238` can answer HTTP 400 to a long prompt right after a picture (E1318).
 
 ## Do not retry (measured, closed on this hardware)
 

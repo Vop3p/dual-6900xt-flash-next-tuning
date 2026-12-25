@@ -9,9 +9,13 @@
   <img alt="Prompt and decode speed at each production state" src="speed-chart-en-light.png" width="100%">
 </picture>
 
-## Update (2026-12-25): Strata 0.2.42, and smaller gfx1030 cards (not in production)
+## Update (2026-12-25): production on Strata 0.2.42, and smaller gfx1030 cards
 
-**Result:** the same patches on upstream **v0.2.42** (branch [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242), patch [`0020`](../patches/strata/README.md)) run at the speed of the 0.2.38 build, and they now start on gfx1030 cards with fewer than 40 WGPs. Production stays on 0.2.38: on two RX 6900 XT there is nothing to gain.
+**Result:** the same patches on upstream **v0.2.42** (branch [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242), patch [`0020`](../patches/strata/README.md)) run at the speed of the 0.2.38 build, and they now start on gfx1030 cards with fewer than 40 WGPs. Both models moved to it on 12-25. On two RX 6900 XT it is not faster.
+
+**One bug of ours fixed on the way.** A long prompt that arrived about a second after a picture could be refused with HTTP 400 (`not enough values to unpack`). Our picture reader puts a waiting entry in the server's list when it gives its VRAM back, and that entry was one field short. The 0.2.38 build (patch 0018) has the bug too. In a test aimed at that moment, Qwen4 on 0.2.38 refused 14 of 24 requests and the fixed 0.2.42 none; Flash-Next refused none on either (E1318).
+
+**Answers are the same.** 40 look-ups in a 1,500-line list, one at a time: Qwen4 misses 3 and Flash-Next 5 on both builds, the same questions with the same wrong answers. Two at a time: Qwen4 3 and 3, Flash-Next 3 on 0.2.38 and 2 on 0.2.42.
 
 **What was wrong.** With `STRATA_HC_PERSIST_Q8=2` and `STRATA_HC_I8ONLY=1` the engine stopped at start on a V620 ([report](https://github.com/Niko1221/Strata/issues/10117)). All blocks of that kernel must be on the card at once, and the 8-token version needs 176 or more vector registers where a smaller card has room for 168. One version that did not fit turned the whole read off, and there were no other weights to use. Now the read keeps the widest token count that fits and splits wider reads. If none fits, the BF16 weights are loaded. The log says which of the two happened.
 
@@ -120,7 +124,7 @@ The NLL gain from mode 8 is a surprise: on the synthetic parity test mode 1's er
 
 | | |
 |---|---|
-| Engine | Since 12-23: upstream **0.2.38** + patch 0018 (see the update above). The rest of this row describes the 12-02 build it grew from, `strata-0217dec-10260374`: Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8, 0007 the DP read shares each card's RoPE table instead of rebuilding it on the host, 0008 decode: mode 9 expert kernels and a fused GDN pre-step, both bitwise); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217dec` |
+| Engine | Since 12-25: upstream **0.2.42** + patch 0020 (see the update above). The rest of this row describes the 12-02 build it grew from, `strata-0217dec-10260374`: Strata upstream **0.2.17** + our patches ([`patches/strata/`](../patches/strata/README.md): 0005 = 0001–0004 ported to 0.2.17 (on-demand DP read, the 11-06 kernel batch, slots / hc int8-only / VRAM calibration / elastic pictures, decode fusions) plus two int8 expert switches, 0006 dense prompt GEMMs as W8A8 int8, 0007 the DP read shares each card's RoPE table instead of rebuilding it on the host, 0008 decode: mode 9 expert kernels and a fused GDN pre-step, both bitwise); no llama.cpp ggml any more (upstream dropped MMQ in 0.2.16); branch `Vop3p/Strata:prod/0217dec` |
 | Model | GSQ-RCO IQ3_S, 262,144 context, KV int8 |
 | Cards | layer split 27 / 21 with dense-weight trim; prompts of **9,216 tokens and more** are read by both cards together (on-demand DP); the picture encoder borrows VRAM only while it reads a picture and runs with one hardware queue |
 | Decode | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2 --lookup-max-t 8` + `STRATA_PIPELINE_LOOKUP_RUN=1`, two slots (`--parallel 2 --batch-mtp`), greedy sampling |

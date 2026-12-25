@@ -17,7 +17,7 @@
 
 ## 12-23 试过、12-24 退回：单个请求的张量并行解码
 
-**结论：** 两张卡一起算每一层，在难猜的文本上更快，在真实 agent 会话里更慢，所以生产已退回流水线式的层切分（[`prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238)，补丁 0018）。代码留在 [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp)。
+**结论：** 两张卡一起算每一层，在难猜的文本上更快，在真实 agent 会话里更慢，所以生产退回了流水线式的层切分（[`prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238)，补丁 0018）。代码留在 [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp)。
 
 | 张量并行对层切分 | 变化 |
 |---|--:|
@@ -42,7 +42,7 @@
 
 数据：[`多轮`](../data/qwen4-35b-tp-turns-e1304.csv)、[`负载`](../data/qwen4-35b-tp-load-e1303.csv)、[`看图`](../data/qwen4-35b-picture-idle-e1306.csv)、[`基准口径`](../data/qwen4-35b-benchmark-e1307.csv)。录制的会话是私人内容，只给合计。
 
-## 更新（2026-12-22）：生产换到 Strata 0.2.38
+## 更新（2026-12-22）：生产换到 Strata 0.2.38（12-25 起是 0.2.42，速度相同：[linux-dual-6900xt.zh-CN.md](linux-dual-6900xt.zh-CN.md)）
 
 **结论：** Qwen4（Q4_K_S）跑在上游 **v0.2.38** 加我们的补丁上（分支 [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238)，补丁 [`0018`](../patches/strata/README.md)）。短 prompt 读得更快，其余持平。
 

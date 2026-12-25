@@ -18160,7 +18160,7 @@ index 000000000..a77c77e10
 +    return g_fail == 0 ? 0 : 1;
 +}
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 4e2238f06..88f8d5878 100644
+index 4e2238f06..0d590af69 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -476,6 +476,7 @@ def popen(what: str, args: list, role: str = "engine", **kw):
@@ -18188,7 +18188,7 @@ index 4e2238f06..88f8d5878 100644
              self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
              self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
              self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
-@@ -1665,38 +1669,89 @@ class StrataEngine:
+@@ -1665,38 +1669,90 @@ class StrataEngine:
          finally:
              ctl.release()
  
@@ -18199,7 +18199,8 @@ index 4e2238f06..88f8d5878 100644
 +        """[claude] E731/E733: a VRAM resize waits for the control lines as a counted waiter (a solo decode moves to a slot
 +        at its next token) and as the shortest one in wait_lens (a long prompt read gives way at its next piece, #656
 +        BYIELD).  The entry is ordered by nothing (new False) and read by no co-read (no prompt).  -> the token for exit."""
-+        entry = [0, time.monotonic(), False, None, None]
++        # the fields of _take_control's entries; parked True: the resize needs the control lines, not a slot, so a read gives way with all slots busy too
++        entry = [0, time.monotonic(), False, None, None, True]
 +        with self.slot_cv:
 +            self.waiting += 1
 +            self.vram_waiters = getattr(self, "vram_waiters", 0) + 1
@@ -18293,7 +18294,7 @@ index 4e2238f06..88f8d5878 100644
                  self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
                  cards = out.get("cards")                     # #533 per-GPU free, keyed by CUDA device id (a card the command did not act on is reported too).
                  if isinstance(cards, str):
-@@ -1710,6 +1765,12 @@ class StrataEngine:
+@@ -1710,6 +1766,12 @@ class StrataEngine:
                          out["per_device"] = per
                  self.info["vram"] = out
                  return out
@@ -18306,7 +18307,7 @@ index 4e2238f06..88f8d5878 100644
              if time.time() > deadline:
                  raise EngineDied("the engine did not answer the VRAM command")
  
-@@ -2654,6 +2715,7 @@ class StrataEngine:
+@@ -2654,6 +2716,7 @@ class StrataEngine:
          admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
          yields, solo_again, refused, slot_read_so_far = 0, 0, 0, 0
          solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
@@ -18314,7 +18315,7 @@ index 4e2238f06..88f8d5878 100644
          admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
          image_drain_held = False
          try:
-@@ -2723,8 +2785,14 @@ class StrataEngine:
+@@ -2723,8 +2786,14 @@ class StrataEngine:
                      self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                      self._ctl_erred = False
                      def others():
@@ -18330,7 +18331,7 @@ index 4e2238f06..88f8d5878 100644
  
                      def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                          nonlocal reserved
-@@ -2736,7 +2804,11 @@ class StrataEngine:
+@@ -2736,7 +2805,11 @@ class StrataEngine:
                                      self.slot_busy[reserved] = True
                                      self.slot_claims.add(reserved)
                              if reserved is not None:
@@ -18343,7 +18344,7 @@ index 4e2238f06..88f8d5878 100644
                      def solo_progress(done: int, total: int | None):
                          if total is not None:
                              return
-@@ -3034,7 +3106,9 @@ class StrataEngine:
+@@ -3034,7 +3107,9 @@ class StrataEngine:
                              if reused0 is None:
                                  reused0 = (self.last or {}).get("reused")
                              prompt, left = list(ids) + out, int(max_new) - len(out)
@@ -18354,7 +18355,7 @@ index 4e2238f06..88f8d5878 100644
                              btrace("back to the solo path")
                              break
                          return
-@@ -3862,6 +3936,12 @@ class StrataEngine:
+@@ -3862,6 +3937,12 @@ class StrataEngine:
          """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
          a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
          EngineStuck when it still runs after all three."""
@@ -18367,7 +18368,7 @@ index 4e2238f06..88f8d5878 100644
          if self.proc is None:
              return
          try:
-@@ -3874,7 +3954,8 @@ class StrataEngine:
+@@ -3874,7 +3955,8 @@ class StrataEngine:
                      self.proc.stdin.write("STOP\nQUIT\n")
                      self.proc.stdin.flush()
                      self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
@@ -18377,7 +18378,7 @@ index 4e2238f06..88f8d5878 100644
                  except (OSError, ValueError, subprocess.TimeoutExpired):
                      self.proc.terminate()
                      self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
-@@ -3970,6 +4051,9 @@ class Vision:
+@@ -3970,6 +4052,9 @@ class Vision:
          # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
          self.max_tokens = self.token_limit(cfg)
          self.elastic = cfg.get("elastic") is True
@@ -18387,7 +18388,7 @@ index 4e2238f06..88f8d5878 100644
          # A resident CPU reader has its own serialized encoder process and never changes GPU memory.
          # GPU and elastic readers must still take the engine turn before encoding or changing residency.
          self.requires_engine_turn = bool(cfg.get("gpu")) or self.elastic
-@@ -4019,6 +4103,10 @@ class Vision:
+@@ -4019,6 +4104,10 @@ class Vision:
              args += ["--max-tokens", str(limit)]
          if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
              args += ["--min-tokens", str(cfg["min_tokens"])]
@@ -18398,7 +18399,7 @@ index 4e2238f06..88f8d5878 100644
          return args
  
      def _ensure_dir(self) -> bool:
-@@ -6202,7 +6290,10 @@ class Service:
+@@ -6202,7 +6291,10 @@ class Service:
              self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
          if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
              try:
@@ -18410,7 +18411,7 @@ index 4e2238f06..88f8d5878 100644
                  self.vision_held = True
                  print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                        f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
-@@ -6227,7 +6318,7 @@ class Service:
+@@ -6227,7 +6319,7 @@ class Service:
          if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
              # the CPU reader needs no VRAM: the cache takes back what it made room for
              try:
@@ -18419,7 +18420,7 @@ index 4e2238f06..88f8d5878 100644
              except ValueError as e:
                  print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
              self.vision_held = False
-@@ -6258,7 +6349,7 @@ class Service:
+@@ -6258,7 +6350,7 @@ class Service:
              v.unload()
              back = ""
              if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
@@ -18428,7 +18429,7 @@ index 4e2238f06..88f8d5878 100644
                  back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                          f"{out.get('expert_cache_full_mib')} MiB)")
              # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-@@ -6488,7 +6579,9 @@ class Service:
+@@ -6488,7 +6580,9 @@ class Service:
  
      vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
  
@@ -18439,7 +18440,7 @@ index 4e2238f06..88f8d5878 100644
          """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
          started with), applied between requests - a request that is running finishes first (up to wait_s).  Only an
          engine started with --vram-elastic (the config's "vram_elastic": true) can do it; it never resizes on its own.
-@@ -6497,10 +6590,23 @@ class Service:
+@@ -6497,10 +6591,23 @@ class Service:
              raise ValueError("this engine cannot resize its VRAM use")
          if not self.fifo.acquire(timeout=self.vram_wait_s):
              raise ModelBusy("a request is still running; try again when it has finished")
@@ -18466,7 +18467,7 @@ index 4e2238f06..88f8d5878 100644
              self.fifo.release()
              raise ModelBusy("a request is still running; try again when it has finished")
          if ctl is not None:
-@@ -6511,7 +6617,15 @@ class Service:
+@@ -6511,7 +6618,15 @@ class Service:
                  return {"status": "not loaded", "reserve_mib": reserve_mib,
                          "note": "applied when the model loads"}
              # an elastic encoder that runs keeps its VRAM on top of the asked reserve
@@ -18483,7 +18484,7 @@ index 4e2238f06..88f8d5878 100644
              self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
              print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
                    f"{out.get('expert_cache_full_mib')} MiB ({out.get('expert_slots')} experts)", flush=True)
-@@ -10058,8 +10172,11 @@ def make_handler(svc: Service):
+@@ -10058,8 +10173,11 @@ def make_handler(svc: Service):
                          raise ValueError("device: a CUDA device index (0 or more), or null for every card")
                      if d is not None and r is None:
                          raise ValueError("device needs an explicit reserve_mib to free")
@@ -18496,7 +18497,7 @@ index 4e2238f06..88f8d5878 100644
                      except EngineDied as e:
                          self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                      return
-@@ -12169,11 +12286,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -12169,11 +12287,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
              if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
                  vcfg["threads"] = pw_cap
              if vcfg.get("elastic") is True and layer_split_of(cfg):
@@ -18611,11 +18612,35 @@ index 3aaae11f0..c1149e473 100644
          for running in (False, True):
              with self.subTest(running=running):
 diff --git a/terminal/serve/test_vision_elastic.py b/terminal/serve/test_vision_elastic.py
-index b9bd543eb..f5384ed67 100644
+index b9bd543eb..973f0d9cd 100644
 --- a/terminal/serve/test_vision_elastic.py
 +++ b/terminal/serve/test_vision_elastic.py
-@@ -466,3 +466,52 @@ class OnDemandByDefault(unittest.TestCase):
+@@ -464,5 +464,76 @@ class OnDemandByDefault(unittest.TestCase):
+         self.assertEqual(apply_vision_defaults(c)["args"], self.BASE["args"])   # already asked for: untouched
  
+ 
++class VramWaitEntry(unittest.TestCase):
++    """A VRAM resize in the wait list (vram_wait_enter) must read like any other waiter: with one field short, a request whose long
++    prompt was being read when the picture reader gave its VRAM back got a 400 "not enough values to unpack"."""
++
++    def engine(self, busy):
++        import threading
++        from serve import server as S
++        e = S.StrataEngine.__new__(S.StrataEngine)
++        e.slot_cv, e.slot_busy, e.wait_lens, e.waiting = threading.Condition(), list(busy), [], 0
++        return e
++
++    def test_a_long_read_gives_way_to_a_resize(self):
++        for busy in ([False, False], [True, False], [True, True]):
++            e = self.engine(busy)
++            self.assertFalse(e._shorter_waiting(20000))
++            token = e.vram_wait_enter()
++            self.assertTrue(e._shorter_waiting(20000), busy)
++            e.vram_wait_exit(token)
++            self.assertFalse(e._shorter_waiting(20000))
++            self.assertEqual((e.waiting, e.wait_lens), (0, []))
++
++
  if __name__ == "__main__":
      unittest.main()
 +

@@ -9,9 +9,13 @@
   <img alt="每一版生产的读 prompt 与解码速度" src="speed-chart-light.png" width="100%">
 </picture>
 
-## 更新（2026-12-25）：Strata 0.2.42，以及更小的 gfx1030 卡（没有上生产）
+## 更新（2026-12-25）：生产换到 Strata 0.2.42，以及更小的 gfx1030 卡
 
-**结论：** 同一批补丁放到上游 **v0.2.42** 上（分支 [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242)，补丁 [`0020`](../patches/strata/README.md)），速度和 0.2.38 版持平，而且少于 40 个计算单元组（WGP）的 gfx1030 卡现在也能启动。生产仍用 0.2.38：两张 RX 6900 XT 换过去没有收益。
+**结论：** 同一批补丁放到上游 **v0.2.42** 上（分支 [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242)，补丁 [`0020`](../patches/strata/README.md)），速度和 0.2.38 版持平，而且少于 40 个计算单元组（WGP）的 gfx1030 卡现在也能启动。两个模型 12-25 都换到了这一版。在两张 RX 6900 XT 上没有变快。
+
+**顺带修了我们自己的一个 bug。** 看完图约 1 秒后到来的长 prompt 可能被拒绝，返回 HTTP 400（`not enough values to unpack`）。看图部分归还显存时，会往服务端的等待列表里放一条记录，这条记录少了一个字段。0.2.38 版（补丁 0018）也有这个 bug。在专门卡这个时刻的测试里，Qwen4 在 0.2.38 上 24 个请求被拒 14 个，修好的 0.2.42 是 0 个；Flash-Next 两版都没有被拒（E1318）。
+
+**回答没有变化。** 在 1,500 行的列表里查 40 次，逐个问：两版都是 Qwen4 错 3 题、Flash-Next 错 5 题，题目和错误答案都相同。两个同时问：Qwen4 都错 3 题，Flash-Next 在 0.2.38 上错 3 题、0.2.42 上错 2 题。
 
 **原来的问题。** 开着 `STRATA_HC_PERSIST_Q8=2` 和 `STRATA_HC_I8ONLY=1` 时，引擎在 V620 上启动就停（[报告](https://github.com/Niko1221/Strata/issues/10117)）。这个内核的所有块必须同时在卡上，而处理 8 个 token 的版本要 176 个以上向量寄存器，小卡只放得下 168 个。只要一个版本放不下，整个读法就被关掉，又没有别的权重可用。现在会保留放得下的最大长度，更长的拆开读；一个都放不下就加载 BF16 权重。日志会写明是哪种情况。
 
@@ -120,7 +124,7 @@ Qwen4 错的 3 题都是看图题，和不限制时是同样几题。**没有在
 
 | | |
 |---|---|
-| 引擎 | 12-23 起：上游 **0.2.38** + 补丁 0018（见上面的更新）。本行其余部分写的是它的前身，12-02 版 `strata-0217dec-10260374`：Strata 上游 **0.2.17** + 我们的补丁（[`patches/strata/`](../patches/strata/README.md)：0005 = 0001–0004 移植到 0.2.17（按需 DP 读、11-06 内核批、槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图、解码融合）加两个 int8 专家开关，0006 稠密读 prompt W8A8 int8，0007 双卡 DP 读直接共享本卡的 RoPE 表、不再每次在主机上重建，0008 解码：mode 9 专家核与 GDN 前置步融合，都逐位不变）；不再用 llama.cpp ggml（上游 0.2.16 起去掉 MMQ）；分支 `Vop3p/Strata:prod/0217dec` |
+| 引擎 | 12-25 起：上游 **0.2.42** + 补丁 0020（见上面的更新）。本行其余部分写的是它的前身，12-02 版 `strata-0217dec-10260374`：Strata 上游 **0.2.17** + 我们的补丁（[`patches/strata/`](../patches/strata/README.md)：0005 = 0001–0004 移植到 0.2.17（按需 DP 读、11-06 内核批、槽懒借 / hc 只存 int8 / 显存校准 / 弹性看图、解码融合）加两个 int8 专家开关，0006 稠密读 prompt W8A8 int8，0007 双卡 DP 读直接共享本卡的 RoPE 表、不再每次在主机上重建，0008 解码：mode 9 专家核与 GDN 前置步融合，都逐位不变）；不再用 llama.cpp ggml（上游 0.2.16 起去掉 MMQ）；分支 `Vop3p/Strata:prod/0217dec` |
 | 模型 | GSQ-RCO IQ3_S，上下文 262,144，KV int8 |
 | 两张卡 | 分层 27 / 21，稠密权重裁剪；**9,216 token 及以上**的 prompt 两张卡一起读（按需 DP）；看图编码器只在读图时借显存，并且只用一个硬件队列 |
 | 解码 | `--spec 3 --spec-min-p 0.6 --pipeline-windows 2 --lookup-max-t 8` + `STRATA_PIPELINE_LOOKUP_RUN=1`，两个槽（`--parallel 2 --batch-mtp`），贪心采样 |

@@ -17,7 +17,7 @@ llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP wi
 
 ## Tried 12-23, rolled back 12-24: tensor-parallel decode for a single request
 
-**Result:** both cards computing every layer together is faster on hard-to-predict text and slower on real agent sessions, so production is back on the pipelined layer split ([`prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch 0018). The code stays on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp).
+**Result:** both cards computing every layer together is faster on hard-to-predict text and slower on real agent sessions, so production went back to the pipelined layer split ([`prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch 0018). The code stays on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp).
 
 | tensor parallel against the layer split | change |
 |---|--:|
@@ -42,7 +42,7 @@ Two cold starts per arm. Session totals are normalised to the recorded reply len
 
 Data: [`turns`](../data/qwen4-35b-tp-turns-e1304.csv), [`load`](../data/qwen4-35b-tp-load-e1303.csv), [`pictures`](../data/qwen4-35b-picture-idle-e1306.csv), [`benchmark`](../data/qwen4-35b-benchmark-e1307.csv). The recorded sessions are private, so only their totals are given.
 
-## Update (2026-12-22): production on Strata 0.2.38
+## Update (2026-12-22): production on Strata 0.2.38 (since 12-25 on 0.2.42, same speed: [linux-dual-6900xt.md](linux-dual-6900xt.md))
 
 **Result:** Qwen4 (Q4_K_S) runs on upstream **v0.2.38** plus our patches (branch [`Vop3p/Strata:prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch [`0018`](../patches/strata/README.md)). Short prompts are read faster, the rest is the same.
 
