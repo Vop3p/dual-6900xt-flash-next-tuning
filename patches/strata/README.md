@@ -313,3 +313,18 @@ One diff against upstream tag `v0.2.42` = the tree of [`Vop3p/Strata:prod/v0242`
 - `hc_persist_parity --slices` compares a split read with a whole one on your card, without a model.
 
 **No patch 0019.** Tensor-parallel decode for a single Qwen4 request was here on 12-23 and was withdrawn on 12-24: slower in total on real agent sessions. The code is on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp) (half heads, weight slices and exchange kernels from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3), MIT); results in [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
+
+## `0021-glimmer-2x6900xt.patch` - Muse-Glimmer 1.5 30B on one or two RDNA2 cards (12-25)
+
+One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:glimmer-rdna2`](https://github.com/Vop3p/Strata/tree/glimmer-rdna2) at `8660c34b4`. Separate from `0020`: it changes the `strata-glimmer` engine and adds kernels to the library, so use its own source tree. Every switch is off by default. Numbers, switches and limits: [`docs/muse-glimmer.md`](../../docs/muse-glimmer.md); config: [`configs/muse-glimmer.json`](configs/muse-glimmer.json).
+
+```sh
+cmake -S engine -B build-q4_lite -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_HIP_WAVE32_GFX103=ON -DSTRATA_BUILD_TESTS=ON
+cmake --build build-q4_lite --target i8_rows_bench          # builds the kernels library the next step links
+cmake -S engine/src/glimmer -B build-glimmer -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DSTRATA_GLIMMER_KERNELS_LIB="$PWD/build-q4_lite/libstrata_kernels.a;$PWD/build-q4_lite/libstrata_core.a"
+cmake --build build-glimmer
+```
+
+From others: the attention follows [#10118](https://github.com/Niko1221/Strata/pull/10118) (WhatIsMyOldUserName), draft sampling (`STRATA_GLIMMER_DRAFT_SAMPLE`, not used in the config) uses the picker of [#11602](https://github.com/Niko1221/Strata/pull/11602) (petzlux), and the picture attention kernel is from [#11066](https://github.com/Niko1221/Strata/pull/11066) (AlligatorDan).

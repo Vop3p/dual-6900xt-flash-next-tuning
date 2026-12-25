@@ -119,6 +119,11 @@ start adopts the first start's conversations from the SSD (4K "10,375 tok/s"). D
 
 On a gfx1030 card with fewer than 40 WGPs (V620, W6800, RX 6800 / 6800 XT) use `Vop3p/Strata:prod/v0242` (`patches/strata/0020`, upstream 0.2.42), not `prod/v0238`: there `STRATA_HC_I8ONLY=1` ends the engine at start. Same speed as `prod/v0238` on 2x RX 6900 XT (E1316); production uses it since 12-25. `prod/v0238` can answer HTTP 400 to a long prompt right after a picture (E1318).
 
+Muse-Glimmer 1.5 30B (dense) uses its own engine and source tree: `Vop3p/Strata:glimmer-rdna2` = `patches/strata/0021` on upstream `464a7bde8`,
+config `patches/strata/configs/muse-glimmer.json`, numbers in `docs/muse-glimmer.md`. Check the engine log for the `STRATA_GLIMMER_DP` and
+`STRATA_GLIMMER_TP` lines: a line with "is off" means one card does the work. Do not retry: 15 drafts a round (slower than 7 on every text, E1329),
+int8 queries in the prompt attention (7% faster on the kernel, 13 times the error, E1324).
+
 ## Do not retry (measured, closed on this hardware)
 
 - Decode knobs alone: `--kv-resident` shrink, `--pipeline-windows 2` alone, other `--spec` / `--spec-min-p` pairs

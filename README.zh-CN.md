@@ -2,7 +2,7 @@
 
 [English](README.md) · 交互版时间线：[Flash-Next](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=zh) · [Qwen4-35B-A3B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/qwen4.html?lang=zh)（中文 / English） · 给 AI 助手看的：[`llms.txt`](llms.txt)、[`AGENTS.md`](AGENTS.md)
 
-在 AMD RX 6900 XT（RDNA2，gfx1030）上用 [Strata](https://github.com/Niko1221/Strata) 引擎跑 **Qwen3.8-Flash-Next（IQ3_S）** 的实测调优，另有 llama.cpp 跑稠密 27B 的一条线。所有数字都是下面这些机器上实测的，推算的会单独标明。
+在 AMD RX 6900 XT（RDNA2，gfx1030）上用 [Strata](https://github.com/Niko1221/Strata) 引擎跑 **Qwen3.8-Flash-Next（IQ3_S）**、**Qwen4-35B-A3B** 和 **Muse-Glimmer 1.5 30B** 的实测调优，另有 llama.cpp 跑稠密 27B 的一条线。所有数字都是下面这些机器上实测的，推算的会单独标明。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/now-zh-dark.png">
@@ -16,6 +16,7 @@
 | **2× RX 6900 XT，Linux**（Ryzen 5 5600X、128 GB、各 PCIe 4.0 x8） | **12-25 起：Strata 0.2.42 + 我们的补丁**（[`prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242)，补丁 0020；和 Qwen4 同一棵树）。以下是 12-23 在 0.2.38 版上测的（E1299），0.2.42 与它持平（E1316）：读 prompt 4K / 16K / 32K / 128K **1,344 / 2,901 / 3,160 / 3,429** tok/s，其后解码 **89 / 96 / 93 / 81**，改代码 / 改文档这类回复约 **190**（12-02 之前是 142）。此前这里写的解码 98–113 是 11-30 测的；12-02 版在 12-20 重测只有 89–94，所以不是版本变慢，是测试条件不同。相对 llama.cpp：解码约 4 倍、32K 读 prompt 约 11 倍 | [docs/linux-dual-6900xt.zh-CN.md](docs/linux-dual-6900xt.zh-CN.md)（现状）· [历史](docs/linux-history.zh-CN.md) |
 | **一张 RX 6000，Windows**（6800 / 6800 XT / 6900 XT / 6950 XT / 6700 XT） | 一个 PowerShell 脚本装好实测最快的配置（本机 Linux 生产源码的自编版）：16K 读 prompt **479 → 1,333**，解码 **28 → 44–46**（只用官方包：1,157） | [windows-rx6000/](windows-rx6000/README.md)（懒人包，英文）· [docs/windows-one-card.zh-CN.md](docs/windows-one-card.zh-CN.md)（怎么调出来的） |
 | **Strata 跑 Qwen4-35B-A3B**，双卡 | 12-25 起生产用 Strata 0.2.42（补丁 0020）。以下是 12-23 在 0.2.38 版上测的（E1299，Q4_K_S），0.2.42 与它持平（E1316）：读 prompt 4K / 16K / 32K / 128K **3,850 / 6,173 / 6,290 / 6,265** tok/s，其后解码 **174 / 165 / 161 / 150**（上下文窗口开 1M；和 Flash-Next 各行同一个 benchmark.py 口径，两次冷启动 × 每档两次，取中位数；12-17 版读纯文档：32K 4,972、128K 5,319）。单卡（12-20）：4K / 16K / 32K / 64K 2,817 / 3,254 / 3,311 / 3,353，解码 121–128（上下文窗口开 217K，同一套 benchmark.py prompt，**每档只测一次**）。以下是 12-04 在 UD-IQ4_XS 上测的，之后没有重测：同一批请求对 llama.cpp 读 1.0 / 2.0 / 4.1 倍、解码 1.65–2.7 倍，真实 agent 请求快 2.3–3.6 倍 | [docs/qwen4-35b.zh-CN.md](docs/qwen4-35b.zh-CN.md) · [补丁 0009–0020](patches/strata/README.md) |
+| **Strata 跑 Muse-Glimmer 1.5 30B**（稠密，IQ3_S），双卡 | 12-25 新增，Strata 标准基准（E1331）：读 4K / 16K **748 / 925** tok/s，其后写 **57 / 59**；上游 `main` 默认设置是 129 / 127 和 15 / 16。单卡：454 / 447 和 42 / 41。读 128K 764 tok/s（自己的测试，E1325）；一张截图编码 8.5 秒 | [docs/muse-glimmer.zh-CN.md](docs/muse-glimmer.zh-CN.md) · [补丁 0021](patches/strata/README.md) |
 | **llama.cpp 跑稠密 Qwen3.8-27B**，双卡 | 32K 读 prompt 731，解码短上下文 62 / 32K 44；8 个 RDNA2 llama.cpp 补丁 | [docs/27b-llamacpp.zh-CN.md](docs/27b-llamacpp.zh-CN.md) · [patches/llama.cpp/](patches/llama.cpp/README.md) |
 
 ## 其他
@@ -25,6 +26,7 @@
 - [data/](data/README.md)：每张图背后的数字（CSV）。
 - [bench/](bench/)：A/B 脚本（`run_ab.sh`、`benchmark.py`、`ab_compare.py`、`monitor_amd.py`），以及按实验编号存放的原始结果（`bench/results/eNNN/`）。
 - 这些机器发到上游的：
+  - Muse-Glimmer（2026-12-25）：[#11688](https://github.com/Niko1221/Strata/pull/11688)（基准）、[#11689](https://github.com/Niko1221/Strata/pull/11689)（`--draft-k 7`）、[#11690](https://github.com/Niko1221/Strata/pull/11690)（RDNA2 注意力）、[#11691](https://github.com/Niko1221/Strata/issues/11691)（双卡模式，先问要不要）；
   - 基准报告：[#10156](https://github.com/Niko1221/Strata/issues/10156)（Qwen4，Q4_K_S 与 UD-Q4_K_XL；2026-12-17）、[#5997](https://github.com/Niko1221/Strata/pull/5997)（双卡、单卡、Windows；2026-11-14）、#5454（0.2.11 + 补丁，已被取代）、#4602（0.2.7）、[#4012](https://github.com/Niko1221/Strata/pull/4012)（Windows）、[#3426](https://github.com/Niko1221/Strata/pull/3426)（0.2.0-beta）、#1927、#1657；
   - 引擎 PR：[#5984](https://github.com/Niko1221/Strata/pull/5984)（gfx103x 默认开 PcieAuto）；草稿 [#7519](https://github.com/Niko1221/Strata/pull/7519)（稠密读 prompt 改 W8A8 int8，32K +20%）、[#7854](https://github.com/Niko1221/Strata/pull/7854)（`STRATA_HC_PERSIST` 按 hc_lr 推导，给 Qwen4 用）、[#5474](https://github.com/Niko1221/Strata/pull/5474)、[#5475](https://github.com/Niko1221/Strata/pull/5475)、[#5476](https://github.com/Niko1221/Strata/pull/5476)（11-06 内核批）、[#5691](https://github.com/Niko1221/Strata/pull/5691)（显存校准）、[#5698](https://github.com/Niko1221/Strata/pull/5698)（编码器跳过预热）、[#5897](https://github.com/Niko1221/Strata/pull/5897)（看图编码器环境变量）、#5146；已合入或更早的 #4006（进了 0.2.12）、#4005、#3073、#3095、#3381、#3382；
   - DP 的发现贴在 [#5002](https://github.com/Niko1221/Strata/pull/5002)。
