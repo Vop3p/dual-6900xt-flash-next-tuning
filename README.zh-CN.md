@@ -1,6 +1,6 @@
 # 两张 2020 年的 RX 6900 XT：Qwen4-35B-A3B 128K 读 prompt 6,265 tok/s、解码 150–174 tok/s；Qwen3.8-Flash-Next 128K 读 3,429 tok/s，解码 81–96 tok/s，改写类约 190
 
-[English](README.md) · 交互版时间线：[Flash-Next](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=zh) · [Qwen4-35B-A3B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/qwen4.html?lang=zh)（中文 / English） · 给 AI 助手看的：[`llms.txt`](llms.txt)、[`AGENTS.md`](AGENTS.md)
+[English](README.md) · 交互版时间线：[Flash-Next](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=zh) · [Qwen4-35B-A3B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/qwen4.html?lang=zh) · [Muse-Glimmer 30B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/glimmer.html?lang=zh)（中文 / English） · 给 AI 助手看的：[`llms.txt`](llms.txt)、[`AGENTS.md`](AGENTS.md)
 
 在 AMD RX 6900 XT（RDNA2，gfx1030）上用 [Strata](https://github.com/Niko1221/Strata) 引擎跑 **Qwen3.8-Flash-Next（IQ3_S）**、**Qwen4-35B-A3B** 和 **Muse-Glimmer 1.5 30B** 的实测调优，另有 llama.cpp 跑稠密 27B 的一条线。所有数字都是下面这些机器上实测的，推算的会单独标明。
 

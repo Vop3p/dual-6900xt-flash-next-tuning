@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Muse-Glimmer 1.5 30B 调优时间线 · tuning timeline · 2× RX 6900 XT</title>
+<meta name="description" content="Measured tuning of the dense Muse-Glimmer 1.5 30B (GSQ-RCO IQ3_S) on one and two AMD RX 6900 XT (gfx1030) with Strata.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* layout: a sticky side column (title, language, sections, filters) beside the main column on wide screens; one column below 1100 px.
+   bilingual: every visible text exists as .zh and .en; html[data-lang] hides the other one. */
+:root{
+  --bg:#f5f6f4; --panel:#ffffff; --ink:#1b2321; --muted:#5d6966; --rule:#d9dedb;
+  --l-engine:#173f4f; --l-prompt:#2f7a8c; --l-decode:#6a5aa8; --l-stable:#b8691c; --l-drop:#9aa6a2;
+  --good:#2f7a4b; --good-soft:#dcefe2; --bad:#a13d2d; --bad-soft:#f4dfda; --flat:#5d6966; --flat-soft:#e8ebe9;
+  --f-body:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif; --f-data:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#121816; --panel:#1a2220; --ink:#e4ebe8; --muted:#9aa8a4; --rule:#2c3633;
+  --l-engine:#a9dbe8; --l-prompt:#5fb3c6; --l-decode:#a99be0; --l-stable:#e09a4f; --l-drop:#6f7c78;
+  --good:#6cc28c; --good-soft:#1e3326; --bad:#e2826f; --bad-soft:#3b221d; --flat:#9aa8a4; --flat-soft:#232c2a; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#121816; --panel:#1a2220; --ink:#e4ebe8; --muted:#9aa8a4; --rule:#2c3633;
+  --l-engine:#a9dbe8; --l-prompt:#5fb3c6; --l-decode:#a99be0; --l-stable:#e09a4f; --l-drop:#6f7c78;
+  --good:#6cc28c; --good-soft:#1e3326; --bad:#e2826f; --bad-soft:#3b221d; --flat:#9aa8a4; --flat-soft:#232c2a; color-scheme:dark}
+html[data-lang="zh"] .en, html[data-lang="en"] .zh{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65}
+.layout{max-width:1240px;margin:0 auto;padding:28px 20px 64px;display:grid;gap:32px}
+@media (min-width:1100px){.layout{grid-template-columns:260px minmax(0,1fr);gap:40px;align-items:start}
+  aside{position:sticky;top:24px}}
+aside{display:grid;gap:14px;min-width:0}
+main{display:grid;gap:40px;min-width:0}
+.eyebrow{font-family:var(--f-data);font-size:11.5px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase}
+h1{font-size:clamp(24px,3vw,30px);line-height:1.25;margin:0;font-weight:700;text-wrap:balance}
+h2{font-size:20px;margin:0;font-weight:700;line-height:1.35}
+p{margin:0;max-width:75ch}
+.panel p,.now-src,details p{max-width:none}
+section{display:grid;gap:12px;min-width:0;scroll-margin-top:16px}
+.lede{color:var(--muted);font-size:14px}
+.toggle{display:inline-flex;border:1px solid var(--rule);border-radius:999px;overflow:hidden;width:max-content}
+.toggle button{font:inherit;font-size:13px;padding:3px 12px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.toggle button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+.toggle button:focus-visible,.filters button:focus-visible,nav a:focus-visible{outline:2px solid var(--l-prompt);outline-offset:2px}
+nav{display:grid;gap:2px;font-size:13.5px}
+nav a{color:var(--muted);text-decoration:none;padding:2px 0}
+nav a:hover{color:var(--ink)}
+@media (max-width:1099px){nav{display:none}}
+.panel{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:16px 18px;display:grid;gap:12px;min-width:0}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex:none}
+.chart{overflow-x:auto;position:relative}
+.chart svg{display:block;width:100%;height:auto;min-width:640px}
+.chart text{font-family:var(--f-data);font-size:11px;fill:var(--muted)}
+.swipe{display:none;font-size:12px;color:var(--muted)}
+@media (max-width:700px){.swipe{display:block}}
+.tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:6px 10px;font-size:12.5px;line-height:1.5;box-shadow:0 2px 10px rgba(0,0,0,.12);white-space:nowrap;display:none;z-index:2}
+.tip b{display:block;font-size:12.5px}
+.tip span{display:flex;align-items:center;gap:6px;font-family:var(--f-data);font-size:12px}
+.now-sub{margin-top:-4px;color:var(--muted);font-size:14px}
+.now2{display:grid;grid-template-columns:1.2fr 1fr;gap:12px}
+.now2 .grp{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:12px 16px 14px;display:grid;gap:6px;min-width:0}
+.now2 .lbl{font-size:13px;color:var(--muted);font-weight:500}
+.now2 .row{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:12px}
+.now2 .row div{display:grid;gap:0}
+.now2 b{font-variant-numeric:tabular-nums;font-size:34px;font-weight:700;line-height:1.15}
+.now2 small{color:var(--muted);font-size:12.5px;line-height:1.4}
+@media (max-width:640px){.now2{grid-template-columns:1fr}.now2 b{font-size:28px}}
+.now-more summary{cursor:pointer;color:var(--muted);font-size:13px}
+.filters{display:flex;flex-wrap:wrap;gap:8px}
+.filters button{font:inherit;font-size:13px;padding:4px 12px;border-radius:999px;border:1px solid var(--rule);background:var(--panel);color:var(--ink);cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+.filters button[aria-pressed="false"]{opacity:.45}
+.tl{display:grid;gap:0;position:relative}
+.day{font-family:var(--f-data);font-size:13px;color:var(--muted);padding:18px 0 8px 0;letter-spacing:.04em}
+.step{display:grid;grid-template-columns:64px 18px minmax(0,1fr);gap:12px;align-items:start}
+.step .t{font-family:var(--f-data);font-size:12.5px;color:var(--muted);text-align:right;padding-top:14px;font-variant-numeric:tabular-nums}
+.rail{position:relative;align-self:stretch}
+.rail::before{content:"";position:absolute;left:8px;top:0;bottom:0;width:2px;background:var(--rule)}
+.rail i{position:absolute;left:3px;top:16px;width:12px;height:12px;border-radius:50%;border:2px solid var(--panel)}
+.card{background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:12px 14px;margin-bottom:10px;display:grid;gap:6px;min-width:0}
+.card.drop{background:transparent;border-style:dashed}
+.card h3{margin:0;font-size:15px;display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;line-height:1.45}
+.lane{font-size:11.5px;font-family:var(--f-data);padding:0 7px;border-radius:3px;color:var(--panel);white-space:nowrap}
+.why{color:var(--muted);font-size:13.5px}
+.res{display:flex;flex-wrap:wrap;gap:6px}
+.pill{font-family:var(--f-data);font-size:12px;padding:1px 8px;border-radius:999px}
+.pill.up{background:var(--good-soft);color:var(--good)}
+.pill.down{background:var(--bad-soft);color:var(--bad)}
+.pill.flat{background:var(--flat-soft);color:var(--flat)}
+.closed{display:grid;gap:8px;font-size:14px;margin:0;padding-left:20px;max-width:90ch}
+.foot{font-size:12.5px;color:var(--muted)}
+code{font-family:var(--f-data);font-size:.92em}
+@media (max-width:520px){.step{grid-template-columns:44px 18px minmax(0,1fr)}.layout{padding-inline:16px}}
+.pages{display:flex;gap:6px;margin:10px 0 12px}.pages a{flex:1;text-align:center;padding:6px 8px;border:1px solid var(--rule);border-radius:6px;color:var(--muted);text-decoration:none;font-size:13.5px}.pages a[aria-current]{color:var(--ink);border-color:var(--ink);font-weight:600}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside>
+  <div class="eyebrow">AiBox · 2× RX 6900 XT · Muse-Glimmer 1.5 30B GSQ-RCO IQ3_S · 12-24 → 12-25</div>
+  <h1><span class="zh">Muse-Glimmer 调优时间线</span><span class="en">Muse-Glimmer tuning timeline</span></h1>
+  <div class="pages"><a href="./">Flash-Next</a><a href="qwen4.html">Qwen4-35B-A3B</a><a href="glimmer.html" aria-current="page">Muse-Glimmer 30B</a></div>
+  <p class="lede"><span class="zh">这是个 30B 稠密模型，每个字都要读完全部权重。上游引擎在 RX 6900 XT 上走的是后备内核，两天里把乘法、注意力和双卡分工逐个换掉。虚线框是试过但没采用的方向。</span><span class="en">A dense 30B model: every token reads all the weights. On an RX 6900 XT the upstream engine runs fallback kernels; over two days the matrix products, the attention and the work split between the cards were replaced one by one. Dashed cards are directions tried and not adopted.</span></p>
+  <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
+  <nav aria-label="Sections">
+    <a href="#now-gl"><span class="zh">现在</span><span class="en">Now</span></a>
+    <a href="#steps-gl"><span class="zh">每一步</span><span class="en">Every step</span></a>
+    <a href="#closed"><span class="zh">已经到底的方向</span><span class="en">Closed directions</span></a>
+    <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning">GitHub ↗</a>
+  </nav>
+</aside>
+
+<main>
+<section id="now-gl">
+  <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Muse-Glimmer 1.5 30B IQ3_S</h2>
+  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:glimmer-rdna2（补丁 0021）· Strata 标准基准，温度 1，思考 xhigh（E1331）</span><span class="en">Branch Vop3p/Strata:glimmer-rdna2 (patch 0021) · Strata standard benchmark, temperature 1, reasoning xhigh (E1331)</span></p>
+  <div class="now2">
+    <div class="grp"><span class="lbl"><span class="zh">双卡，读 prompt tok/s</span><span class="en">two cards, prompt tok/s</span></span>
+      <div class="row"><div><b>748</b><small>4K</small></div><div><b>925</b><small>16K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">双卡，解码 tok/s</span><span class="en">two cards, decode tok/s</span></span>
+      <div class="row"><div><b>64</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>57</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>59</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">单卡，读 prompt tok/s</span><span class="en">one card, prompt tok/s</span></span>
+      <div class="row"><div><b>454</b><small>4K</small></div><div><b>447</b><small>16K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">单卡，解码 tok/s</span><span class="en">one card, decode tok/s</span></span>
+      <div class="row"><div><b>47</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>42</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>41</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">上游 main 双卡（默认设置），读</span><span class="en">upstream main, two cards (defaults), prompt</span></span>
+      <div class="row"><div><b>129</b><small>4K</small></div><div><b>127</b><small>16K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">上游 main 双卡（默认设置），解码</span><span class="en">upstream main, two cards (defaults), decode</span></span>
+      <div class="row"><div><b>17</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>15</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>16</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
+  </div>
+  <p class="foot now-src"><span class="zh">每格三次请求取中位；双卡跑了两次，相差不到 1%，这里是第一次。main 只跑一次，用默认的每轮猜 15 个，在这张卡上偏慢；关草稿的 main 没在这套里测。检查题四次都是 11/12。读 128K 764 tok/s 是另一套贪心测试（E1325）。数据：data/muse-glimmer-standard-e1331.csv</span><span class="en">Medians of three requests. Two cards ran twice, less than 1% apart; the first run is shown. main ran once with its default 15 drafts a round, which is slow on this card; main without drafts was not run in this suite. Sanity checks 11/12 in all four runs. The 764 tok/s at 128K comes from a separate greedy test (E1325). Data: data/muse-glimmer-standard-e1331.csv</span></p>
+</section>
+
+<section id="steps-gl">
+  <h2><span class="zh">每一步</span><span class="en">Every step</span></h2>
+  <div class="filters" id="filters" role="group" aria-label="Filter by line of attack / 按思路筛选"></div>
+  <div class="tl" id="tl-q4"></div>
+</section>
+
+<section id="closed">
+  <h2><span class="zh">已经到底的方向（别再试）</span><span class="en">Closed directions (do not retry)</span></h2>
+  <ul class="closed zh">
+    <li><b>每轮猜 15 个：</b>在每种内容上都比猜 7 个慢（E1329）。</li>
+    <li><b>注意力的查询也用 int8：</b>单核只再快 7%，误差大 13 倍（E1324）。</li>
+    <li><b>逐字注意力按头分给两张卡：</b>只快 1.03–1.12 倍，按输出行切才有用（E1326）。</li>
+    <li><b>一个线程管一行的 int8 乘法核：</b>分散取数拖慢，改成一个线程管一段连续数据（E1329）。</li>
+  </ul>
+  <ul class="closed en">
+    <li><b>15 drafts a round:</b> slower than 7 on every kind of text (E1329).</li>
+    <li><b>int8 queries in the attention:</b> the kernel gains only 7% more, with 13 times the error (E1324).</li>
+    <li><b>Splitting the decode attention by heads over two cards:</b> only 1.03–1.12x; splitting by output rows is what helps (E1326).</li>
+    <li><b>An int8 kernel with one lane per row:</b> held back by scattered reads; one lane per run of consecutive values replaced it (E1329).</li>
+  </ul>
+</section>
+
+<p class="foot"><span class="zh">实验编号（E…）对应作者的实验日志（未公开）。说明见 docs/muse-glimmer.zh-CN.md；上游 #11688（基准）、#11689、#11690（PR）、#11691（双卡模式）。</span><span class="en">Experiment IDs (E…) refer to the author’s lab notebook (not public). See docs/muse-glimmer.md; upstream #11688 (benchmark), #11689 and #11690 (PRs), #11691 (two-card modes).</span></p>
+</main>
+</div>
+
+<script>
+window.PAGE_TITLE=["Muse-Glimmer 1.5 30B 调优时间线 · 2× RX 6900 XT","Muse-Glimmer 1.5 30B tuning timeline · 2x RX 6900 XT"];
+const NS="http://www.w3.org/2000/svg";
+function el(t,a,txt){const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+const fmt=v=>v>=1000?v.toLocaleString('en-US'):String(v);
+let LANG='zh';
+const L2=p=>Array.isArray(p)?p[LANG==='en'?1:0]:p;   // [zh, en] or a plain string
+
+// production states on the speed chart; k = [zh, en] label (two lines), p4/p32/p128 prompt tok/s, d decode tok/s
+const M=[];
+const SPEED_SER=[['p4','var(--l-stable)',['4K','4K']],['p32','var(--l-prompt)',['32K–37K','32K–37K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
+
+function tooltip(box){const t=document.createElement('div');t.className='tip';box.append(t);return t;}
+function drawSpeedOn(id,M,SER,PMAX,PTICKS,DMIN,DSPAN,DTICKS){
+  const box=document.getElementById(id);box.innerHTML='';
+  const W=960,L=52,R=70,PT=22,PB=236,DT=270,DB=380,H=452;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':LANG==='en'?'Prompt and decode tok/s at each production state':'各生产状态的读 prompt 与解码速度'});
+  const xs=i=>L+18+(W-L-R-36)*i/(M.length-1);
+  const yp=v=>PT+(PB-PT)*(1-v/PMAX), yd=v=>DT+(DB-DT)*(1-(v-DMIN)/DSPAN);
+  PTICKS.forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yp(v),y2:yp(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-8,y:yp(v)+4,'text-anchor':'end'},fmt(v)));});
+  DTICKS.forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yd(v),y2:yd(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-8,y:yd(v)+4,'text-anchor':'end'},String(v)));});
+  svg.append(el('text',{x:L,y:PT-8,style:'font-size:11.5px'},LANG==='en'?'prompt tok/s':'读 prompt tok/s'));
+  svg.append(el('text',{x:L,y:DT-10,style:'font-size:11.5px'},LANG==='en'?'decode tok/s':'解码 tok/s'));
+  M.forEach((m,i)=>L2(m.k).split('\n').forEach((s,j)=>svg.append(el('text',{x:xs(i),y:DB+20+j*13+(i%2)*30,'text-anchor':'middle',style:'font-size:10px'},s))));
+  const ends=[];
+  SER.forEach(([key,col,name])=>{
+    const y=key==='d'?yd:yp; let last=null, end=null;
+    M.forEach((m,i)=>{const v=m[key]; if(v==null) return;
+      if(last){const at={x1:xs(last.i),y1:y(last.v),x2:xs(i),y2:y(v),stroke:col,'stroke-width':2}; if(i-last.i>1) at['stroke-dasharray']='4 4'; svg.append(el('line',at));}
+      last={i,v}; end={i,v};});
+    M.forEach((m,i)=>{const v=m[key]; if(v==null) return; svg.append(el('circle',{cx:xs(i),cy:y(v),r:3.6,fill:col,stroke:'var(--panel)','stroke-width':1.5}));});
+    let ly=y(end.v)+4; while(ends.some(e=>e.i===end.i&&Math.abs(e.y-ly)<13)) ly+=1; ends.push({i:end.i,y:ly});
+    svg.append(el('text',{x:xs(end.i)+8,y:ly,style:`fill:${col};font-size:11.5px;font-weight:500`},fmt(end.v)));
+  });
+  const cross=el('line',{x1:0,x2:0,y1:PT,y2:DB,stroke:'var(--muted)','stroke-dasharray':'2 3',visibility:'hidden'});svg.append(cross);
+  box.append(svg);
+  const tip=tooltip(box);
+  M.forEach((m,i)=>{const w=(W-L-R-36)/(M.length-1);
+    const hit=el('rect',{x:xs(i)-w/2,y:PT,width:w,height:DB-PT,fill:'transparent'});
+    const show=ev=>{cross.setAttribute('x1',xs(i));cross.setAttribute('x2',xs(i));cross.setAttribute('visibility','visible');
+      tip.innerHTML=`<b>${L2(m.k).replace('\n',' · ')}</b>`+SER.map(([key,col,name])=>`<span><i class="dot" style="background:${col}"></i>${L2(name)}: ${m[key]==null?(LANG==='en'?'not measured':'没测'):fmt(m[key])}</span>`).join('');
+      tip.style.display='block';const r=box.getBoundingClientRect(),sr=svg.getBoundingClientRect();const px=(xs(i)/W)*sr.width+(sr.left-r.left)+box.scrollLeft;
+      tip.style.left=Math.min(px+12,box.scrollWidth-tip.offsetWidth-4)+'px';tip.style.top='8px';};
+    hit.addEventListener('mouseenter',show);hit.addEventListener('focus',show);
+    hit.addEventListener('mouseleave',()=>{tip.style.display='none';cross.setAttribute('visibility','hidden');});
+    svg.append(hit);});
+}
+
+// one card / helper / split at 32K (E388, E388a): grouped bars, prompt and decode
+function drawSpeed(){drawSpeedOn('speed',M,SPEED_SER,3600,[0,600,1200,1800,2400,3000,3600],20,90,[20,40,60,80,100]);}
+// Qwen4-35B-A3B on the same machine; same fields as M
+const MQ4=[];
+const Q4_SER=[['p4','var(--l-stable)',['4K','4K']],['p32','var(--l-prompt)',['32K','32K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
+function drawQ4Speed(){drawSpeedOn('q4speed',MQ4,Q4_SER,7000,[0,1000,2000,3000,4000,5000,6000,7000],60,100,[60,80,100,120,140,160]);}
+function drawModes(){
+  const box=document.getElementById('modes');box.innerHTML='';
+  const MODES=[['单卡','one card'],['helper','helper'],['双卡分层','layer split']];
+  const SER=[['var(--l-drop)',[502,503,767],[48.0,66.5,65.0]],['var(--l-prompt)',[1102,1103,1619],[51.6,74.9,74.6]],['var(--l-engine)',[1174,1173,1714],[50.9,75.2,68.8]],['var(--l-decode)',[null,null,1707],[null,null,82.3]]];
+  const W=900,H=320,T=52,B=34,GAP=48,PW=(W-GAP)/2;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`});
+  function panel(x0,title,idx,max,ticks){
+    const L=x0+46,R=x0+PW-6,y=v=>T+(H-T-B)*(1-v/max);
+    svg.append(el('text',{x:L,y:14,style:'font-size:11.5px'},title));
+    ticks.forEach(v=>{svg.append(el('line',{x1:L,x2:R,y1:y(v),y2:y(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:y(v)+4,'text-anchor':'end'},fmt(v)));});
+    const gw=(R-L)/MODES.length, bw=Math.min(34,(gw-14)/4);
+    MODES.forEach((m,i)=>{
+      const n=SER.filter(s=>(idx===0?s[1]:s[2])[i]!=null).length, x0g=L+gw*i+(gw-n*bw)/2; let j=0;
+      svg.append(el('text',{x:L+gw*i+gw/2,y:H-B+18,'text-anchor':'middle',style:'font-size:11.5px'},L2(m)));
+      SER.forEach(([col,pv,dv])=>{const v=(idx===0?pv:dv)[i]; if(v==null) return;
+        const x=x0g+bw*j++;
+        svg.append(el('rect',{x:x+1,y:y(v),width:bw-2,height:y(0)-y(v),fill:col,rx:2}));
+        const lx=x+bw/2+3.5, ly=y(v)-5;   // values read upwards above each bar, so neighbours never collide
+        svg.append(el('text',{x:lx,y:ly,transform:`rotate(-90 ${lx} ${ly})`,style:`fill:${col};font-size:10.5px`},idx===0?fmt(v):v.toFixed(1)));});
+    });
+  }
+  panel(0,LANG==='en'?'prompt tok/s (32K)':'读 prompt tok/s（32K）',0,2000,[0,500,1000,1500,2000]);
+  panel(PW+GAP,LANG==='en'?'decode tok/s (32K)':'解码 tok/s（32K）',1,90,[0,30,60,90]);
+  box.append(svg);
+}
+
+// one RX 6900 XT under Windows 11, standard benchmark runs of PR #4012: prompt 4K / 16K (upper), decode 4K (lower)
+function drawWin(){
+  const box=document.getElementById('win1x');box.innerHTML='';
+  const W1=[
+    {k:['开箱默认','setup defaults'],p4:452,p16:479,d:28.3},
+    {k:['显示器→核显','monitor → iGPU'],p4:445,p16:470,d:29.1},
+    {k:['保留 1536\n+ KV 常驻','reserve 1536\n+ KV resident'],p4:467,p16:489,d:33.3},
+    {k:['+ 开关组\n（去 SH_STREAM）','+ switches\n(no SH_STREAM)'],p4:591,p16:798,d:35.4},
+    {k:['+ Windows\nrocBLAS 表','+ Windows\nrocBLAS table'],p4:595,p16:799,d:35.5},
+    {k:['pcie-frac 0.2\n+ prefill 8192','pcie-frac 0.2\n+ prefill 8192'],p4:586,p16:1076,d:42.3},
+    {k:['main + #4005\n+ prefill 8192','main + #4005\n+ prefill 8192'],p4:809,p16:1125,d:45.5},
+  ];
+  const W=900,H=470,L=56,R=24,PT=20,PB=250,DT=286,DB=380;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`});
+  const xs=i=>L+40+(W-L-R-80)*i/(W1.length-1);
+  const yp=v=>PT+(PB-PT)*(1-v/1200), yd=v=>DT+(DB-DT)*(1-(v-20)/30);
+  [0,300,600,900,1200].forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yp(v),y2:yp(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:yp(v)+4,'text-anchor':'end'},fmt(v)));});
+  [20,30,40,50].forEach(v=>{svg.append(el('line',{x1:L,x2:W-R,y1:yd(v),y2:yd(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:yd(v)+4,'text-anchor':'end'},String(v)));});
+  svg.append(el('text',{x:L,y:PT-6,style:'font-size:11.5px'},LANG==='en'?'prompt tok/s':'读 prompt tok/s'));
+  svg.append(el('text',{x:L,y:DT-8,style:'font-size:11.5px'},LANG==='en'?'decode tok/s':'解码 tok/s'));
+  W1.forEach((m,i)=>L2(m.k).split('\n').forEach((ln,j)=>svg.append(el('text',{x:xs(i),y:DB+24+j*14,'text-anchor':'middle',style:'font-size:11px'},ln))));
+  [['p4','var(--l-stable)',yp,16],['p16','var(--l-prompt)',yp,-9],['d','var(--l-decode)',yd,-9]].forEach(([key,col,y,dy])=>{
+    W1.forEach((m,i)=>{if(i>0){const at={x1:xs(i-1),y1:y(W1[i-1][key]),x2:xs(i),y2:y(m[key]),stroke:col,'stroke-width':2}; if(i===W1.length-1) at['stroke-dasharray']='5 4'; svg.append(el('line',at));}});
+    W1.forEach((m,i)=>{svg.append(el('circle',{cx:xs(i),cy:y(m[key]),r:3.5,fill:col}));
+      svg.append(el('text',{x:xs(i),y:y(m[key])+dy,'text-anchor':'middle',style:`fill:${col};font-size:10.5px`},fmt(m[key])));});
+  });
+  box.append(svg);
+}
+
+const LANES={engine:[['引擎选择','engine'],'var(--l-engine)'],prompt:[['读 prompt','prompt'],'var(--l-prompt)'],decode:[['解码','decode'],'var(--l-decode)'],stable:[['稳定性','stability'],'var(--l-stable)'],drop:[['试过没采用','tried, not adopted'],'var(--l-drop)']};
+// [day, time, lane, [title zh, en], [why zh, en], [[[effect zh, en], up|down|flat]...]]
+const S=[];
+// Qwen4-35B-A3B on the same machine; same fields as S
+const SQ=[
+ ["12-24", "", "engine", ["初测上游引擎（E1317）", "first run of the upstream engine (E1317)"], ["先看原样能跑多快", "how fast is it as it comes?"], [[["双卡读约 130，写 18–38 tok/s", "two cards: prompt about 130, decode 18–38 tok/s"], "flat"]]],
+ ["12-25", "", "prompt", ["读 prompt 的乘法改用 int8（E1320）", "prompt matrix products in int8 (E1320)"], ["这张卡没有矩阵核，原来先展开成浮点再算", "no matrix cores here; the weights were expanded to floats first"], [[["单卡读 4K 116 → 412 tok/s", "one card, 4K prompt 116 → 412 tok/s"], "up"]]],
+ ["12-25", "", "prompt", ["两张卡轮流读 prompt 的块（E1322）", "the cards take prompt chunks in turn (E1322)"], ["每张卡都放得下整个模型，可以同时干活", "each card holds the whole model, so both can work at once"], [[["双卡读 4K 约 790 tok/s，约 1.9 倍", "two cards, 4K about 790 tok/s, about 1.9x"], "up"], [["输出和单卡相同", "same output as one card"], "flat"]]],
+ ["12-25", "", "prompt", ["RDNA2 注意力核（E1324、E1325）", "RDNA2 attention kernel (E1324, E1325)"], ["prompt 越长读得越慢，卡在注意力", "reading slowed with length: the attention"], [[["读 16K 577 → 1,018，128K 190 → 764 tok/s", "16K 577 → 1,018, 128K 190 → 764 tok/s"], "up"], [["NLL 差不超过 0.003", "NLL within 0.003"], "flat"]]],
+ ["12-25", "", "decode", ["两张卡一起写，各算一半输出行（E1326、E1327）", "both cards decode, half the output rows each (E1326, E1327)"], ["写字原来只用一张卡", "decode used one card"], [[["不开草稿，4K 之后 27.5 → 45 tok/s（含新注意力核）", "no drafts, after 4K 27.5 → 45 tok/s (with the new attention)"], "up"]]],
+ ["12-25", "", "decode", ["草稿和验证只读一遍权重（E1328、E1329）", "drafts and verification read the weights once (E1328, E1329)"], ["原来的核一次最多算 3 列，猜 15 个要读 6 遍", "the old kernel does 3 columns at a time, so 15 drafts read the weights 6 times"], [[["一轮 84 → 42 毫秒", "a round 84 → 42 ms"], "up"], [["每轮猜 7 个：短文 66，代码 85–108 tok/s", "7 drafts a round: prose 66, code 85–108 tok/s"], "up"]]],
+ ["12-25", "", "drop", ["采样草稿（E1330）", "sampled drafts (E1330)"], ["温度 1 时让草稿也按概率抽", "at temperature 1, let the drafter sample too"], [[["平均 +8.5%，但区间 +0.8% 到 +16.6%，没有默认打开", "+8.5% on average, but the range is +0.8% to +16.6%; left off"], "flat"]]],
+ ["12-25", "", "engine", ["Strata 标准基准（E1331）", "Strata standard benchmark (E1331)"], ["和上游主干同一天、同一套题比", "same day, same suite as upstream main"], [[["整套用时 16 分 16 秒 → 3 分 9 秒", "whole suite 16 min 16 s → 3 min 9 s"], "up"]]],
+ ["12-25", "", "stable", ["上线前验收（E1332）", "acceptance test (E1332)"], ["长对话、工具、看图、连续混合运行", "long chat, tools, pictures, a mixed run"], [[["68 个请求没有出错或停转", "68 requests, no error, no stall"], "up"], [["从末尾删掉超过约 2,000 token 会整段重读", "removing more than about 2,000 tokens from the end reads everything again"], "down"]]],
+ ["12-25", "", "engine", ["看图放到卡 1，用完释放（E1334）", "pictures on card 1, freed afterwards (E1334)"], ["CPU 看一张截图要 41 秒", "the CPU needs 41 s for a screenshot"], [[["截图编码 41.5 → 8.5 秒", "screenshot encode 41.5 → 8.5 s"], "up"]]],
+];
+const on=new Set(Object.keys(LANES));
+// grouped bars: groups = [[zh,en]...]; series = [[[zh,en] name, colour, prompt[], decode[]]...]; panels = [[title zh/en, 'p'|'d', max, ticks]...]
+function drawBars(id,groups,series,panels){
+  const box=document.getElementById(id);box.innerHTML='';
+  const W=900,H=320,T=52,B=34,GAP=48,PW=(W-GAP*(panels.length-1))/panels.length;
+  const svg=el('svg',{viewBox:`0 0 ${W} ${H}`});
+  panels.forEach(([title,key,max,ticks],pi)=>{
+    const x0=pi*(PW+GAP),L=x0+46,R=x0+PW-6,y=v=>T+(H-T-B)*(1-v/max);
+    svg.append(el('text',{x:L,y:14,style:'font-size:11.5px'},L2(title)));
+    ticks.forEach(v=>{svg.append(el('line',{x1:L,x2:R,y1:y(v),y2:y(v),stroke:'var(--rule)'}));svg.append(el('text',{x:L-6,y:y(v)+4,'text-anchor':'end'},fmt(v)));});
+    const gw=(R-L)/groups.length, bw=Math.min(30,(gw-10)/series.length);
+    groups.forEach((g,i)=>{
+      const vals=series.map(s=>(key==='p'?s[2]:s[3])[i]); const n=vals.filter(v=>v!=null).length, xg=L+gw*i+(gw-n*bw)/2; let j=0;
+      L2(g).split('\n').forEach((t,li)=>svg.append(el('text',{x:L+gw*i+gw/2,y:H-B+16+li*13,'text-anchor':'middle',style:'font-size:11px'},t)));
+      series.forEach(([nm,col],si)=>{const v=vals[si]; if(v==null) return; const x=xg+bw*j++;
+        svg.append(el('rect',{x:x+1,y:y(v),width:bw-2,height:y(0)-y(v),fill:col,rx:2}));
+        const lx=x+bw/2+3.5, ly=y(v)-5;
+        svg.append(el('text',{x:lx,y:ly,transform:`rotate(-90 ${lx} ${ly})`,style:`fill:${col};font-size:10.5px`},key==='p'?fmt(v):v.toFixed(1)));});
+    });
+  });
+  box.append(svg);
+}
+function drawPipe(){drawBars('pipe',['4K','7K','8K','12K','14K','16K','20K','32K'],
+  [[['不设','off'],'var(--l-drop)',[1049,null,1158,1343,null,1519,null,1794],[]],['1536','var(--l-stable)',[806,null,1342,1501,null,1591,null,1794],[]],['3072','var(--l-prompt)',[1059,1145,1349,1467,1495,1522,1646,1791],[]],[['1600 + 下限 4096','1600 + floor 4096'],'var(--l-decode)',[1053,1237,1342,1516,1551,1589,1681,null],[]]],
+  [[['读 prompt tok/s（两卡分层，E613 / E617）','prompt tok/s (layer split, E613 / E617)'],'p',2000,[0,500,1000,1500,2000]]]);}
+function drawOne(){drawBars('one',['4K','8K','16K','32K'],
+  [[['去 SH_STREAM','no SH_STREAM'],'var(--l-drop)',[1056,1227,1240,1238],[50.1,50.2,49.2,49.5]],[['生产开关组','production'],'var(--l-prompt)',[1057,1224,1240,1240],[53.8,54.0,52.5,52.1]],['+ KVA','var(--l-decode)',[1055,1226,1363,1434],[53.8,54.2,51.5,50.4]]],
+  [[['读 prompt tok/s（一张卡）','prompt tok/s (one card)'],'p',1600,[0,400,800,1200,1600]],[['解码 tok/s（一张卡）','decode tok/s (one card)'],'d',60,[0,20,40,60]]]);}
+
+function drawStd(){const G=[['开箱\n两卡','default\ntwo cards'],['原版包\n两卡','release\ntwo cards'],['补丁\n两卡','patched\ntwo cards'],['补丁+裁剪\n两卡','patched+trim\ntwo cards'],['开箱\n一卡','default\none card'],['原版包\n一卡','release\none card'],['补丁\n一卡','patched\none card'],['补丁+KVA\n一卡','patched+KVA\none card']],S=[['4K','var(--l-stable)',[462,829,1021,1032,476,859,1023,1026],[54.4,66.0,72.4,79.0,42.5,47.5,44.9,43.6]],['16K','var(--l-prompt)',[644,1356,1585,1606,505,1100,1232,1345],[56.7,74.0,73.2,71.9,41.4,45.1,49.1,45.5]]];
+  drawBars('std',G,S,[[['读 prompt tok/s','prompt tok/s'],'p',1800,[0,600,1200,1800]]]);
+  drawBars('std2',G,S,[[['解码 tok/s（采样）','decode tok/s (sampled)'],'d',90,[0,30,60,90]]]);}
+
+function drawFilters(){
+  const F=document.getElementById('filters');F.innerHTML='';
+  Object.entries(LANES).forEach(([k,[name,col]])=>{const b=document.createElement('button');b.type='button';b.setAttribute('aria-pressed',on.has(k));
+    b.innerHTML=`<i class="dot" style="background:${col}"></i>${L2(name)}`;b.onclick=()=>{on.has(k)?on.delete(k):on.add(k);b.setAttribute('aria-pressed',on.has(k));drawSteps();};F.append(b);});
+}
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+function drawSteps(){drawStepsOn('tl',S);drawStepsOn('tl-q4',SQ);}
+function drawStepsOn(id,S){
+  const tl=document.getElementById(id);if(!tl)return;tl.innerHTML='';let day=null;
+  S.filter(s=>on.has(s[2])).sort((a,b)=>(a[0]+a[1]).localeCompare(b[0]+b[1])).forEach(([d,t,lane,title,why,res])=>{
+    if(d!==day){day=d;const h=document.createElement('div');h.className='day';h.textContent=d;tl.append(h);}
+    const [ln,col]=LANES[lane];
+    const time=(t==='上午'&&LANG==='en')?'morning':t;
+    const row=document.createElement('div');row.className='step';
+    row.innerHTML=`<div class="t">${time}</div><div class="rail"><i style="background:${col}"></i></div>`+
+      `<div class="card${lane==='drop'?' drop':''}"><h3><span class="lane" style="background:${col}">${L2(ln)}</span>${esc(L2(title))}</h3>`+
+      `<div class="why">${esc(L2(why))}</div><div class="res">${res.map(([x,dir])=>`<span class="pill ${dir}">${esc(L2(x))}</span>`).join('')}</div></div>`;
+    tl.append(row);});
+}
+
+function setLang(l,remember){
+  LANG=l==='en'?'en':'zh';
+  document.documentElement.setAttribute('data-lang',LANG);
+  document.documentElement.lang=LANG==='en'?'en':'zh-CN';
+  document.title=LANG==='en'?(window.PAGE_TITLE||['',''])[1]||document.title:(window.PAGE_TITLE||['',''])[0]||document.title;
+  document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
+  document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
+  if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
+  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
+}
+(function(){
+  let l=window.PAGE_LANG||new URLSearchParams(location.search).get('lang');
+  if(!l){try{l=localStorage.getItem('lang');}catch(e){}}
+  if(!l) l=(navigator.language||'').toLowerCase().startsWith('zh')?'zh':'en';
+  document.getElementById('lang-zh').onclick=()=>setLang('zh',true);
+  document.getElementById('lang-en').onclick=()=>setLang('en',true);
+  setLang(l,false);
+})();
+</script>
+</body>
+</html>

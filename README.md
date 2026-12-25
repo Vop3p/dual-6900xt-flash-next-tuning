@@ -1,6 +1,6 @@
 # Two 2020 RX 6900 XT cards: Qwen4-35B-A3B at 6,265 tok/s prompt (128K) and 150–174 tok/s decode, Qwen3.8-Flash-Next at 3,429 tok/s prompt (128K), 81–96 tok/s decode, ~190 on edits
 
-[中文](README.zh-CN.md) · Interactive timelines: [Flash-Next](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=en) · [Qwen4-35B-A3B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/qwen4.html?lang=en) (English / 中文) · For AI assistants: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md)
+[中文](README.zh-CN.md) · Interactive timelines: [Flash-Next](https://vop3p.github.io/dual-6900xt-flash-next-tuning/?lang=en) · [Qwen4-35B-A3B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/qwen4.html?lang=en) · [Muse-Glimmer 30B](https://vop3p.github.io/dual-6900xt-flash-next-tuning/glimmer.html?lang=en) (English / 中文) · For AI assistants: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md)
 
 Measured tuning of **Qwen3.8-Flash-Next (IQ3_S)**, **Qwen4-35B-A3B** and **Muse-Glimmer 1.5 30B** on AMD RX 6900 XT (RDNA2, gfx1030) cards with the [Strata](https://github.com/Niko1221/Strata) engine, plus a dense 27B on llama.cpp. Every number was measured on the machines below; estimates are marked.
 
