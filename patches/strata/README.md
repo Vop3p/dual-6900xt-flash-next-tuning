@@ -316,7 +316,7 @@ One diff against upstream tag `v0.2.42` = the tree of [`Vop3p/Strata:prod/v0242`
 
 ## `0021-glimmer-2x6900xt.patch` - Muse-Glimmer 1.5 30B on one or two RDNA2 cards (12-25)
 
-One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:glimmer-rdna2`](https://github.com/Vop3p/Strata/tree/glimmer-rdna2) at `8660c34b4`. Separate from `0020`: it changes the `strata-glimmer` engine and adds kernels to the library, so use its own source tree. Every switch is off by default. Numbers, switches and limits: [`docs/muse-glimmer.md`](../../docs/muse-glimmer.md); config: [`configs/muse-glimmer.json`](configs/muse-glimmer.json).
+One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:glimmer-rdna2`](https://github.com/Vop3p/Strata/tree/glimmer-rdna2) at `eadc7251f`. Separate from `0020`: it changes the `strata-glimmer` engine and adds kernels to the library, so use its own source tree. Every switch is off by default. Numbers, switches and limits: [`docs/muse-glimmer.md`](../../docs/muse-glimmer.md); config: [`configs/muse-glimmer.json`](configs/muse-glimmer.json).
 
 ```sh
 cmake -S engine -B build-q4_lite -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
@@ -327,4 +327,4 @@ cmake -S engine/src/glimmer -B build-glimmer -DCMAKE_BUILD_TYPE=Release -DSTRATA
 cmake --build build-glimmer
 ```
 
-From others: the attention follows [#10118](https://github.com/Niko1221/Strata/pull/10118) (WhatIsMyOldUserName), draft sampling (`STRATA_GLIMMER_DRAFT_SAMPLE`, not used in the config) uses the picker of [#11602](https://github.com/Niko1221/Strata/pull/11602) (petzlux), and the picture attention kernel is from [#11066](https://github.com/Niko1221/Strata/pull/11066) (AlligatorDan).
+From others: the attention follows [#10118](https://github.com/Niko1221/Strata/pull/10118) (WhatIsMyOldUserName), draft sampling (`STRATA_GLIMMER_DRAFT_SAMPLE`, not used in the config) uses the picker of [#11602](https://github.com/Niko1221/Strata/pull/11602) (petzlux), the picture attention kernel is from [#11066](https://github.com/Niko1221/Strata/pull/11066) (AlligatorDan), and parking conversations in RAM follows the CUDA version in [#11421](https://github.com/Niko1221/Strata/pull/11421) (erkineren, TobbyTravel).

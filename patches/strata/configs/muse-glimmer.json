@@ -18,7 +18,9 @@
     "--kv",
     "q8_0",
     "--draft-k",
-    "7"
+    "7",
+    "--conversation-cache-mib",
+    "24576"
   ],
   "cwd": "<strata-glimmer>/terminal",
   "tokenizer": "<strata-glimmer>/tokenizer",

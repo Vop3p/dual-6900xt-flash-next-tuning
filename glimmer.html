@@ -283,6 +283,7 @@ const SQ=[
  ["12-25", "", "engine", ["Strata 标准基准（E1331）", "Strata standard benchmark (E1331)"], ["和上游主干同一天、同一套题比", "same day, same suite as upstream main"], [[["整套用时 16 分 16 秒 → 3 分 9 秒", "whole suite 16 min 16 s → 3 min 9 s"], "up"]]],
  ["12-25", "", "stable", ["上线前验收（E1332）", "acceptance test (E1332)"], ["长对话、工具、看图、连续混合运行", "long chat, tools, pictures, a mixed run"], [[["68 个请求没有出错或停转", "68 requests, no error, no stall"], "up"], [["从末尾删掉超过约 2,000 token 会整段重读", "removing more than about 2,000 tokens from the end reads everything again"], "down"]]],
  ["12-25", "", "engine", ["看图放到卡 1，用完释放（E1334）", "pictures on card 1, freed afterwards (E1334)"], ["CPU 看一张截图要 41 秒", "the CPU needs 41 s for a screenshot"], [[["截图编码 41.5 → 8.5 秒", "screenshot encode 41.5 → 8.5 s"], "up"]]],
+ ["12-25", "", "engine", ["对话停到内存，每轮存窗口快照（E1336）", "chats parked in RAM, a window snapshot per prompt (E1336)"], ["换个对话再回来，或退回前几轮，原来都要整段重读", "switching chats or going back a few turns read everything again"], [[["切回 18K 对话 19 → 0.5 秒", "back to an 18K chat 19 → 0.5 s"], "up"], [["退回两轮 5.9 → 1.0 秒", "back two turns 5.9 → 1.0 s"], "up"]]],
 ];
 const on=new Set(Object.keys(LANES));
 // grouped bars: groups = [[zh,en]...]; series = [[[zh,en] name, colour, prompt[], decode[]]...]; panels = [[title zh/en, 'p'|'d', max, ticks]...]

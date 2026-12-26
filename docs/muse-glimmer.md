@@ -61,6 +61,20 @@ A picture is encoded on card 1, one layer at a time, and the memory is freed aft
 
 22 of 2,379 picture tokens differ from the CPU result by more than our own limit (cosine below 0.999, lowest 0.985). Upstream's GPU path gives the same values. The cause was not looked into; the test pictures were read correctly.
 
+## Several conversations, and going back
+
+`--conversation-cache-mib 24576` keeps conversations in system RAM when another one needs the cards (E1336). It also saves the sliding window at the end of every prompt, so the engine can go back to an earlier turn. Seconds from request to the end of a short answer, two cards:
+
+| Case | off | on |
+|---|---:|---:|
+| back to an 18K-token chat after another one | 19.0 s | **0.5 s** |
+| back to a 10K-token chat | 11.9 s | 0.8 s |
+| back two turns and ask something else | 5.9 s | 1.0 s |
+| back to a chat with a picture | 5.3 s | 0.7 s |
+| new chat with a 19K start seen in two chats before | 26 s | 6.7 s |
+
+The second chat with the same start is about 2 s slower, because its shared part is saved then. A long answer was identical whether the chat had stayed on the card or had been parked and restored. Speed otherwise and VRAM use did not change; an 18K chat takes about 0.5 GB of RAM. Parked chats are lost when the engine stops.
+
 ## What made it faster
 
 | Switch | What it does | Effect measured here |
@@ -84,7 +98,7 @@ On one card, leave out `STRATA_GLIMMER_DP`, `STRATA_GLIMMER_TP` and `STRATA_GLIM
 
 ## Limits
 
-- Removing more than about 2,000 tokens from the end of a conversation makes the engine read all of it again.
+- Without `--conversation-cache-mib`, removing more than about 2,000 tokens from the end of a conversation makes the engine read all of it again.
 - One request at a time; a second one waits.
 - Even at low effort the model may think for 500 to 1,100 tokens, so do not set a small output limit.
 - Tested only on RX 6900 XT under Linux. Golden-36 was not run.
