@@ -15,6 +15,45 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Several requests at once (2026-12-25)
+
+**Result:** with production's two slots, two requests together write **205 tok/s** against 130 for one. Two agent chats of 33K to 50K tokens each get their first token after a median of 1.7 s. Four slots are not recommended here: they gain only on short texts, and one of our test chats went wrong with them every time.
+
+Production binary (0.2.42, patch 0020) and [`configs/qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json), two cards, temperature 0, no thinking (E1342). Two cold starts per setting; ranges where they differ.
+
+| | `parallel: 2` (production) | `parallel: 4` |
+|---|---:|---:|
+| 1 story of 350 words, tok/s | 130 | 121-124 |
+| 2 stories together, total tok/s | **205** | 191 |
+| 4 stories together, total tok/s | 212 (two wait) | **273-276** |
+| 2 agent chats, five turns each, total time | **21 s** | 29-32 s |
+| first token, median | **1.7 s** | 2.8-2.9 s |
+| 4 agent chats, five turns each, total time | 50-55 s | 49-53 s |
+| first token, median / slowest | 3.6-5.1 / 13.6-18.3 s | 4.8-5.6 / 8.3-12.7 s |
+| answers with the right number, 4 chats | **20 of 20, twice** | **15 of 20, twice** |
+
+An agent turn adds about 3,000 tokens and asks for up to 300. The total times with four chats are not a fair race: the chat that went wrong answered in two tokens.
+
+**The problem with four slots.** One of the four chats replied only "OK" to every question, in all three runs with four slots, and in none of the two runs with two. Its first message had asked for "OK", so it may be copying itself, but the same chat was fine with two slots. The cause is not known yet.
+
+### What the settings do
+
+| Setting | What it does |
+|---|---|
+| `"parallel": 2`, `--batch-mtp` | two slots, one per pipeline group, each with its own drafts |
+| `STRATA_PIPED_MTP=2` | both groups draft while they share the two cards |
+| `STRATA_PIPED_CONCURRENT=1` | a new prompt is read while the other request goes on writing |
+| `STRATA_CONC_READ_CHUNK=2048` (ours) | such a read takes smaller chunks, so it borrows less of the expert cache from the request that is writing |
+| `STRATA_SLOT_ROPE_SHARE=1` (ours) | the slots share one position table, which leaves room for more experts at a 1M context |
+| `--expert-profile` | fills the cache with the experts agent work uses most |
+| `--conversation-cache-mib`, `--conversation-spill-dir` | chats without a slot wait in RAM or on the SSD instead of being read again |
+
+`STRATA_CONC_READ_CHUNK` together with the hot-expert profile gave four agents 13 to 20% more tok/s on 12-07 (E1050, an older build with four slots). Today's single comparison at four slots, with and without it, showed no clear difference.
+
+Not better here: upstream's `STRATA_SLOT_READ`, `_WIDE` and `_AHEAD`. With two chats of about 50K tokens the first token came two to three times later (E1340), because our prompt path reads a turn of 640 tokens faster than eight rows at a time.
+
+Data: [`qwen4-35b-concurrency-e1342.csv`](../data/qwen4-35b-concurrency-e1342.csv).
+
 ## Tried 12-23, rolled back 12-24: tensor-parallel decode for a single request
 
 **Result:** both cards computing every layer together is faster on hard-to-predict text and slower on real agent sessions, so production went back to the pipelined layer split ([`prod/v0238`](https://github.com/Vop3p/Strata/tree/prod/v0238), patch 0018). The code stays on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp).
