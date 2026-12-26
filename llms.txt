@@ -6,7 +6,7 @@ Start with AGENTS.md for how to reproduce and what not to retry. English docs ar
 
 Since 2026-12-04 the same machine also runs Qwen4-35B-A3B on Strata (docs/qwen4-35b.md, patches/strata/0009-0018; 0020 = production since 2026-12-25, on Strata 0.2.42, also for smaller gfx1030 cards): prompt 3,634 / 5,907 / 6,135 / 6,280 tok/s at 4K / 16K / 32K / 128K and decode 168 / 162 / 152 / 145 tok/s after them, as of 2026-12-19 (benchmark.py protocol, medians of two cold starts x two runs). index.html has a Qwen4 "Now" card, a step chart and a 22-entry timeline.
 
-Since 2026-12-25 it also runs the dense Muse-Glimmer 1.5 30B (GSQ-RCO IQ3_S) on Strata (docs/muse-glimmer.md, patches/strata/0021): Strata standard-v1 on two cards, prompt 748 / 925 tok/s at 4K / 16K and decode 57 / 59 after them; upstream main with its defaults 129 / 127 and 15 / 16.
+Since 2026-12-25 it also runs the dense Muse-Glimmer 1.5 30B (GSQ-RCO IQ3_S) on Strata (docs/muse-glimmer.md, patches/strata/0021): Strata standard-v1 on two cards, prompt 748 / 925 tok/s at 4K / 16K and decode 57 / 59 after them; upstream main with its defaults 129 / 127 and 15 / 16, without its drafter 132 / 129 and 25 / 25.
 
 ## Docs
 - [README.md](README.md): one-page overview and which document fits which hardware.

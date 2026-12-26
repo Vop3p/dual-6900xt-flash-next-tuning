@@ -129,8 +129,12 @@ code{font-family:var(--f-data);font-size:.92em}
       <div class="row"><div><b>129</b><small>4K</small></div><div><b>127</b><small>16K</small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">上游 main 双卡（默认设置），解码</span><span class="en">upstream main, two cards (defaults), decode</span></span>
       <div class="row"><div><b>17</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>15</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>16</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">上游 main 双卡（关草稿），读</span><span class="en">upstream main, two cards (no drafts), prompt</span></span>
+      <div class="row"><div><b>132</b><small>4K</small></div><div><b>129</b><small>16K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">上游 main 双卡（关草稿），解码</span><span class="en">upstream main, two cards (no drafts), decode</span></span>
+      <div class="row"><div><b>28</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>25</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>25</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
   </div>
-  <p class="foot now-src"><span class="zh">每格三次请求取中位；双卡跑了两次，相差不到 1%，这里是第一次。main 只跑一次，用默认的每轮猜 15 个，在这张卡上偏慢；关草稿的 main 没在这套里测。检查题四次都是 11/12。读 128K 764 tok/s 是另一套贪心测试（E1325）。数据：data/muse-glimmer-standard-e1331.csv</span><span class="en">Medians of three requests. Two cards ran twice, less than 1% apart; the first run is shown. main ran once with its default 15 drafts a round, which is slow on this card; main without drafts was not run in this suite. Sanity checks 11/12 in all four runs. The 764 tok/s at 128K comes from a separate greedy test (E1325). Data: data/muse-glimmer-standard-e1331.csv</span></p>
+  <p class="foot now-src"><span class="zh">每格三次请求取中位；双卡跑了两次，相差不到 1%，这里是第一次。main 两种设置各跑一次；默认每轮猜 15 个在这张卡上偏慢，关草稿更快（E1338）。检查题五次都是 11/12。读 128K 764 tok/s 是另一套贪心测试（E1325）。数据：data/muse-glimmer-standard-e1331.csv</span><span class="en">Medians of three requests. Two cards ran twice, less than 1% apart; the first run is shown. Each main setting ran once; its default 15 drafts a round are slow on this card, no drafts is faster (E1338). Sanity checks 11/12 in all five runs. The 764 tok/s at 128K comes from a separate greedy test (E1325). Data: data/muse-glimmer-standard-e1331.csv</span></p>
 </section>
 
 <section id="steps-gl">

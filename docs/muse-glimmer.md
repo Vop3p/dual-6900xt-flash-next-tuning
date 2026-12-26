@@ -2,7 +2,7 @@
 
 [中文](muse-glimmer.zh-CN.md) · [← README](../README.md)
 
-**Result (2026-12-25):** the dense 30B model (GSQ-RCO IQ3_S) with its DFlash-2 drafter reads a 16K prompt at **925 tok/s** and writes at **59 tok/s** after it, on two cards. Upstream `main` with its defaults does 127 and 15.6 on the same two cards. One card with our branch: 447 and 41.
+**Result (2026-12-25):** the dense 30B model (GSQ-RCO IQ3_S) with its DFlash-2 drafter reads a 16K prompt at **925 tok/s** and writes at **59 tok/s** after it, on two cards. Upstream `main` with its defaults does 127 and 15.6 on the same two cards, or 129 and 24.6 without its drafter. One card with our branch: 447 and 41.
 
 The code is the branch [`Vop3p/Strata:glimmer-rdna2`](https://github.com/Vop3p/Strata/tree/glimmer-rdna2), the same as [patch 0021](../patches/strata/README.md). Every switch is off by default, and none of it is in upstream yet.
 
@@ -10,20 +10,20 @@ The code is the branch [`Vop3p/Strata:glimmer-rdna2`](https://github.com/Vop3p/S
 
 standard-v1, temperature 1.0, reasoning `xhigh`, 131,072-token context, medians of three requests.
 
-| | upstream `main`, two cards | ours, two cards (two runs) | ours, one card |
-|---|---:|---:|---:|
-| prompt 4K, tok/s | 129 | 748 / 743 | 454 |
-| prompt 16K, tok/s | 127 | **925 / 920** | 447 |
-| decode, short prompt | 17.1 | 64.0 / 63.5 | 47.2 |
-| decode after 4K | 15.2 | 56.8 / 56.6 | 42.1 |
-| decode after 16K | 15.6 | **59.2 / 58.8** | 41.2 |
-| sanity checks | 11/12 | 11/12, 11/12 | 11/12 |
-| whole suite | 16 min 16 s | 3 min 9 s / 3 min 10 s | 5 min 9 s |
+| | upstream `main`, two cards, defaults | `main` without drafts | ours, two cards (two runs) | ours, one card |
+|---|---:|---:|---:|---:|
+| prompt 4K, tok/s | 129 | 132 | 748 / 743 | 454 |
+| prompt 16K, tok/s | 127 | 129 | **925 / 920** | 447 |
+| decode, short prompt | 17.1 | 27.8 | 64.0 / 63.5 | 47.2 |
+| decode after 4K | 15.2 | 25.1 | 56.8 / 56.6 | 42.1 |
+| decode after 16K | 15.6 | 24.6 | **59.2 / 58.8** | 41.2 |
+| sanity checks | 11/12 | 11/12 | 11/12, 11/12 | 11/12 |
+| whole suite | 16 min 16 s | 14 min 19 s | 3 min 9 s / 3 min 10 s | 5 min 9 s |
 
 Read this table with three limits in mind:
-- `main` ran once and with its default 15 drafts a round, which is slow on this card. `main` without the drafter was not run in this suite.
+- `main` writes faster without its drafter here: 15 drafts a round are slow on this card. Against that column we write 2.3 to 2.4 times as fast. Each `main` setting ran once (E1331, E1338).
 - `main` used `--kv auto`, ours `--kv q8_0`.
-- The runner marks all four runs nonconforming: it counts Glimmer's prefix reuse as an error, and the files were not hashed by the runner.
+- The runner marks all five runs nonconforming: it counts Glimmer's prefix reuse as an error, and the files were not hashed by the runner.
 
 The same data went upstream as [#11688](https://github.com/Niko1221/Strata/pull/11688).
 
