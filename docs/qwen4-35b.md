@@ -17,7 +17,7 @@ llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP wi
 
 ## Several requests at once (2026-12-25)
 
-**Result:** with production's two slots, two requests together write **205 tok/s** against 130 for one. Two agent chats of 33K to 50K tokens each get their first token after a median of 1.7 s. Four slots are not recommended here: they gain only on short texts, and one of our test chats went wrong with them every time.
+**Result:** with production's two slots, two requests together write **205 tok/s** against 130 for one. Two agent chats of 33K to 50K tokens each get their first token after a median of 1.7 s. Four slots are not recommended here: they gain only on short texts, and two agent chats were slower with them.
 
 Production binary (0.2.42, patch 0020) and [`configs/qwen4-35b.json`](../patches/strata/configs/qwen4-35b.json), two cards, temperature 0, no thinking (E1342). Two cold starts per setting; ranges where they differ.
 
@@ -34,7 +34,9 @@ Production binary (0.2.42, patch 0020) and [`configs/qwen4-35b.json`](../patches
 
 An agent turn adds about 3,000 tokens and asks for up to 300. The total times with four chats are not a fair race: the chat that went wrong answered in two tokens.
 
-**The problem with four slots.** One of the four chats replied only "OK" to every question, in all three runs with four slots, and in none of the two runs with two. Its first message had asked for "OK", so it may be copying itself, but the same chat was fine with two slots. The cause is not known yet.
+**One chat went wrong with four slots.** One of the four chats replied only "OK" to every question, in all three runs with four slots, and in none of the two runs with two. Its first message had asked for "OK", so it may be copying itself, but the same chat was fine with two slots.
+
+We looked for an engine fault and found none (E1343, E1344). The first word comes from the prompt read, before a slot takes over. For this chat "OK" already had a 19% chance with two slots; with four it was 57% and won. Four slots leave less VRAM, so prompts are read in other chunk lengths, and that alone moves the first-token probabilities: with most of our prompt switches off, a change of chunk length still gave a median KL of 0.21 over eight chats, against 0.57 with production settings. Runs with the same settings are identical. Eight chats are too few to say how much our switches add. Once it had said "OK", the chat copied itself.
 
 ### What the settings do
 

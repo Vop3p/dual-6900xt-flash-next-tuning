@@ -124,8 +124,8 @@ config `patches/strata/configs/muse-glimmer.json`, numbers in `docs/muse-glimmer
 `STRATA_GLIMMER_TP` lines: a line with "is off" means one card does the work. Do not retry: 15 drafts a round (slower than 7 on every text, E1329),
 int8 queries in the prompt attention (7% faster on the kernel, 13 times the error, E1324).
 
-Several Qwen4 requests at once: keep `"parallel": 2`. With 4, one of four test chats answered only "OK" in every run (E1342, cause unknown), and agent
-chats were not faster. `STRATA_SLOT_READ`, `_WIDE`, `_AHEAD` make the first token two to three times later (E1340).
+Several Qwen4 requests at once: keep `"parallel": 2`. With 4, agent chats were not faster (E1342). First-token probabilities depend on the
+prompt chunk length, also with most of our prompt switches off (E1344): compare answers only between runs with the same settings. `STRATA_SLOT_READ`, `_WIDE`, `_AHEAD` make the first token two to three times later (E1340).
 
 ## Do not retry (measured, closed on this hardware)
 

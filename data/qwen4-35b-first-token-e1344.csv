@@ -1,0 +1,801 @@
+arm,settings,prefill_max,chat,prompt_tokens_second_turn,rank,token,logprob
+P2,"production, 2 slots",16384,0,37369,1,"key",-0.9840
+P2,"production, 2 slots",16384,0,37369,2,"The",-1.3933
+P2,"production, 2 slots",16384,0,37369,3,"2",-1.6960
+P2,"production, 2 slots",16384,0,37369,4,"Key",-2.4381
+P2,"production, 2 slots",16384,0,37369,5,"OK",-2.5623
+P2,"production, 2 slots",16384,0,37369,6,"**",-4.1496
+P2,"production, 2 slots",16384,0,37369,7," key",-5.4092
+P2,"production, 2 slots",16384,0,37369,8,"I",-5.4114
+P2,"production, 2 slots",16384,0,37369,9,"Based",-6.2259
+P2,"production, 2 slots",16384,0,37369,10,"To",-7.3019
+P2,"production, 2 slots",16384,0,37369,11,"(key",-8.6271
+P2,"production, 2 slots",16384,0,37369,12,"\tkey",-8.7094
+P2,"production, 2 slots",16384,0,37369,13,"_key",-8.9335
+P2,"production, 2 slots",16384,0,37369,14,"ok",-8.9437
+P2,"production, 2 slots",16384,0,37369,15,"...",-9.1263
+P2,"production, 2 slots",16384,0,37369,16,"Okay",-9.1355
+P2,"production, 2 slots",16384,0,37369,17,"Looking",-9.3078
+P2,"production, 2 slots",16384,0,37369,18,"Ok",-9.5137
+P2,"production, 2 slots",16384,0,37369,19,":key",-9.5711
+P2,"production, 2 slots",16384,0,37369,20,"---",-9.6059
+P2,"production, 2 slots",16384,1,34713,1,"**",-0.7266
+P2,"production, 2 slots",16384,1,34713,2,"Key",-0.9648
+P2,"production, 2 slots",16384,1,34713,3,"2",-2.6989
+P2,"production, 2 slots",16384,1,34713,4,"key",-2.8246
+P2,"production, 2 slots",16384,1,34713,5,"The",-5.1642
+P2,"production, 2 slots",16384,1,34713,6,"Based",-6.0938
+P2,"production, 2 slots",16384,1,34713,7,"##",-8.3819
+P2,"production, 2 slots",16384,1,34713,8," key",-9.1476
+P2,"production, 2 slots",16384,1,34713,9,"K",-9.5162
+P2,"production, 2 slots",16384,1,34713,10,"Let",-10.0389
+P2,"production, 2 slots",16384,1,34713,11,"OK",-10.3742
+P2,"production, 2 slots",16384,1,34713,12,"What",-10.4750
+P2,"production, 2 slots",16384,1,34713,13,"###",-10.5573
+P2,"production, 2 slots",16384,1,34713,14,"*",-10.9464
+P2,"production, 2 slots",16384,1,34713,15,">",-11.0809
+P2,"production, 2 slots",16384,1,34713,16,"_key",-11.1018
+P2,"production, 2 slots",16384,1,34713,17,"Number",-11.1717
+P2,"production, 2 slots",16384,1,34713,18,"�",-11.2611
+P2,"production, 2 slots",16384,1,34713,19,"According",-11.5475
+P2,"production, 2 slots",16384,1,34713,20,"k",-11.5573
+P2,"production, 2 slots",16384,2,37115,1,"2",-0.5287
+P2,"production, 2 slots",16384,2,37115,2,"**",-1.1402
+P2,"production, 2 slots",16384,2,37115,3,"key",-2.4511
+P2,"production, 2 slots",16384,2,37115,4,"##",-6.3923
+P2,"production, 2 slots",16384,2,37115,5,"The",-6.6506
+P2,"production, 2 slots",16384,2,37115,6,"Key",-7.1502
+P2,"production, 2 slots",16384,2,37115,7," key",-8.6894
+P2,"production, 2 slots",16384,2,37115,8,"*",-9.5284
+P2,"production, 2 slots",16384,2,37115,9,"Hmm",-9.7132
+P2,"production, 2 slots",16384,2,37115,10,"(key",-9.8491
+P2,"production, 2 slots",16384,2,37115,11,"**(",-10.2194
+P2,"production, 2 slots",16384,2,37115,12,"I",-10.2515
+P2,"production, 2 slots",16384,2,37115,13,"[key",-10.4080
+P2,"production, 2 slots",16384,2,37115,14,"1",-10.5024
+P2,"production, 2 slots",16384,2,37115,15,"7",-10.5671
+P2,"production, 2 slots",16384,2,37115,16,"#",-10.6044
+P2,"production, 2 slots",16384,2,37115,17,"3",-10.7635
+P2,"production, 2 slots",16384,2,37115,18,"What",-10.8077
+P2,"production, 2 slots",16384,2,37115,19,"\tkey",-11.0127
+P2,"production, 2 slots",16384,2,37115,20,"This",-11.0165
+P2,"production, 2 slots",16384,3,34495,1,"key",-0.0284
+P2,"production, 2 slots",16384,3,34495,2,"**",-5.2021
+P2,"production, 2 slots",16384,3,34495,3,"The",-5.2808
+P2,"production, 2 slots",16384,3,34495,4," key",-5.3123
+P2,"production, 2 slots",16384,3,34495,5,"(key",-5.3875
+P2,"production, 2 slots",16384,3,34495,6,"Key",-6.0424
+P2,"production, 2 slots",16384,3,34495,7,"2",-6.9443
+P2,"production, 2 slots",16384,3,34495,8,"OK",-7.1374
+P2,"production, 2 slots",16384,3,34495,9,"Let",-7.2587
+P2,"production, 2 slots",16384,3,34495,10,"kb",-7.9301
+P2,"production, 2 slots",16384,3,34495,11,"Based",-8.1880
+P2,"production, 2 slots",16384,3,34495,12,"...",-8.3340
+P2,"production, 2 slots",16384,3,34495,13,"Okay",-8.4236
+P2,"production, 2 slots",16384,3,34495,14,"#",-8.4622
+P2,"production, 2 slots",16384,3,34495,15,"[key",-8.7533
+P2,"production, 2 slots",16384,3,34495,16,"k",-8.8898
+P2,"production, 2 slots",16384,3,34495,17,"\tkey",-9.0346
+P2,"production, 2 slots",16384,3,34495,18,"##",-9.3110
+P2,"production, 2 slots",16384,3,34495,19,"Hmm",-9.4544
+P2,"production, 2 slots",16384,3,34495,20,"To",-9.6513
+P2,"production, 2 slots",16384,4,34695,1,"key",-0.1356
+P2,"production, 2 slots",16384,4,34695,2,"2",-2.3505
+P2,"production, 2 slots",16384,4,34695,3,"**",-3.9280
+P2,"production, 2 slots",16384,4,34695,4,"Key",-4.9015
+P2,"production, 2 slots",16384,4,34695,5,"The",-6.3848
+P2,"production, 2 slots",16384,4,34695,6,"##",-6.7406
+P2,"production, 2 slots",16384,4,34695,7,"Based",-7.7233
+P2,"production, 2 slots",16384,4,34695,8,"OK",-7.9688
+P2,"production, 2 slots",16384,4,34695,9," key",-8.8171
+P2,"production, 2 slots",16384,4,34695,10,"k",-9.5654
+P2,"production, 2 slots",16384,4,34695,11,"Here",-10.4371
+P2,"production, 2 slots",16384,4,34695,12,"Let",-10.5690
+P2,"production, 2 slots",16384,4,34695,13,"I",-10.6130
+P2,"production, 2 slots",16384,4,34695,14,"```",-10.6684
+P2,"production, 2 slots",16384,4,34695,15,"#",-10.7184
+P2,"production, 2 slots",16384,4,34695,16,"`",-10.8100
+P2,"production, 2 slots",16384,4,34695,17,"*",-10.9421
+P2,"production, 2 slots",16384,4,34695,18,"KEY",-11.3853
+P2,"production, 2 slots",16384,4,34695,19,"###",-11.3947
+P2,"production, 2 slots",16384,4,34695,20,"Yes",-11.4993
+P2,"production, 2 slots",16384,5,37019,1,"2",-0.0065
+P2,"production, 2 slots",16384,5,37019,2,"##",-5.8389
+P2,"production, 2 slots",16384,5,37019,3,"key",-6.0455
+P2,"production, 2 slots",16384,5,37019,4," key",-7.4909
+P2,"production, 2 slots",16384,5,37019,5,"**",-8.4493
+P2,"production, 2 slots",16384,5,37019,6,"OK",-8.8058
+P2,"production, 2 slots",16384,5,37019,7,"Key",-10.0231
+P2,"production, 2 slots",16384,5,37019,8,"---",-10.2410
+P2,"production, 2 slots",16384,5,37019,9,"(key",-10.8818
+P2,"production, 2 slots",16384,5,37019,10,"#",-11.0224
+P2,"production, 2 slots",16384,5,37019,11,"k",-11.3738
+P2,"production, 2 slots",16384,5,37019,12,"\tkey",-11.4957
+P2,"production, 2 slots",16384,5,37019,13,"The",-11.5178
+P2,"production, 2 slots",16384,5,37019,14,".key",-11.8445
+P2,"production, 2 slots",16384,5,37019,15,">",-11.9940
+P2,"production, 2 slots",16384,5,37019,16,"�",-12.1280
+P2,"production, 2 slots",16384,5,37019,17,"3",-12.5537
+P2,"production, 2 slots",16384,5,37019,18,"-key",-12.5851
+P2,"production, 2 slots",16384,5,37019,19,"✓",-12.8105
+P2,"production, 2 slots",16384,5,37019,20,"*",-12.8516
+P2,"production, 2 slots",16384,6,37688,1,"Based",-1.4377
+P2,"production, 2 slots",16384,6,37688,2,"key",-1.4606
+P2,"production, 2 slots",16384,6,37688,3,"OK",-1.6510
+P2,"production, 2 slots",16384,6,37688,4,"The",-1.9998
+P2,"production, 2 slots",16384,6,37688,5,"Key",-2.5074
+P2,"production, 2 slots",16384,6,37688,6,"##",-3.5832
+P2,"production, 2 slots",16384,6,37688,7,"ok",-4.0365
+P2,"production, 2 slots",16384,6,37688,8,"**",-4.4735
+P2,"production, 2 slots",16384,6,37688,9,"Okay",-4.7755
+P2,"production, 2 slots",16384,6,37688,10,"Ok",-5.2732
+P2,"production, 2 slots",16384,6,37688,11,"(key",-5.2798
+P2,"production, 2 slots",16384,6,37688,12,"2",-5.3376
+P2,"production, 2 slots",16384,6,37688,13," key",-5.6436
+P2,"production, 2 slots",16384,6,37688,14,"Yes",-5.7052
+P2,"production, 2 slots",16384,6,37688,15,"""",-5.7104
+P2,"production, 2 slots",16384,6,37688,16,"I",-5.7281
+P2,"production, 2 slots",16384,6,37688,17,"Let",-5.8676
+P2,"production, 2 slots",16384,6,37688,18,"基于",-6.1432
+P2,"production, 2 slots",16384,6,37688,19,"What",-6.2558
+P2,"production, 2 slots",16384,6,37688,20,"根据",-6.7126
+P2,"production, 2 slots",16384,7,35729,1,"#",-1.0501
+P2,"production, 2 slots",16384,7,35729,2,"key",-1.5256
+P2,"production, 2 slots",16384,7,35729,3,"OK",-1.7095
+P2,"production, 2 slots",16384,7,35729,4," key",-2.5525
+P2,"production, 2 slots",16384,7,35729,5,"##",-2.7113
+P2,"production, 2 slots",16384,7,35729,6,"Key",-3.3586
+P2,"production, 2 slots",16384,7,35729,7,"Let",-4.9449
+P2,"production, 2 slots",16384,7,35729,8,"I",-5.0799
+P2,"production, 2 slots",16384,7,35729,9,"[key",-5.2524
+P2,"production, 2 slots",16384,7,35729,10,"Okay",-5.3444
+P2,"production, 2 slots",16384,7,35729,11,"(key",-5.5765
+P2,"production, 2 slots",16384,7,35729,12,"The",-5.6231
+P2,"production, 2 slots",16384,7,35729,13,"kb",-5.9466
+P2,"production, 2 slots",16384,7,35729,14,"2",-5.9613
+P2,"production, 2 slots",16384,7,35729,15,"?key",-6.1956
+P2,"production, 2 slots",16384,7,35729,16,".key",-6.2180
+P2,"production, 2 slots",16384,7,35729,17,"ok",-6.2688
+P2,"production, 2 slots",16384,7,35729,18,"All",-6.3447
+P2,"production, 2 slots",16384,7,35729,19,"%",-6.4878
+P2,"production, 2 slots",16384,7,35729,20,"\tkey",-6.7664
+P4,"production, 4 slots",16384,0,37369,1,"Key",-1.0378
+P4,"production, 4 slots",16384,0,37369,2,"The",-1.2561
+P4,"production, 4 slots",16384,0,37369,3,"OK",-2.2097
+P4,"production, 4 slots",16384,0,37369,4,"key",-2.4248
+P4,"production, 4 slots",16384,0,37369,5,"**",-2.6550
+P4,"production, 4 slots",16384,0,37369,6,"2",-2.7377
+P4,"production, 4 slots",16384,0,37369,7,"I",-4.6459
+P4,"production, 4 slots",16384,0,37369,8," key",-5.4811
+P4,"production, 4 slots",16384,0,37369,9,"Based",-5.5311
+P4,"production, 4 slots",16384,0,37369,10,"(key",-6.7896
+P4,"production, 4 slots",16384,0,37369,11,"##",-6.8912
+P4,"production, 4 slots",16384,0,37369,12,"To",-6.9389
+P4,"production, 4 slots",16384,0,37369,13,"\tkey",-7.8355
+P4,"production, 4 slots",16384,0,37369,14,"Ok",-7.8459
+P4,"production, 4 slots",16384,0,37369,15,"Okay",-7.9395
+P4,"production, 4 slots",16384,0,37369,16,"**(",-7.9940
+P4,"production, 4 slots",16384,0,37369,17,"_key",-8.1965
+P4,"production, 4 slots",16384,0,37369,18,"ok",-8.2027
+P4,"production, 4 slots",16384,0,37369,19,"(",-8.5227
+P4,"production, 4 slots",16384,0,37369,20,":key",-8.5515
+P4,"production, 4 slots",16384,1,34713,1,"Key",-0.7463
+P4,"production, 4 slots",16384,1,34713,2,"**",-1.4907
+P4,"production, 4 slots",16384,1,34713,3,"2",-1.8332
+P4,"production, 4 slots",16384,1,34713,4,"key",-2.0321
+P4,"production, 4 slots",16384,1,34713,5,"The",-5.0194
+P4,"production, 4 slots",16384,1,34713,6,"Based",-6.1927
+P4,"production, 4 slots",16384,1,34713,7,"##",-8.6259
+P4,"production, 4 slots",16384,1,34713,8,"What",-9.3429
+P4,"production, 4 slots",16384,1,34713,9,"I",-9.8416
+P4,"production, 4 slots",16384,1,34713,10,"*",-9.9798
+P4,"production, 4 slots",16384,1,34713,11,"According",-9.9860
+P4,"production, 4 slots",16384,1,34713,12," key",-10.0324
+P4,"production, 4 slots",16384,1,34713,13,"No",-10.0913
+P4,"production, 4 slots",16384,1,34713,14,"Let",-10.2575
+P4,"production, 4 slots",16384,1,34713,15,"_key",-10.3037
+P4,"production, 4 slots",16384,1,34713,16,"/key",-10.5414
+P4,"production, 4 slots",16384,1,34713,17,"OK",-10.6797
+P4,"production, 4 slots",16384,1,34713,18,"That",-10.8456
+P4,"production, 4 slots",16384,1,34713,19,"Yes",-11.1011
+P4,"production, 4 slots",16384,1,34713,20,"#",-11.1112
+P4,"production, 4 slots",16384,2,37115,1,"key",-0.6786
+P4,"production, 4 slots",16384,2,37115,2,"2",-1.1344
+P4,"production, 4 slots",16384,2,37115,3,"**",-1.7932
+P4,"production, 4 slots",16384,2,37115,4,"The",-6.3234
+P4,"production, 4 slots",16384,2,37115,5,"Key",-6.6272
+P4,"production, 4 slots",16384,2,37115,6," key",-7.8541
+P4,"production, 4 slots",16384,2,37115,7,"##",-8.6412
+P4,"production, 4 slots",16384,2,37115,8,"(key",-8.8771
+P4,"production, 4 slots",16384,2,37115,9,"I",-9.1611
+P4,"production, 4 slots",16384,2,37115,10,"/key",-9.3110
+P4,"production, 4 slots",16384,2,37115,11,"**(",-9.3874
+P4,"production, 4 slots",16384,2,37115,12,"[key",-10.0977
+P4,"production, 4 slots",16384,2,37115,13,"Let",-10.4277
+P4,"production, 4 slots",16384,2,37115,14,"...",-10.5677
+P4,"production, 4 slots",16384,2,37115,15,"1",-10.5811
+P4,"production, 4 slots",16384,2,37115,16,"(",-10.6366
+P4,"production, 4 slots",16384,2,37115,17,"\tkey",-10.6831
+P4,"production, 4 slots",16384,2,37115,18,"*",-10.8733
+P4,"production, 4 slots",16384,2,37115,19,"3",-11.1624
+P4,"production, 4 slots",16384,2,37115,20,"What",-11.2521
+P4,"production, 4 slots",16384,3,34495,1,"key",-0.1631
+P4,"production, 4 slots",16384,3,34495,2,"**",-3.0921
+P4,"production, 4 slots",16384,3,34495,3,"2",-3.0956
+P4,"production, 4 slots",16384,3,34495,4,"Key",-3.1803
+P4,"production, 4 slots",16384,3,34495,5,"The",-4.7430
+P4,"production, 4 slots",16384,3,34495,6,"Based",-5.5934
+P4,"production, 4 slots",16384,3,34495,7,"#",-5.7387
+P4,"production, 4 slots",16384,3,34495,8,"Let",-7.7568
+P4,"production, 4 slots",16384,3,34495,9," key",-7.9390
+P4,"production, 4 slots",16384,3,34495,10,"(key",-8.2860
+P4,"production, 4 slots",16384,3,34495,11,"OK",-8.4064
+P4,"production, 4 slots",16384,3,34495,12,"To",-8.8854
+P4,"production, 4 slots",16384,3,34495,13,"##",-9.1545
+P4,"production, 4 slots",16384,3,34495,14,"""",-9.2040
+P4,"production, 4 slots",16384,3,34495,15,"I",-9.8038
+P4,"production, 4 slots",16384,3,34495,16,"Okay",-9.9421
+P4,"production, 4 slots",16384,3,34495,17,"Hmm",-10.0507
+P4,"production, 4 slots",16384,3,34495,18,"That",-10.1012
+P4,"production, 4 slots",16384,3,34495,19,"Looking",-10.1191
+P4,"production, 4 slots",16384,3,34495,20,"In",-10.3527
+P4,"production, 4 slots",16384,4,34695,1,"key",-0.2582
+P4,"production, 4 slots",16384,4,34695,2,"**",-1.8262
+P4,"production, 4 slots",16384,4,34695,3,"2",-3.0421
+P4,"production, 4 slots",16384,4,34695,4,"The",-4.4544
+P4,"production, 4 slots",16384,4,34695,5,"Key",-5.3403
+P4,"production, 4 slots",16384,4,34695,6,"##",-6.5233
+P4,"production, 4 slots",16384,4,34695,7,"Based",-8.5599
+P4,"production, 4 slots",16384,4,34695,8," key",-8.6055
+P4,"production, 4 slots",16384,4,34695,9,"OK",-8.8748
+P4,"production, 4 slots",16384,4,34695,10,"k",-10.2448
+P4,"production, 4 slots",16384,4,34695,11,"...",-10.7683
+P4,"production, 4 slots",16384,4,34695,12,"the",-11.0132
+P4,"production, 4 slots",16384,4,34695,13,"This",-11.1019
+P4,"production, 4 slots",16384,4,34695,14,"ok",-11.1344
+P4,"production, 4 slots",16384,4,34695,15,"`",-11.4045
+P4,"production, 4 slots",16384,4,34695,16,"Yes",-11.4937
+P4,"production, 4 slots",16384,4,34695,17,"Hmm",-11.5420
+P4,"production, 4 slots",16384,4,34695,18,"Here",-11.5542
+P4,"production, 4 slots",16384,4,34695,19,"*",-11.6146
+P4,"production, 4 slots",16384,4,34695,20,">",-11.6395
+P4,"production, 4 slots",16384,5,37019,1,"2",-0.0030
+P4,"production, 4 slots",16384,5,37019,2,"##",-6.3327
+P4,"production, 4 slots",16384,5,37019,3,"key",-7.5493
+P4,"production, 4 slots",16384,5,37019,4,"OK",-8.2841
+P4,"production, 4 slots",16384,5,37019,5,"The",-8.5324
+P4,"production, 4 slots",16384,5,37019,6,"---",-9.8985
+P4,"production, 4 slots",16384,5,37019,7,"""",-9.9090
+P4,"production, 4 slots",16384,5,37019,8," key",-10.8177
+P4,"production, 4 slots",16384,5,37019,9,"3",-11.1554
+P4,"production, 4 slots",16384,5,37019,10,"**",-11.3012
+P4,"production, 4 slots",16384,5,37019,11,"k",-11.4645
+P4,"production, 4 slots",16384,5,37019,12,"#",-11.7578
+P4,"production, 4 slots",16384,5,37019,13,"Key",-11.7824
+P4,"production, 4 slots",16384,5,37019,14,"Based",-11.9504
+P4,"production, 4 slots",16384,5,37019,15,"�",-12.1744
+P4,"production, 4 slots",16384,5,37019,16,";",-12.3207
+P4,"production, 4 slots",16384,5,37019,17,"K",-12.5613
+P4,"production, 4 slots",16384,5,37019,18,"*",-12.6405
+P4,"production, 4 slots",16384,5,37019,19,"`",-13.0874
+P4,"production, 4 slots",16384,5,37019,20,">",-13.2096
+P4,"production, 4 slots",16384,6,37688,1,"OK",-0.5665
+P4,"production, 4 slots",16384,6,37688,2,"The",-1.6106
+P4,"production, 4 slots",16384,6,37688,3,"Key",-2.7676
+P4,"production, 4 slots",16384,6,37688,4,"Based",-2.8226
+P4,"production, 4 slots",16384,6,37688,5,"key",-4.0003
+P4,"production, 4 slots",16384,6,37688,6,"Okay",-4.3748
+P4,"production, 4 slots",16384,6,37688,7,"2",-4.4651
+P4,"production, 4 slots",16384,6,37688,8,"I",-4.7931
+P4,"production, 4 slots",16384,6,37688,9,"ok",-4.9519
+P4,"production, 4 slots",16384,6,37688,10,"Ok",-5.0449
+P4,"production, 4 slots",16384,6,37688,11,"Yes",-5.1296
+P4,"production, 4 slots",16384,6,37688,12,"##",-5.2524
+P4,"production, 4 slots",16384,6,37688,13," key",-5.4124
+P4,"production, 4 slots",16384,6,37688,14,"好的",-5.9183
+P4,"production, 4 slots",16384,6,37688,15,"(key",-6.0167
+P4,"production, 4 slots",16384,6,37688,16,"根据",-6.1559
+P4,"production, 4 slots",16384,6,37688,17,"Let",-6.3378
+P4,"production, 4 slots",16384,6,37688,18,"基于",-6.6789
+P4,"production, 4 slots",16384,6,37688,19,"""",-6.7796
+P4,"production, 4 slots",16384,6,37688,20,"In",-6.9875
+P4,"production, 4 slots",16384,7,35729,1,"key",-0.1021
+P4,"production, 4 slots",16384,7,35729,2," key",-3.3251
+P4,"production, 4 slots",16384,7,35729,3,"OK",-3.7778
+P4,"production, 4 slots",16384,7,35729,4,"Key",-4.4736
+P4,"production, 4 slots",16384,7,35729,5,"The",-4.9396
+P4,"production, 4 slots",16384,7,35729,6,"#",-5.0670
+P4,"production, 4 slots",16384,7,35729,7,"##",-5.3264
+P4,"production, 4 slots",16384,7,35729,8,"**",-6.5092
+P4,"production, 4 slots",16384,7,35729,9,"2",-6.7919
+P4,"production, 4 slots",16384,7,35729,10,"`",-6.9249
+P4,"production, 4 slots",16384,7,35729,11,"Let",-7.1829
+P4,"production, 4 slots",16384,7,35729,12,"ok",-7.7304
+P4,"production, 4 slots",16384,7,35729,13,"?key",-7.8150
+P4,"production, 4 slots",16384,7,35729,14,"\tkey",-7.8560
+P4,"production, 4 slots",16384,7,35729,15,"Okay",-8.2098
+P4,"production, 4 slots",16384,7,35729,16,"---",-8.5815
+P4,"production, 4 slots",16384,7,35729,17,"[key",-8.6932
+P4,"production, 4 slots",16384,7,35729,18,"I",-8.7459
+P4,"production, 4 slots",16384,7,35729,19,"""",-8.7611
+P4,"production, 4 slots",16384,7,35729,20,"_key",-8.8627
+R16,"most prompt switches off, 2 slots",16384,0,37369,1,"key",-1.3554
+R16,"most prompt switches off, 2 slots",16384,0,37369,2,"Key",-1.6817
+R16,"most prompt switches off, 2 slots",16384,0,37369,3,"**",-1.8385
+R16,"most prompt switches off, 2 slots",16384,0,37369,4,"2",-2.0370
+R16,"most prompt switches off, 2 slots",16384,0,37369,5,"The",-2.0761
+R16,"most prompt switches off, 2 slots",16384,0,37369,6,"OK",-2.2825
+R16,"most prompt switches off, 2 slots",16384,0,37369,7,"##",-4.2494
+R16,"most prompt switches off, 2 slots",16384,0,37369,8,"Based",-5.1437
+R16,"most prompt switches off, 2 slots",16384,0,37369,9," key",-5.5866
+R16,"most prompt switches off, 2 slots",16384,0,37369,10,"I",-5.6466
+R16,"most prompt switches off, 2 slots",16384,0,37369,11,"(key",-6.3020
+R16,"most prompt switches off, 2 slots",16384,0,37369,12,"*(",-7.0012
+R16,"most prompt switches off, 2 slots",16384,0,37369,13,"...",-7.3787
+R16,"most prompt switches off, 2 slots",16384,0,37369,14,"""",-7.4917
+R16,"most prompt switches off, 2 slots",16384,0,37369,15,"*",-7.6649
+R16,"most prompt switches off, 2 slots",16384,0,37369,16,"**(",-7.8504
+R16,"most prompt switches off, 2 slots",16384,0,37369,17,"---",-8.0711
+R16,"most prompt switches off, 2 slots",16384,0,37369,18,"?key",-8.1527
+R16,"most prompt switches off, 2 slots",16384,0,37369,19,"\tkey",-8.1750
+R16,"most prompt switches off, 2 slots",16384,0,37369,20,"ok",-8.2127
+R16,"most prompt switches off, 2 slots",16384,1,34713,1,"**",-0.4953
+R16,"most prompt switches off, 2 slots",16384,1,34713,2,"2",-1.8730
+R16,"most prompt switches off, 2 slots",16384,1,34713,3,"Key",-1.8763
+R16,"most prompt switches off, 2 slots",16384,1,34713,4,"key",-2.5405
+R16,"most prompt switches off, 2 slots",16384,1,34713,5,"The",-5.8138
+R16,"most prompt switches off, 2 slots",16384,1,34713,6,"##",-7.3420
+R16,"most prompt switches off, 2 slots",16384,1,34713,7,"Based",-8.0027
+R16,"most prompt switches off, 2 slots",16384,1,34713,8," key",-8.3504
+R16,"most prompt switches off, 2 slots",16384,1,34713,9,"OK",-9.2530
+R16,"most prompt switches off, 2 slots",16384,1,34713,10,"What",-9.5996
+R16,"most prompt switches off, 2 slots",16384,1,34713,11,"Let",-9.7889
+R16,"most prompt switches off, 2 slots",16384,1,34713,12,"###",-9.8398
+R16,"most prompt switches off, 2 slots",16384,1,34713,13,"#",-10.0009
+R16,"most prompt switches off, 2 slots",16384,1,34713,14,"*",-10.5476
+R16,"most prompt switches off, 2 slots",16384,1,34713,15,"_key",-10.8398
+R16,"most prompt switches off, 2 slots",16384,1,34713,16,"1",-10.8644
+R16,"most prompt switches off, 2 slots",16384,1,34713,17,"</think>",-10.8862
+R16,"most prompt switches off, 2 slots",16384,1,34713,18,"`",-10.9821
+R16,"most prompt switches off, 2 slots",16384,1,34713,19,"I",-11.1396
+R16,"most prompt switches off, 2 slots",16384,1,34713,20,"<tool_call>",-11.1834
+R16,"most prompt switches off, 2 slots",16384,2,37115,1,"key",-0.1419
+R16,"most prompt switches off, 2 slots",16384,2,37115,2,"**",-2.2478
+R16,"most prompt switches off, 2 slots",16384,2,37115,3,"2",-4.4607
+R16,"most prompt switches off, 2 slots",16384,2,37115,4,"Key",-4.9440
+R16,"most prompt switches off, 2 slots",16384,2,37115,5," key",-5.3725
+R16,"most prompt switches off, 2 slots",16384,2,37115,6,"##",-7.1527
+R16,"most prompt switches off, 2 slots",16384,2,37115,7,"The",-7.3210
+R16,"most prompt switches off, 2 slots",16384,2,37115,8,"(key",-7.5901
+R16,"most prompt switches off, 2 slots",16384,2,37115,9,"/key",-8.2758
+R16,"most prompt switches off, 2 slots",16384,2,37115,10,"#",-8.5495
+R16,"most prompt switches off, 2 slots",16384,2,37115,11,"\tkey",-9.3167
+R16,"most prompt switches off, 2 slots",16384,2,37115,12,"What",-9.6225
+R16,"most prompt switches off, 2 slots",16384,2,37115,13,"Let",-9.7425
+R16,"most prompt switches off, 2 slots",16384,2,37115,14,":key",-9.7526
+R16,"most prompt switches off, 2 slots",16384,2,37115,15,"[key",-9.9790
+R16,"most prompt switches off, 2 slots",16384,2,37115,16,"**(",-10.3230
+R16,"most prompt switches off, 2 slots",16384,2,37115,17,".key",-10.3373
+R16,"most prompt switches off, 2 slots",16384,2,37115,18,"Here",-10.3493
+R16,"most prompt switches off, 2 slots",16384,2,37115,19,"Hmm",-10.5288
+R16,"most prompt switches off, 2 slots",16384,2,37115,20,"_key",-10.7492
+R16,"most prompt switches off, 2 slots",16384,3,34495,1,"key",-0.0307
+R16,"most prompt switches off, 2 slots",16384,3,34495,2,"Key",-4.3204
+R16,"most prompt switches off, 2 slots",16384,3,34495,3,"The",-5.3741
+R16,"most prompt switches off, 2 slots",16384,3,34495,4,"2",-5.5147
+R16,"most prompt switches off, 2 slots",16384,3,34495,5," key",-5.6285
+R16,"most prompt switches off, 2 slots",16384,3,34495,6,"**",-6.5988
+R16,"most prompt switches off, 2 slots",16384,3,34495,7,"(key",-7.2564
+R16,"most prompt switches off, 2 slots",16384,3,34495,8,"#",-7.3008
+R16,"most prompt switches off, 2 slots",16384,3,34495,9,"##",-7.9446
+R16,"most prompt switches off, 2 slots",16384,3,34495,10,"OK",-8.0174
+R16,"most prompt switches off, 2 slots",16384,3,34495,11,"k",-8.7210
+R16,"most prompt switches off, 2 slots",16384,3,34495,12,"Based",-8.8403
+R16,"most prompt switches off, 2 slots",16384,3,34495,13,"Let",-9.6449
+R16,"most prompt switches off, 2 slots",16384,3,34495,14,"\tkey",-9.8577
+R16,"most prompt switches off, 2 slots",16384,3,34495,15,"Okay",-9.8843
+R16,"most prompt switches off, 2 slots",16384,3,34495,16,"I",-9.9615
+R16,"most prompt switches off, 2 slots",16384,3,34495,17,"---",-9.9856
+R16,"most prompt switches off, 2 slots",16384,3,34495,18,"kb",-10.0539
+R16,"most prompt switches off, 2 slots",16384,3,34495,19,"...",-10.2438
+R16,"most prompt switches off, 2 slots",16384,3,34495,20,"ok",-10.3784
+R16,"most prompt switches off, 2 slots",16384,4,34695,1,"2",-0.3860
+R16,"most prompt switches off, 2 slots",16384,4,34695,2,"**",-1.6641
+R16,"most prompt switches off, 2 slots",16384,4,34695,3,"key",-2.0856
+R16,"most prompt switches off, 2 slots",16384,4,34695,4,"The",-6.0345
+R16,"most prompt switches off, 2 slots",16384,4,34695,5,"##",-6.1869
+R16,"most prompt switches off, 2 slots",16384,4,34695,6,"Key",-6.2725
+R16,"most prompt switches off, 2 slots",16384,4,34695,7,"#",-9.4463
+R16,"most prompt switches off, 2 slots",16384,4,34695,8,"Based",-9.7233
+R16,"most prompt switches off, 2 slots",16384,4,34695,9," key",-9.9706
+R16,"most prompt switches off, 2 slots",16384,4,34695,10,"###",-11.8085
+R16,"most prompt switches off, 2 slots",16384,4,34695,11,"k",-11.8308
+R16,"most prompt switches off, 2 slots",16384,4,34695,12,"*",-12.1898
+R16,"most prompt switches off, 2 slots",16384,4,34695,13,"_key",-12.3245
+R16,"most prompt switches off, 2 slots",16384,4,34695,14,"`",-12.5108
+R16,"most prompt switches off, 2 slots",16384,4,34695,15,"7",-12.6084
+R16,"most prompt switches off, 2 slots",16384,4,34695,16,"(key",-12.6294
+R16,"most prompt switches off, 2 slots",16384,4,34695,17,"KEY",-12.7506
+R16,"most prompt switches off, 2 slots",16384,4,34695,18,"\tkey",-12.7781
+R16,"most prompt switches off, 2 slots",16384,4,34695,19,".key",-12.9562
+R16,"most prompt switches off, 2 slots",16384,4,34695,20,"-key",-13.1312
+R16,"most prompt switches off, 2 slots",16384,5,37019,1,"2",-1.0061
+R16,"most prompt switches off, 2 slots",16384,5,37019,2,"key",-1.0266
+R16,"most prompt switches off, 2 slots",16384,5,37019,3,"##",-1.8978
+R16,"most prompt switches off, 2 slots",16384,5,37019,4," key",-2.6294
+R16,"most prompt switches off, 2 slots",16384,5,37019,5,"Key",-3.7574
+R16,"most prompt switches off, 2 slots",16384,5,37019,6,"The",-3.9343
+R16,"most prompt switches off, 2 slots",16384,5,37019,7,"�",-6.6178
+R16,"most prompt switches off, 2 slots",16384,5,37019,8,"#",-6.7064
+R16,"most prompt switches off, 2 slots",16384,5,37019,9,"---",-6.7602
+R16,"most prompt switches off, 2 slots",16384,5,37019,10,"**",-6.8804
+R16,"most prompt switches off, 2 slots",16384,5,37019,11,"k",-7.0660
+R16,"most prompt switches off, 2 slots",16384,5,37019,12,"(key",-7.6703
+R16,"most prompt switches off, 2 slots",16384,5,37019,13,"\tkey",-7.6719
+R16,"most prompt switches off, 2 slots",16384,5,37019,14,"kb",-7.7812
+R16,"most prompt switches off, 2 slots",16384,5,37019,15,".key",-7.8363
+R16,"most prompt switches off, 2 slots",16384,5,37019,16,">",-8.6410
+R16,"most prompt switches off, 2 slots",16384,5,37019,17,"""",-8.8352
+R16,"most prompt switches off, 2 slots",16384,5,37019,18,"_key",-8.9726
+R16,"most prompt switches off, 2 slots",16384,5,37019,19,"Based",-8.9868
+R16,"most prompt switches off, 2 slots",16384,5,37019,20,"关键",-9.0892
+R16,"most prompt switches off, 2 slots",16384,6,37688,1,"key",-0.4124
+R16,"most prompt switches off, 2 slots",16384,6,37688,2,"OK",-1.7331
+R16,"most prompt switches off, 2 slots",16384,6,37688,3,"The",-2.6312
+R16,"most prompt switches off, 2 slots",16384,6,37688,4,"Key",-3.5162
+R16,"most prompt switches off, 2 slots",16384,6,37688,5,"Based",-3.5260
+R16,"most prompt switches off, 2 slots",16384,6,37688,6,"##",-5.2734
+R16,"most prompt switches off, 2 slots",16384,6,37688,7,"ok",-5.3382
+R16,"most prompt switches off, 2 slots",16384,6,37688,8," key",-5.4485
+R16,"most prompt switches off, 2 slots",16384,6,37688,9,"Yes",-5.8023
+R16,"most prompt switches off, 2 slots",16384,6,37688,10,"(key",-6.3938
+R16,"most prompt switches off, 2 slots",16384,6,37688,11,"Okay",-6.4490
+R16,"most prompt switches off, 2 slots",16384,6,37688,12,"Ok",-6.8043
+R16,"most prompt switches off, 2 slots",16384,6,37688,13,"Under",-6.9935
+R16,"most prompt switches off, 2 slots",16384,6,37688,14,"2",-7.1729
+R16,"most prompt switches off, 2 slots",16384,6,37688,15,"No",-7.4994
+R16,"most prompt switches off, 2 slots",16384,6,37688,16,"根据",-7.8362
+R16,"most prompt switches off, 2 slots",16384,6,37688,17,"Of",-7.9709
+R16,"most prompt switches off, 2 slots",16384,6,37688,18,"According",-8.1359
+R16,"most prompt switches off, 2 slots",16384,6,37688,19,"""",-8.2815
+R16,"most prompt switches off, 2 slots",16384,6,37688,20,"This",-8.4281
+R16,"most prompt switches off, 2 slots",16384,7,35729,1,"key",-0.6401
+R16,"most prompt switches off, 2 slots",16384,7,35729,2,"OK",-2.1115
+R16,"most prompt switches off, 2 slots",16384,7,35729,3," key",-2.2659
+R16,"most prompt switches off, 2 slots",16384,7,35729,4,"##",-2.5053
+R16,"most prompt switches off, 2 slots",16384,7,35729,5,"Key",-3.0310
+R16,"most prompt switches off, 2 slots",16384,7,35729,6,"#",-3.2032
+R16,"most prompt switches off, 2 slots",16384,7,35729,7,"The",-4.0070
+R16,"most prompt switches off, 2 slots",16384,7,35729,8,"**",-4.0162
+R16,"most prompt switches off, 2 slots",16384,7,35729,9,"Let",-4.7516
+R16,"most prompt switches off, 2 slots",16384,7,35729,10,"I",-5.4769
+R16,"most prompt switches off, 2 slots",16384,7,35729,11,"`",-5.5949
+R16,"most prompt switches off, 2 slots",16384,7,35729,12,"(key",-6.0131
+R16,"most prompt switches off, 2 slots",16384,7,35729,13,"""",-6.3568
+R16,"most prompt switches off, 2 slots",16384,7,35729,14,"Based",-6.4790
+R16,"most prompt switches off, 2 slots",16384,7,35729,15,"?key",-6.4885
+R16,"most prompt switches off, 2 slots",16384,7,35729,16,"/key",-6.7641
+R16,"most prompt switches off, 2 slots",16384,7,35729,17,"2",-6.7665
+R16,"most prompt switches off, 2 slots",16384,7,35729,18,"---",-6.8166
+R16,"most prompt switches off, 2 slots",16384,7,35729,19,"\tkey",-6.8909
+R16,"most prompt switches off, 2 slots",16384,7,35729,20,".key",-7.1159
+R4,"most prompt switches off, 2 slots",4096,0,37369,1,"key",-0.6359
+R4,"most prompt switches off, 2 slots",4096,0,37369,2,"Key",-1.5216
+R4,"most prompt switches off, 2 slots",4096,0,37369,3,"2",-2.5866
+R4,"most prompt switches off, 2 slots",4096,0,37369,4,"The",-2.6208
+R4,"most prompt switches off, 2 slots",4096,0,37369,5,"OK",-3.2130
+R4,"most prompt switches off, 2 slots",4096,0,37369,6,"**",-3.2236
+R4,"most prompt switches off, 2 slots",4096,0,37369,7," key",-4.9435
+R4,"most prompt switches off, 2 slots",4096,0,37369,8,"Based",-5.3656
+R4,"most prompt switches off, 2 slots",4096,0,37369,9,"I",-6.0450
+R4,"most prompt switches off, 2 slots",4096,0,37369,10,"/key",-6.6289
+R4,"most prompt switches off, 2 slots",4096,0,37369,11,"(key",-6.6456
+R4,"most prompt switches off, 2 slots",4096,0,37369,12,"To",-7.2970
+R4,"most prompt switches off, 2 slots",4096,0,37369,13,":key",-7.5586
+R4,"most prompt switches off, 2 slots",4096,0,37369,14,"\tkey",-7.5600
+R4,"most prompt switches off, 2 slots",4096,0,37369,15,"_key",-7.8413
+R4,"most prompt switches off, 2 slots",4096,0,37369,16,"##",-7.9542
+R4,"most prompt switches off, 2 slots",4096,0,37369,17,"...",-8.1715
+R4,"most prompt switches off, 2 slots",4096,0,37369,18,"?key",-8.2298
+R4,"most prompt switches off, 2 slots",4096,0,37369,19,"Okay",-8.4569
+R4,"most prompt switches off, 2 slots",4096,0,37369,20,"*(",-8.4641
+R4,"most prompt switches off, 2 slots",4096,1,34713,1,"2",-0.8274
+R4,"most prompt switches off, 2 slots",4096,1,34713,2,"**",-1.6502
+R4,"most prompt switches off, 2 slots",4096,1,34713,3,"Key",-1.7139
+R4,"most prompt switches off, 2 slots",4096,1,34713,4,"key",-1.7159
+R4,"most prompt switches off, 2 slots",4096,1,34713,5,"##",-5.0401
+R4,"most prompt switches off, 2 slots",4096,1,34713,6,"The",-6.4792
+R4,"most prompt switches off, 2 slots",4096,1,34713,7,"Based",-7.0574
+R4,"most prompt switches off, 2 slots",4096,1,34713,8,"OK",-7.6052
+R4,"most prompt switches off, 2 slots",4096,1,34713,9," key",-8.3384
+R4,"most prompt switches off, 2 slots",4096,1,34713,10,"What",-8.8842
+R4,"most prompt switches off, 2 slots",4096,1,34713,11,"Let",-9.1096
+R4,"most prompt switches off, 2 slots",4096,1,34713,12,"I",-9.5474
+R4,"most prompt switches off, 2 slots",4096,1,34713,13,"#",-9.7601
+R4,"most prompt switches off, 2 slots",4096,1,34713,14,"(key",-10.1777
+R4,"most prompt switches off, 2 slots",4096,1,34713,15,"_key",-10.2536
+R4,"most prompt switches off, 2 slots",4096,1,34713,16,"That",-10.3301
+R4,"most prompt switches off, 2 slots",4096,1,34713,17,"""",-10.3576
+R4,"most prompt switches off, 2 slots",4096,1,34713,18,"Okay",-10.6254
+R4,"most prompt switches off, 2 slots",4096,1,34713,19,"*",-10.6943
+R4,"most prompt switches off, 2 slots",4096,1,34713,20,"k",-10.7162
+R4,"most prompt switches off, 2 slots",4096,2,37115,1,"key",-0.3564
+R4,"most prompt switches off, 2 slots",4096,2,37115,2,"**",-1.3129
+R4,"most prompt switches off, 2 slots",4096,2,37115,3,"Key",-4.0627
+R4,"most prompt switches off, 2 slots",4096,2,37115,4,"2",-4.9579
+R4,"most prompt switches off, 2 slots",4096,2,37115,5,"#",-6.1540
+R4,"most prompt switches off, 2 slots",4096,2,37115,6," key",-6.5075
+R4,"most prompt switches off, 2 slots",4096,2,37115,7,"The",-6.7116
+R4,"most prompt switches off, 2 slots",4096,2,37115,8,"##",-7.4757
+R4,"most prompt switches off, 2 slots",4096,2,37115,9,"(key",-7.9028
+R4,"most prompt switches off, 2 slots",4096,2,37115,10,"Let",-9.1681
+R4,"most prompt switches off, 2 slots",4096,2,37115,11,"What",-10.0852
+R4,"most prompt switches off, 2 slots",4096,2,37115,12,"[key",-10.4191
+R4,"most prompt switches off, 2 slots",4096,2,37115,13,"\tkey",-10.4252
+R4,"most prompt switches off, 2 slots",4096,2,37115,14,"I",-10.4374
+R4,"most prompt switches off, 2 slots",4096,2,37115,15,":key",-10.5260
+R4,"most prompt switches off, 2 slots",4096,2,37115,16,"**(",-10.5340
+R4,"most prompt switches off, 2 slots",4096,2,37115,17,"/key",-10.5596
+R4,"most prompt switches off, 2 slots",4096,2,37115,18,"(",-10.7631
+R4,"most prompt switches off, 2 slots",4096,2,37115,19,"Here",-10.8777
+R4,"most prompt switches off, 2 slots",4096,2,37115,20,"""",-10.9792
+R4,"most prompt switches off, 2 slots",4096,3,34495,1,"key",-0.0888
+R4,"most prompt switches off, 2 slots",4096,3,34495,2,"Key",-3.1422
+R4,"most prompt switches off, 2 slots",4096,3,34495,3,"2",-4.3559
+R4,"most prompt switches off, 2 slots",4096,3,34495,4,"The",-4.5853
+R4,"most prompt switches off, 2 slots",4096,3,34495,5,"**",-4.9993
+R4,"most prompt switches off, 2 slots",4096,3,34495,6,"#",-5.5308
+R4,"most prompt switches off, 2 slots",4096,3,34495,7," key",-5.6265
+R4,"most prompt switches off, 2 slots",4096,3,34495,8,"(key",-6.5567
+R4,"most prompt switches off, 2 slots",4096,3,34495,9,"OK",-7.0526
+R4,"most prompt switches off, 2 slots",4096,3,34495,10,"Based",-7.7694
+R4,"most prompt switches off, 2 slots",4096,3,34495,11,"Let",-8.4588
+R4,"most prompt switches off, 2 slots",4096,3,34495,12,"##",-8.5595
+R4,"most prompt switches off, 2 slots",4096,3,34495,13,"Okay",-9.3206
+R4,"most prompt switches off, 2 slots",4096,3,34495,14,"\tkey",-9.5174
+R4,"most prompt switches off, 2 slots",4096,3,34495,15,"I",-9.5449
+R4,"most prompt switches off, 2 slots",4096,3,34495,16,"KEY",-9.7490
+R4,"most prompt switches off, 2 slots",4096,3,34495,17,"k",-9.7534
+R4,"most prompt switches off, 2 slots",4096,3,34495,18,"""",-9.7665
+R4,"most prompt switches off, 2 slots",4096,3,34495,19,"---",-9.8639
+R4,"most prompt switches off, 2 slots",4096,3,34495,20,"Hmm",-9.9721
+R4,"most prompt switches off, 2 slots",4096,4,34695,1,"2",-0.7080
+R4,"most prompt switches off, 2 slots",4096,4,34695,2,"key",-1.3878
+R4,"most prompt switches off, 2 slots",4096,4,34695,3,"**",-1.7408
+R4,"most prompt switches off, 2 slots",4096,4,34695,4,"Key",-3.4151
+R4,"most prompt switches off, 2 slots",4096,4,34695,5,"The",-3.6105
+R4,"most prompt switches off, 2 slots",4096,4,34695,6,"##",-4.2536
+R4,"most prompt switches off, 2 slots",4096,4,34695,7,"#",-5.5796
+R4,"most prompt switches off, 2 slots",4096,4,34695,8," key",-6.9776
+R4,"most prompt switches off, 2 slots",4096,4,34695,9,"Based",-6.9987
+R4,"most prompt switches off, 2 slots",4096,4,34695,10,"OK",-8.3019
+R4,"most prompt switches off, 2 slots",4096,4,34695,11,"k",-8.6722
+R4,"most prompt switches off, 2 slots",4096,4,34695,12,"(key",-8.7060
+R4,"most prompt switches off, 2 slots",4096,4,34695,13,"`",-8.8608
+R4,"most prompt switches off, 2 slots",4096,4,34695,14,"Let",-8.9700
+R4,"most prompt switches off, 2 slots",4096,4,34695,15,"�",-9.0657
+R4,"most prompt switches off, 2 slots",4096,4,34695,16,"###",-9.1822
+R4,"most prompt switches off, 2 slots",4096,4,34695,17,"_key",-9.3891
+R4,"most prompt switches off, 2 slots",4096,4,34695,18,"Under",-9.8152
+R4,"most prompt switches off, 2 slots",4096,4,34695,19,"""",-9.8305
+R4,"most prompt switches off, 2 slots",4096,4,34695,20,"*",-9.9133
+R4,"most prompt switches off, 2 slots",4096,5,37019,1,"##",-0.1535
+R4,"most prompt switches off, 2 slots",4096,5,37019,2,"2",-1.9961
+R4,"most prompt switches off, 2 slots",4096,5,37019,3,"OK",-5.9064
+R4,"most prompt switches off, 2 slots",4096,5,37019,4,"**",-6.4198
+R4,"most prompt switches off, 2 slots",4096,5,37019,5,"key",-7.7374
+R4,"most prompt switches off, 2 slots",4096,5,37019,6,"Key",-8.1746
+R4,"most prompt switches off, 2 slots",4096,5,37019,7,"The",-8.2115
+R4,"most prompt switches off, 2 slots",4096,5,37019,8," key",-8.4510
+R4,"most prompt switches off, 2 slots",4096,5,37019,9,"""",-9.0525
+R4,"most prompt switches off, 2 slots",4096,5,37019,10,";",-9.8539
+R4,"most prompt switches off, 2 slots",4096,5,37019,11,"---",-9.8779
+R4,"most prompt switches off, 2 slots",4096,5,37019,12,"#",-10.0693
+R4,"most prompt switches off, 2 slots",4096,5,37019,13,"�",-10.1425
+R4,"most prompt switches off, 2 slots",4096,5,37019,14,"###",-10.1925
+R4,"most prompt switches off, 2 slots",4096,5,37019,15,"(key",-10.4463
+R4,"most prompt switches off, 2 slots",4096,5,37019,16,"</think>",-10.5743
+R4,"most prompt switches off, 2 slots",4096,5,37019,17,"KEY",-10.8120
+R4,"most prompt switches off, 2 slots",4096,5,37019,18,"✅",-10.8569
+R4,"most prompt switches off, 2 slots",4096,5,37019,19,".key",-11.0022
+R4,"most prompt switches off, 2 slots",4096,5,37019,20,"✓",-11.1765
+R4,"most prompt switches off, 2 slots",4096,6,37688,1,"key",-0.4017
+R4,"most prompt switches off, 2 slots",4096,6,37688,2,"OK",-1.9896
+R4,"most prompt switches off, 2 slots",4096,6,37688,3,"Based",-2.2200
+R4,"most prompt switches off, 2 slots",4096,6,37688,4,"The",-3.6321
+R4,"most prompt switches off, 2 slots",4096,6,37688,5,"Key",-3.9007
+R4,"most prompt switches off, 2 slots",4096,6,37688,6,"ok",-4.7595
+R4,"most prompt switches off, 2 slots",4096,6,37688,7," key",-5.0192
+R4,"most prompt switches off, 2 slots",4096,6,37688,8,"##",-5.6867
+R4,"most prompt switches off, 2 slots",4096,6,37688,9,"Okay",-5.8198
+R4,"most prompt switches off, 2 slots",4096,6,37688,10,"2",-6.4211
+R4,"most prompt switches off, 2 slots",4096,6,37688,11,"No",-6.4600
+R4,"most prompt switches off, 2 slots",4096,6,37688,12,"Ok",-6.4862
+R4,"most prompt switches off, 2 slots",4096,6,37688,13,"Yes",-6.6558
+R4,"most prompt switches off, 2 slots",4096,6,37688,14,"(key",-6.7116
+R4,"most prompt switches off, 2 slots",4096,6,37688,15,"I",-6.8088
+R4,"most prompt switches off, 2 slots",4096,6,37688,16,"根据",-6.9815
+R4,"most prompt switches off, 2 slots",4096,6,37688,17,"`",-7.1552
+R4,"most prompt switches off, 2 slots",4096,6,37688,18,"**",-7.1725
+R4,"most prompt switches off, 2 slots",4096,6,37688,19,"To",-7.5754
+R4,"most prompt switches off, 2 slots",4096,6,37688,20,"According",-7.6829
+R4,"most prompt switches off, 2 slots",4096,7,35729,1,"key",-0.0605
+R4,"most prompt switches off, 2 slots",4096,7,35729,2," key",-3.6623
+R4,"most prompt switches off, 2 slots",4096,7,35729,3,"OK",-4.3872
+R4,"most prompt switches off, 2 slots",4096,7,35729,4,"Key",-4.5178
+R4,"most prompt switches off, 2 slots",4096,7,35729,5,"#",-5.3749
+R4,"most prompt switches off, 2 slots",4096,7,35729,6,"The",-7.0067
+R4,"most prompt switches off, 2 slots",4096,7,35729,7,"##",-7.5535
+R4,"most prompt switches off, 2 slots",4096,7,35729,8,"I",-7.6840
+R4,"most prompt switches off, 2 slots",4096,7,35729,9,"2",-8.1478
+R4,"most prompt switches off, 2 slots",4096,7,35729,10,"ok",-8.1788
+R4,"most prompt switches off, 2 slots",4096,7,35729,11,"Let",-8.4733
+R4,"most prompt switches off, 2 slots",4096,7,35729,12,"`",-8.5049
+R4,"most prompt switches off, 2 slots",4096,7,35729,13,"**",-8.5712
+R4,"most prompt switches off, 2 slots",4096,7,35729,14,"Okay",-8.6222
+R4,"most prompt switches off, 2 slots",4096,7,35729,15,"(key",-8.6277
+R4,"most prompt switches off, 2 slots",4096,7,35729,16,"\tkey",-8.7857
+R4,"most prompt switches off, 2 slots",4096,7,35729,17,"Based",-8.9915
+R4,"most prompt switches off, 2 slots",4096,7,35729,18,"_key",-9.0308
+R4,"most prompt switches off, 2 slots",4096,7,35729,19,"Here",-9.4241
+R4,"most prompt switches off, 2 slots",4096,7,35729,20,"z",-9.5251
+G4,"production, 2 slots",4096,0,37369,1,"The",-0.7685
+G4,"production, 2 slots",4096,0,37369,2,"Key",-1.7164
+G4,"production, 2 slots",4096,0,37369,3,"key",-1.8461
+G4,"production, 2 slots",4096,0,37369,4,"**",-2.3844
+G4,"production, 2 slots",4096,0,37369,5,"Based",-2.8437
+G4,"production, 2 slots",4096,0,37369,6,"2",-4.4921
+G4,"production, 2 slots",4096,0,37369,7,"##",-4.7910
+G4,"production, 2 slots",4096,0,37369,8," key",-5.0849
+G4,"production, 2 slots",4096,0,37369,9,"I",-5.2400
+G4,"production, 2 slots",4096,0,37369,10,"k",-6.3918
+G4,"production, 2 slots",4096,0,37369,11,":key",-6.8715
+G4,"production, 2 slots",4096,0,37369,12,"OK",-6.9258
+G4,"production, 2 slots",4096,0,37369,13,"(key",-7.0543
+G4,"production, 2 slots",4096,0,37369,14,"To",-7.0595
+G4,"production, 2 slots",4096,0,37369,15,"n",-7.1038
+G4,"production, 2 slots",4096,0,37369,16,"?key",-7.1615
+G4,"production, 2 slots",4096,0,37369,17,"/key",-7.4271
+G4,"production, 2 slots",4096,0,37369,18,"_key",-7.5870
+G4,"production, 2 slots",4096,0,37369,19,"\tkey",-7.9775
+G4,"production, 2 slots",4096,0,37369,20,"•",-8.0108
+G4,"production, 2 slots",4096,1,34713,1,"key",-0.8207
+G4,"production, 2 slots",4096,1,34713,2,"2",-1.4480
+G4,"production, 2 slots",4096,1,34713,3,"**",-1.7180
+G4,"production, 2 slots",4096,1,34713,4,"Key",-1.9739
+G4,"production, 2 slots",4096,1,34713,5,"The",-5.7365
+G4,"production, 2 slots",4096,1,34713,6,"##",-6.3493
+G4,"production, 2 slots",4096,1,34713,7,"*",-8.6958
+G4,"production, 2 slots",4096,1,34713,8," key",-8.7053
+G4,"production, 2 slots",4096,1,34713,9,"Based",-8.7273
+G4,"production, 2 slots",4096,1,34713,10,"No",-8.8928
+G4,"production, 2 slots",4096,1,34713,11,"#",-9.6251
+G4,"production, 2 slots",4096,1,34713,12,"Let",-9.7839
+G4,"production, 2 slots",4096,1,34713,13,">",-9.8791
+G4,"production, 2 slots",4096,1,34713,14,"I",-9.8941
+G4,"production, 2 slots",4096,1,34713,15,"What",-10.1292
+G4,"production, 2 slots",4096,1,34713,16,"OK",-10.2568
+G4,"production, 2 slots",4096,1,34713,17,"`",-10.3044
+G4,"production, 2 slots",4096,1,34713,18,"That",-10.3687
+G4,"production, 2 slots",4096,1,34713,19,"###",-10.6133
+G4,"production, 2 slots",4096,1,34713,20,"-",-10.6485
+G4,"production, 2 slots",4096,2,37115,1,"**",-0.0173
+G4,"production, 2 slots",4096,2,37115,2,"2",-4.3171
+G4,"production, 2 slots",4096,2,37115,3,"key",-5.9343
+G4,"production, 2 slots",4096,2,37115,4,"##",-7.3124
+G4,"production, 2 slots",4096,2,37115,5,"#",-8.4803
+G4,"production, 2 slots",4096,2,37115,6,"The",-9.2395
+G4,"production, 2 slots",4096,2,37115,7,"Key",-10.1918
+G4,"production, 2 slots",4096,2,37115,8," key",-10.7155
+G4,"production, 2 slots",4096,2,37115,9,"###",-10.7233
+G4,"production, 2 slots",4096,2,37115,10,"*",-11.3520
+G4,"production, 2 slots",4096,2,37115,11,"---",-11.7629
+G4,"production, 2 slots",4096,2,37115,12,"Hmm",-11.8200
+G4,"production, 2 slots",4096,2,37115,13,"""",-12.0029
+G4,"production, 2 slots",4096,2,37115,14,"(key",-12.0884
+G4,"production, 2 slots",4096,2,37115,15,"Here",-12.1392
+G4,"production, 2 slots",4096,2,37115,16,"Let",-12.5661
+G4,"production, 2 slots",4096,2,37115,17,"\tkey",-12.6142
+G4,"production, 2 slots",4096,2,37115,18,"**(",-12.6498
+G4,"production, 2 slots",4096,2,37115,19,"?**",-12.7612
+G4,"production, 2 slots",4096,2,37115,20,"Thinking",-12.8250
+G4,"production, 2 slots",4096,3,34495,1,"key",-0.1082
+G4,"production, 2 slots",4096,3,34495,2,"2",-2.8764
+G4,"production, 2 slots",4096,3,34495,3,"**",-4.2060
+G4,"production, 2 slots",4096,3,34495,4,"Key",-4.4935
+G4,"production, 2 slots",4096,3,34495,5,"Based",-4.9560
+G4,"production, 2 slots",4096,3,34495,6,"The",-5.3122
+G4,"production, 2 slots",4096,3,34495,7," key",-5.9334
+G4,"production, 2 slots",4096,3,34495,8,"##",-6.7542
+G4,"production, 2 slots",4096,3,34495,9,"#",-7.2738
+G4,"production, 2 slots",4096,3,34495,10,"(key",-7.3336
+G4,"production, 2 slots",4096,3,34495,11,"OK",-7.9137
+G4,"production, 2 slots",4096,3,34495,12,"Let",-8.0347
+G4,"production, 2 slots",4096,3,34495,13,"I",-8.1081
+G4,"production, 2 slots",4096,3,34495,14,"�",-8.1411
+G4,"production, 2 slots",4096,3,34495,15,"To",-8.5586
+G4,"production, 2 slots",4096,3,34495,16,"---",-8.6867
+G4,"production, 2 slots",4096,3,34495,17,"In",-9.3314
+G4,"production, 2 slots",4096,3,34495,18,"✅",-9.6668
+G4,"production, 2 slots",4096,3,34495,19,"""",-9.7435
+G4,"production, 2 slots",4096,3,34495,20,"�",-10.0372
+G4,"production, 2 slots",4096,4,34695,1,"key",-0.4596
+G4,"production, 2 slots",4096,4,34695,2,"**",-1.3047
+G4,"production, 2 slots",4096,4,34695,3,"2",-2.4761
+G4,"production, 2 slots",4096,4,34695,4,"Key",-5.3784
+G4,"production, 2 slots",4096,4,34695,5,"The",-5.5099
+G4,"production, 2 slots",4096,4,34695,6,"##",-5.5408
+G4,"production, 2 slots",4096,4,34695,7,"#",-9.5742
+G4,"production, 2 slots",4096,4,34695,8," key",-9.7412
+G4,"production, 2 slots",4096,4,34695,9,"OK",-9.8046
+G4,"production, 2 slots",4096,4,34695,10,"`",-10.2993
+G4,"production, 2 slots",4096,4,34695,11,"Based",-10.4875
+G4,"production, 2 slots",4096,4,34695,12,"k",-10.6242
+G4,"production, 2 slots",4096,4,34695,13,"Here",-11.0785
+G4,"production, 2 slots",4096,4,34695,14,"""",-11.1255
+G4,"production, 2 slots",4096,4,34695,15,"*",-11.1325
+G4,"production, 2 slots",4096,4,34695,16,"Let",-11.2036
+G4,"production, 2 slots",4096,4,34695,17,"---",-11.2893
+G4,"production, 2 slots",4096,4,34695,18,"###",-11.3968
+G4,"production, 2 slots",4096,4,34695,19,"KEY",-11.4315
+G4,"production, 2 slots",4096,4,34695,20,"(key",-11.9028
+G4,"production, 2 slots",4096,5,37019,1,"2",-0.0164
+G4,"production, 2 slots",4096,5,37019,2,"##",-4.3738
+G4,"production, 2 slots",4096,5,37019,3,"key",-6.2173
+G4,"production, 2 slots",4096,5,37019,4,"OK",-7.2200
+G4,"production, 2 slots",4096,5,37019,5," key",-7.5814
+G4,"production, 2 slots",4096,5,37019,6,"The",-8.6143
+G4,"production, 2 slots",4096,5,37019,7,"k",-10.1186
+G4,"production, 2 slots",4096,5,37019,8,"**",-10.7388
+G4,"production, 2 slots",4096,5,37019,9,"#",-10.8020
+G4,"production, 2 slots",4096,5,37019,10,"�",-10.8438
+G4,"production, 2 slots",4096,5,37019,11,"Key",-11.1169
+G4,"production, 2 slots",4096,5,37019,12,"---",-11.1609
+G4,"production, 2 slots",4096,5,37019,13,"""",-11.1810
+G4,"production, 2 slots",4096,5,37019,14,"(key",-11.1937
+G4,"production, 2 slots",4096,5,37019,15,"凯",-12.1328
+G4,"production, 2 slots",4096,5,37019,16,">",-12.1470
+G4,"production, 2 slots",4096,5,37019,17,"Based",-12.1862
+G4,"production, 2 slots",4096,5,37019,18,"\tkey",-12.3106
+G4,"production, 2 slots",4096,5,37019,19,";",-12.4429
+G4,"production, 2 slots",4096,5,37019,20,"kb",-12.5807
+G4,"production, 2 slots",4096,6,37688,1,"key",-1.0059
+G4,"production, 2 slots",4096,6,37688,2,"OK",-1.2449
+G4,"production, 2 slots",4096,6,37688,3,"##",-2.1112
+G4,"production, 2 slots",4096,6,37688,4,"The",-2.9354
+G4,"production, 2 slots",4096,6,37688,5,"ok",-3.2093
+G4,"production, 2 slots",4096,6,37688,6,"Based",-3.2446
+G4,"production, 2 slots",4096,6,37688,7,"Key",-4.1824
+G4,"production, 2 slots",4096,6,37688,8,"**",-4.2855
+G4,"production, 2 slots",4096,6,37688,9," key",-4.7441
+G4,"production, 2 slots",4096,6,37688,10,"2",-5.1026
+G4,"production, 2 slots",4096,6,37688,11,"Okay",-5.2271
+G4,"production, 2 slots",4096,6,37688,12,"(key",-5.3927
+G4,"production, 2 slots",4096,6,37688,13,";",-5.5210
+G4,"production, 2 slots",4096,6,37688,14,"根据",-5.6519
+G4,"production, 2 slots",4096,6,37688,15,"Ok",-5.7459
+G4,"production, 2 slots",4096,6,37688,16,"#",-6.5248
+G4,"production, 2 slots",4096,6,37688,17,"Sure",-6.5421
+G4,"production, 2 slots",4096,6,37688,18,"(",-6.7002
+G4,"production, 2 slots",4096,6,37688,19,"I",-6.7258
+G4,"production, 2 slots",4096,6,37688,20,"Yes",-6.9293
+G4,"production, 2 slots",4096,7,35729,1,"key",-0.1324
+G4,"production, 2 slots",4096,7,35729,2," key",-2.4702
+G4,"production, 2 slots",4096,7,35729,3,"#",-4.4873
+G4,"production, 2 slots",4096,7,35729,4,"Key",-4.5941
+G4,"production, 2 slots",4096,7,35729,5,"The",-5.1536
+G4,"production, 2 slots",4096,7,35729,6,"`",-5.8242
+G4,"production, 2 slots",4096,7,35729,7,"Let",-7.0274
+G4,"production, 2 slots",4096,7,35729,8,"(key",-7.2745
+G4,"production, 2 slots",4096,7,35729,9,"**",-7.3013
+G4,"production, 2 slots",4096,7,35729,10,"##",-7.3039
+G4,"production, 2 slots",4096,7,35729,11,"\tkey",-7.3828
+G4,"production, 2 slots",4096,7,35729,12,"""",-7.4153
+G4,"production, 2 slots",4096,7,35729,13,"Based",-7.4478
+G4,"production, 2 slots",4096,7,35729,14,"2",-7.7131
+G4,"production, 2 slots",4096,7,35729,15,",key",-7.9029
+G4,"production, 2 slots",4096,7,35729,16,"kb",-8.0940
+G4,"production, 2 slots",4096,7,35729,17,"[key",-8.1595
+G4,"production, 2 slots",4096,7,35729,18,"OK",-8.2247
+G4,"production, 2 slots",4096,7,35729,19,".key",-8.2782
+G4,"production, 2 slots",4096,7,35729,20,":key",-8.3716
