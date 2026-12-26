@@ -36,7 +36,19 @@ An agent turn adds about 3,000 tokens and asks for up to 300. The total times wi
 
 **One chat went wrong with four slots.** One of the four chats replied only "OK" to every question, in all three runs with four slots, and in none of the two runs with two. Its first message had asked for "OK", so it may be copying itself, but the same chat was fine with two slots.
 
-We looked for an engine fault and found none (E1343, E1344). The first word comes from the prompt read, before a slot takes over. For this chat "OK" already had a 19% chance with two slots; with four it was 57% and won. Four slots leave less VRAM, so prompts are read in other chunk lengths, and that alone moves the first-token probabilities: with most of our prompt switches off, a change of chunk length still gave a median KL of 0.21 over eight chats, against 0.57 with production settings. Runs with the same settings are identical. Eight chats are too few to say how much our switches add. Once it had said "OK", the chat copied itself.
+We looked for an engine fault and found none (E1343, E1344). The first word comes from the prompt read, before a slot takes over. For this chat "OK" already had a 19% chance with two slots; with four it was 57% and won. Four slots leave less VRAM, so prompts are read in other chunk lengths, and that alone moves the first-token probabilities: it does so with our patches and without them. Once it had said "OK", the chat copied itself.
+
+The first token of eight chats, read once in long and once in short chunks (`--prefill` 16384 and 4096; E1344, E1345, E1347):
+
+| Build | Median KL | Largest | Same first token | Read, 35K prompt |
+|---|---:|---:|---:|---:|
+| production | 0.57 | 2.5 | 3 of 8 | 5,860 tok/s |
+| production, FP16 products off (`STRATA_HIP_PROMPT_F16=0`) | 0.34 | 0.8 | 5 of 8 | 2,560 |
+| upstream 0.2.42, unpatched, its defaults | 0.90 | 3.6 | - | - |
+| the same, its RDNA2 speed-ups off | 0.37 | 3.6 | 4 of 8 | 2,489 |
+| the same, FP16 products off too | 0.30 | 1.5 | 3 of 8 | 1,615 |
+
+Runs with the same settings are identical. Layer by layer (E1346, one prompt), the first difference comes from the FP16 matrix products, whose results depend on how many rows they take at once. Without them it starts a thousand times smaller, and still grows to the same 14% at the last layer. So we keep FP16: turning it off costs more than half the read speed (it also turns our int8 products off) and does not make the answers settle. This is about how steady the first word is, not how accurate it is: [Precision](#precision-of-the-int8-expert-path) below has the accuracy figures. We have not compared with an independent implementation layer by layer, so a fault common to all these builds is not ruled out.
 
 ### What the settings do
 
