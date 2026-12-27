@@ -124,6 +124,11 @@ config `patches/strata/configs/muse-glimmer.json`, numbers in `docs/muse-glimmer
 `STRATA_GLIMMER_TP` lines: a line with "is off" means one card does the work. Do not retry: 15 drafts a round (slower than 7 on every text, E1329),
 int8 queries in the prompt attention (7% faster on the kernel, 13 times the error, E1324).
 
+Mistral 5 NemoChonk Nano 95B-A7B uses the `strata-nemochonk` engine: `Vop3p/Strata:nemochonk-rdna2` = `patches/strata/0022` on upstream `464a7bde8`,
+config `patches/strata/configs/mistral-5-nano.json`, numbers in `docs/mistral-5-nano.md`. Check the engine log: `KV cache type: q8_0` twice (once per card)
+and one `NCX_MQA_R2` and one `NCX_IDX_R2` line per card; without `--kv q8` both kernels stay off. Do not retry: deeper drafts (acceptance 33 to 50%, E1357),
+`NCX_TMAX=4096` (slower than 2048, E1352), experts on the idle card for decode (handover costs what it saves, E1366). `NCX_COPY_MERGE` / `NCX_RQ_FUSE` give +2% together (E1362).
+
 Several Qwen4 requests at once: keep `"parallel": 2`. With 4, agent chats were not faster (E1342). First-token probabilities depend on the
 prompt chunk length, also in unpatched upstream (E1344 to E1347): compare answers only between runs with the same settings. `STRATA_SLOT_READ`, `_WIDE`, `_AHEAD` make the first token two to three times later (E1340).
 

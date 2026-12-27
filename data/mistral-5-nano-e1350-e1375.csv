@@ -1,0 +1,28 @@
+experiment,arm,cards,context,kv,switches,prompt,read_tok_s,needles_found,write_tok_s,note
+E1350,upstream 0.2.44,1,65536,bf16,,4K,624,3/3,67.6,write = 700-token prose; 64.0 on 900-token code
+E1350,upstream 0.2.44,1,65536,bf16,,16K,575,3/3,,
+E1350,upstream 0.2.44,1,65536,bf16,,60K,543,,,needles not judged (output limit too small)
+E1350,with #11686,1,65536,bf16,,4K,1167,3/3,67.7,
+E1350,with #11686,1,65536,bf16,,16K,1090,3/3,,
+E1350,with #11686,1,65536,bf16,,60K,1006,,,needles not judged (output limit too small)
+E1350,layer split 20,2,65536,bf16,,4K,1531,,68.8,
+E1350,layer split 20,2,65536,bf16,,16K,1727,3/3,,
+E1350,layer split 20,2,65536,bf16,,60K,1667,,,
+E1355,layer split 20,2,65536,bf16,NCX_TMAX=2048,2K,1160,3/3,,
+E1355,layer split 20,2,65536,bf16,NCX_TMAX=2048,4K,1701,3/3,,
+E1355,layer split 20,2,65536,bf16,NCX_TMAX=2048,8K,1987,3/3,,
+E1355,layer split 20,2,65536,bf16,NCX_TMAX=2048,16K,2158,3/3,,
+E1357,layer split 20,2,65536,bf16,NCX_TMAX=2048 NCX_SPEC_MTP=1,prose,,3/3,72.9,mean of two runs (71.2 and 74.5)
+E1357,layer split 20,2,65536,bf16,NCX_TMAX=2048 NCX_SPEC_MTP=1,code,,3/3,83.9,mean of two runs (85.8 and 82.0)
+E1357,layer split 20,2,65536,bf16,NCX_TMAX=2048 NCX_SPEC_MTP=1 NCX_SPEC_MTPGATE=0,prose,,3/3,80.1,
+E1357,layer split 20,2,65536,bf16,NCX_TMAX=2048 NCX_SPEC_MTP=1 NCX_SPEC_MTPGATE=0,code,,3/3,93.3,
+E1373,q8 + attention kernel,2,65536,q8,production switches + NCX_MQA_R2=1,16K,2251,3/3,101,second 16K request 1737 (one run)
+E1373,q8 + attention kernel,2,524288,q8,production switches + NCX_MQA_R2=1,16K,2183,3/3,,second request 2168
+E1373,q8 + attention kernel,2,524288,q8,production switches + NCX_MQA_R2=1,488121 tokens,1057,3/3,,466.9 s
+E1373,q8 + attention kernel,2,1048576,q8,production switches + NCX_MQA_R2=1,982481 tokens,548,,,1800 s; answer cut by the output limit so needles not judged
+E1374,q8 + both kernels,2,65536,q8,production switches + NCX_MQA_R2=1 NCX_IDX_R2=1,16K,2309,3/3,90,second request 2269; write 96
+E1374,q8 + both kernels,2,524288,q8,production switches + NCX_MQA_R2=1 NCX_IDX_R2=1,16K,2228,3/3,75,second request 2212; write 92
+E1374,q8 + both kernels,2,524288,q8,production switches + NCX_MQA_R2=1 NCX_IDX_R2=1,488121 tokens,2240,3/3,,225.6 s; follow-up answered in 1.5 s
+E1374,q8 + both kernels,2,1048576,q8,production switches + NCX_MQA_R2=1 NCX_IDX_R2=1,16K,2193,3/3,96,second request 2059; write 84
+E1374,q8 + both kernels,2,1048576,q8,production switches + NCX_MQA_R2=1 NCX_IDX_R2=1,982480 tokens,1758,3/3,,566.3 s; follow-up answered in 2.7 s
+E1375,production slot through llama-swap,2,524288,q8,production switches + NCX_MQA_R2=1 NCX_IDX_R2=1,16K,2237,3/3,99.5,second request 2256; code 92.5; pictures 6/6

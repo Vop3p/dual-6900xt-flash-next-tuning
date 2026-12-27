@@ -328,3 +328,19 @@ cmake --build build-glimmer
 ```
 
 From others: the attention follows [#10118](https://github.com/Niko1221/Strata/pull/10118) (WhatIsMyOldUserName), draft sampling (`STRATA_GLIMMER_DRAFT_SAMPLE`, not used in the config) uses the picker of [#11602](https://github.com/Niko1221/Strata/pull/11602) (petzlux), the picture attention kernel is from [#11066](https://github.com/Niko1221/Strata/pull/11066) (AlligatorDan), and parking conversations in RAM follows the CUDA version in [#11421](https://github.com/Niko1221/Strata/pull/11421) (erkineren, TobbyTravel).
+
+## `0022-nemochonk-2x6900xt.patch` - Mistral 5 NemoChonk Nano 95B-A7B on two RDNA2 cards (12-26)
+
+One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2) at `5a30ac5ac`. `git apply` on a clean `464a7bde8` gives exactly that tree. It changes only the `strata-nemochonk` engine. Numbers, switches and limits: [docs/mistral-5-nano.md](../../docs/mistral-5-nano.md); config: [`configs/mistral-5-nano.json`](configs/mistral-5-nano.json).
+
+```sh
+cmake -S engine/src/nemochonk/hip -B build-ncx -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DNC_HIP_ARCH=gfx1030
+cmake --build build-ncx
+./build-ncx/strata-nemochonk mqatest     # the attention kernel against the general one and an FP64 reference, no model
+./build-ncx/strata-nemochonk idxtest     # the indexer kernel, no model
+```
+
+Our switches, all off by default: `NCX_MQA_R2=1` (prompt attention over int8 K/V, needs `--kv q8`), `NCX_IDX_R2=1` (indexer scores), `--vision-mode borrow`, `NCX_COPY_MERGE=1`, `NCX_RQ_FUSE=1`, and the probes `NCX_SPLIT_TIME=1` and `NCX_DBG_SKIP`. Without a switch: `--kv` now reaches the later stage of a layer split, and a parked conversation keeps both stages.
+
+From others, each still an open PR upstream: the layer split is [#10694](https://github.com/Niko1221/Strata/pull/10694) (ShualYearot), opened here to the HIP build and GGUF files; the RDNA2 kernels are [#11609](https://github.com/Niko1221/Strata/pull/11609), [#11685](https://github.com/Niko1221/Strata/pull/11685), [#11686](https://github.com/Niko1221/Strata/pull/11686) and [#11698](https://github.com/Niko1221/Strata/pull/11698) (Alon-W); the picture cache is [#11861](https://github.com/Niko1221/Strata/pull/11861) (ibbobud). The branch keeps their commits and names.
