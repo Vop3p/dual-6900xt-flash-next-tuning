@@ -331,7 +331,7 @@ From others: the attention follows [#10118](https://github.com/Niko1221/Strata/p
 
 ## `0022-nemochonk-2x6900xt.patch` - Mistral 5 NemoChonk Nano 95B-A7B on two RDNA2 cards (12-26)
 
-One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2) at `5a30ac5ac`. `git apply` on a clean `464a7bde8` gives exactly that tree. It changes only the `strata-nemochonk` engine. Numbers, switches and limits: [docs/mistral-5-nano.md](../../docs/mistral-5-nano.md); config: [`configs/mistral-5-nano.json`](configs/mistral-5-nano.json).
+One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2) at `7adf53c33` (12-27: adds elastic K/V with the layer split, `NCX_ELASTIC_POOL=1`). `git apply` on a clean `464a7bde8` gives exactly that tree. It changes only the `strata-nemochonk` engine. Numbers, switches and limits: [docs/mistral-5-nano.md](../../docs/mistral-5-nano.md); config: [`configs/mistral-5-nano.json`](configs/mistral-5-nano.json).
 
 ```sh
 cmake -S engine/src/nemochonk/hip -B build-ncx -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
