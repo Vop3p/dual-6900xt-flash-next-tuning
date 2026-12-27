@@ -93,7 +93,7 @@ nav a:hover{color:var(--ink)}
 .foot{font-size:12.5px;color:var(--muted)}
 code{font-family:var(--f-data);font-size:.92em}
 @media (max-width:520px){.step{grid-template-columns:44px 18px minmax(0,1fr)}.layout{padding-inline:16px}}
-.pages{display:flex;gap:6px;margin:10px 0 12px}.pages a{flex:1;text-align:center;padding:6px 8px;border:1px solid var(--rule);border-radius:6px;color:var(--muted);text-decoration:none;font-size:13.5px}.pages a[aria-current]{color:var(--ink);border-color:var(--ink);font-weight:600}
+.pages{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 12px}.pages a{flex:1 1 40%;text-align:center;padding:6px 8px;border:1px solid var(--rule);border-radius:6px;color:var(--muted);text-decoration:none;font-size:13.5px}.pages a[aria-current]{color:var(--ink);border-color:var(--ink);font-weight:600}
 </style>
 </head>
 <body>
@@ -101,7 +101,7 @@ code{font-family:var(--f-data);font-size:.92em}
 <aside>
   <div class="eyebrow">AiBox · 2× RX 6900 XT · Muse-Glimmer 1.5 30B GSQ-RCO IQ3_S · 12-24 → 12-25</div>
   <h1><span class="zh">Muse-Glimmer 调优时间线</span><span class="en">Muse-Glimmer tuning timeline</span></h1>
-  <div class="pages"><a href="./">Flash-Next</a><a href="qwen4.html">Qwen4-35B-A3B</a><a href="glimmer.html" aria-current="page">Muse-Glimmer 30B</a></div>
+  <div class="pages"><a href="./">Flash-Next</a><a href="qwen4.html">Qwen4-35B-A3B</a><a href="glimmer.html" aria-current="page">Muse-Glimmer 30B</a><a href="mistral.html">Mistral 5 Nano</a></div>
   <p class="lede"><span class="zh">这是个 30B 稠密模型，每个字都要读完全部权重。上游引擎在 RX 6900 XT 上走的是后备内核，两天里把乘法、注意力和双卡分工逐个换掉。虚线框是试过但没采用的方向。</span><span class="en">A dense 30B model: every token reads all the weights. On an RX 6900 XT the upstream engine runs fallback kernels; over two days the matrix products, the attention and the work split between the cards were replaced one by one. Dashed cards are directions tried and not adopted.</span></p>
   <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
   <nav aria-label="Sections">
