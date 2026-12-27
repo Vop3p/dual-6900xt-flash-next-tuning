@@ -2,11 +2,11 @@
 
 [中文](mistral-5-nano.zh-CN.md) · [← README](../README.md)
 
-**Result (2026-12-26):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 16K prompt at about **2,230 tok/s** on two cards and a 488K-token prompt at **2,240 tok/s** on average. It writes at **80 to 100 tok/s**. Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 64 to 68 tok/s written.
+**Result (2026-12-26):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 16K prompt at about **2,230 tok/s** on two cards and a 488K-token prompt at **2,240 tok/s** on average. It writes at **80 to 100 tok/s** with greedy decoding (64 to 68 when sampling at temperature 1). Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 64 to 68 tok/s written.
 
 The code is the branch [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2), the same as [patch 0022](../patches/strata/README.md). Much of it is other people's open pull requests, merged and opened to AMD; the list is at the end. Our own switches are off by default, and none of this is in upstream yet.
 
-All numbers are our own greedy tests (temperature 0), most of them one run. Strata's standard benchmark was not run on this model.
+Unless a section says otherwise, the numbers are our own greedy tests (temperature 0), most of them one run. Strata's standard benchmark, which samples at temperature 1, is in its own section below.
 
 ## Step by step, 16K prompt
 
@@ -22,6 +22,23 @@ All numbers are our own greedy tests (temperature 0), most of them one run. Stra
 | int8 K/V with the two RDNA2 kernels | 2 | **2,309 / 2,269** | 90 / 96 |
 
 The first-token garbage reported on a 7900 XTX ([#11590](https://github.com/Niko1221/Strata/issues/11590)) did not appear here in any build.
+
+## Strata's standard benchmark
+
+`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three (E1377, 2026-12-27). The four runs finished 21 of 21 requests and passed 12 of 12 sanity checks.
+
+| | upstream `464a7bde8`, one card | our branch, one card | our branch, two cards (run 1 / run 2) |
+|---|---:|---:|---:|
+| prompt 4K, tok/s | 618 | 1,304 | 1,594 / 1,595 |
+| prompt 16K, tok/s | 575 | 1,239 | 2,355 / 2,357 |
+| first token after 16K, s | 21.1 | 9.9 | 5.2 / 5.2 |
+| written, short prompt, tok/s | 61.2 | 62.1 | 67.8 / 67.9 |
+| written after 4K / 16K | 58.7 / 58.7 | 58.8 / 58.9 | 64.3 / 63.7 |
+| whole suite | 3 min 52 s | 2 min 42 s | 2 min 6 s |
+
+Two cards against upstream: 2.6x at 4K, 4.1x at 16K, 8 to 11% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
+
+Writing here is 64 to 68 tok/s, not the 80 to 100 of the greedy tests: at temperature 1 the drafts give nothing. We have not looked into why.
 
 ## Long prompts
 
@@ -81,7 +98,7 @@ Writing did not double with the second card, and we stopped trying (E1356 to E13
 - With the layer split the two cards take turns, so each is idle half of the time. Giving the idle card the routed experts would save at most 20%, and the handover between cards costs most of that.
 - Deeper drafts did not help: 33 to 50% of drafted tokens are accepted, and longer chains rarely survive.
 - Drafting every round (`NCX_SPEC_MTPGATE=0`) gave 10 to 11%.
-- At temperature 1 one request wrote at 68 tok/s, the speed without drafts. Whether drafts work there was not checked.
+- At temperature 1 the standard benchmark writes at 64 to 68 tok/s, the speed without drafts. Whether drafts run at all there was not checked.
 
 ## Pictures
 
