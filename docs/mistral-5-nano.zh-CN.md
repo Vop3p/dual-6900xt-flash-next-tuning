@@ -2,11 +2,11 @@
 
 [English](mistral-5-nano.md) · [← README](../README.zh-CN.md)
 
-**结果（2026-12-26）：** 这个 95B 的专家混合模型（GSQ-RCO IQ3_S，上下文配到 512K）双卡读 16K 约 **2,230 tok/s**，读一篇 48.8 万 token 的资料平均 **2,240 tok/s**，贪心解码写 **80 到 100 tok/s**（温度 1 采样时 64 到 68）。上游 0.2.44 在 AMD 上只能单卡跑它：读 16K 575 tok/s，写 64 到 68。
+**结果（2026-12-28）：** 这个 95B 的专家混合模型（GSQ-RCO IQ3_S，上下文配到 512K）双卡读 16K 约 **2,750 tok/s**，读 48K 约 **2,970**，读一篇 47.5 万 token 的资料平均 **2,553 tok/s**。写在我们自己的测试里 **93 到 127 tok/s**，在 Strata 标准基准（温度 1 采样）里 **93 到 106**。同一个版本单卡读 16K 1,591 tok/s，写 68 到 78。上游 0.2.44 在 AMD 上只能单卡跑它：读 16K 575 tok/s，写 59 到 61。
 
 代码是分支 [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2)，与[补丁 0022](../patches/strata/README.md) 相同。其中很大一部分是别人还没合并的 PR，我们合到一起并放开给 AMD，名单在文末。我们自己加的开关默认全关，这些都还没进上游。
 
-除非小节里另有说明，数字都是我们自己的贪心测试（温度 0），多数只跑了一次。Strata 标准基准（温度 1 采样）单列在下面一节。
+除非小节里另有说明，数字都是我们自己的测试，多数只跑了一次；12-26 及之前的小节是贪心解码（温度 0）。Strata 标准基准（温度 1 采样）单列在下面一节。
 
 ## 一步一步，读 16K
 
@@ -23,22 +23,41 @@
 
 7900 XTX 上报告的首 token 乱码（[#11590](https://github.com/Niko1221/Strata/issues/11590)）在这台机器上任何版本都没出现。
 
+## 之后的进展（12-27、12-28）
+
+双卡，上下文配 512K，int8 K/V，用本仓库的配置；引擎单独启动，写字是 4 个提示 × 3 种温度设置、各 500 token（E1404、E1414、E1416）。
+
+| 版本 | 读 4K / 16K / 48K，tok/s | 写，温度 0.7 / 1.0 / 不带 |
+|---|---:|---:|
+| 12-27 的分支（`7adf53c33`） | 1,729 / 2,348 / 2,545 | 67.6 / 67.7 / 67.7 |
+| 二维专家核（[#11918](https://github.com/Niko1221/Strata/pull/11918)，Alon-W）、rocBLAS 选核表、带温度的请求也起草稿（`NCX_SPEC_SAMPLED=1`） | 2,093 / 2,795 / 2,995 | 94.9 / 91.0 / 90.6 |
+| `NCX_OVERLAP=1`（一层的混合层放到第二条流上，和专家同时算） | 没跑 / 2,777 / 2,969 | 12 条平均 **101.9 到 102.8**（不开 91.6 到 92.9） |
+
+- **读：** 128K 读 2,929 tok/s，47.5 万 token 的资料 2,553。每张卡已经按自己的纯计算速度在跑：探针里把专家上传全部跳过也只多 6 到 7%（E1413）。
+- **长 prompt 之后的写：** 25.3 万 token 之后 78 到 83 tok/s，47.5 万之后 68 到 74。
+- **照抄请求内容的回答**（`--copy-window 256`，[#11637](https://github.com/Niko1221/Strata/pull/11637)，我们放开给 HIP 和按层切）：整条回答快 35 到 55%，文本与不开时相同（E1406）。
+- **准确度**（36 段或 12 段 × 4,096 token）：二维核让 NLL 变 +0.00003，`NCX_OVERLAP` 变 +0.00015（z 0.17 和 0.41，分不出）；对不开 `NCX_OVERLAP` 的 KL 是 0.00246，和这里换任何一个核的量级一样。
+- **`NCX_OVERLAP` 在上游对 RDNA2 默认关。** `ncx_arch.hpp` 的表里它在 R9700、7900 XT、Strix Halo 上都是退步。这台机器两对测试都快 11%，所以值得在自己的卡上试一次。
+- **试过放弃的：** 双卡的按层优先超级块（慢 2 到 10%，E1413）、在 `NCX_OVERLAP` 之上再并小内核（1.5% 以内，E1415）、更大的读块（只有 128K 以上才赚）。
+
 ## Strata 标准基准
 
-`strata bench run` standard-v1，上下文 131,072，温度 1.0，思考 `xhigh`，每条最多 512 token，三次取中位数（E1377，2026-12-27）。四次运行都是 21 个请求全部完成、检查题 12/12。
+`strata bench run` standard-v1，上下文 131,072，温度 1.0，思考 `xhigh`，每条最多 512 token，三次取中位数。每次运行都是 21 个请求全部完成、检查题 12/12。上游是 12-27 跑的（E1377），之后主干没变；我们的两列是 12-28 的版本（`979eb1d14`，E1417），括号里是 12-27 的版本（`5a30ac5ac`）。
 
 | | 上游 `464a7bde8` 单卡 | 我们的分支 单卡 | 我们的分支 双卡（第 1 / 2 次） |
 |---|---:|---:|---:|
-| 读 4K，tok/s | 618 | 1,304 | 1,594 / 1,595 |
-| 读 16K，tok/s | 575 | 1,239 | 2,355 / 2,357 |
-| 读完 16K 到首字，秒 | 21.1 | 9.9 | 5.2 / 5.2 |
-| 写，短提示，tok/s | 61.2 | 62.1 | 67.8 / 67.9 |
-| 写，4K / 16K 之后 | 58.7 / 58.7 | 58.8 / 58.9 | 64.3 / 63.7 |
-| 整套用时 | 3 分 52 秒 | 2 分 42 秒 | 2 分 6 秒 |
+| 读 4K，tok/s | 618 | 1,519（1,304） | **2,063 / 2,069**（1,594） |
+| 读 16K，tok/s | 575 | 1,591（1,239） | **2,896 / 2,897**（2,355） |
+| 读完 16K 到首字，秒 | 21.1 | 7.8（9.9） | 4.2 / 4.2（5.2） |
+| 写，短提示，tok/s | 61.2 | 78.4（62.1） | **105.9 / 104.4**（67.8） |
+| 写，4K / 16K 之后 | 58.7 / 58.7 | 70.2 / 68.3（58.8 / 58.9） | 98.0 / 95.6 和 96.2 / 93.0（64.3 / 63.7） |
+| 整套用时 | 3 分 52 秒 | 2 分 14 秒（2 分 42 秒） | 1 分 27 秒（2 分 6 秒） |
 
-双卡对上游：读 4K 2.6 倍、16K 4.1 倍，写多 8~11%。上游用它默认的 K/V，我们用 `--kv q8`；上游和我们的单卡各只跑了一次。
+双卡对上游：读 4K 3.3 倍、16K 5.0 倍，写多 63% 到 73%。单卡对上游：读 2.5 倍和 2.8 倍，写多 16% 到 28%。上游用它默认的 K/V，我们用 `--kv q8`；上游和我们的单卡各只跑了一次。
 
-这里写字是 64~68 tok/s，不是贪心测试的 80~100：温度 1 下草稿没带来提速，原因还没查。
+- **两个版本之间改了什么：** 读靠二维专家核和 rocBLAS 选核表；写靠带温度的请求也起草稿，加上 `NCX_OVERLAP=1`。12-27 那次整套只写 64 到 68 tok/s，是因为带温度的请求没有草稿。
+- **单卡：** 用 `NCX_SERVE_SUPER=1`（按层优先的超级块），不开 `NCX_OVERLAP`。单卡开 `NCX_OVERLAP=1` 写 70.2 / 68.3 / 68.0，不开是 78.4 / 70.2 / 68.3（各跑一次），所以单卡别开。
+- **单卡写得比双卡慢**，因为单卡只有约 30% 的专家在显存里，双卡是 74%。
 
 ## 长资料
 
@@ -154,7 +173,8 @@ int8 K/V 上的注意力，毫秒，以及对 FP64 参考的误差：
 - 按层切时两张卡轮流干，各闲一半。把被路由到的专家交给闲着的卡，最多省 20%，而跨卡交接的开销吃掉其中大部分。
 - 加深草稿没用：草稿只有 33 到 50% 被接受，链越长越难全中。
 - 每轮都起草稿（`NCX_SPEC_MTPGATE=0`）快 10 到 11%。
-- 温度 1 下标准基准写 64~68 tok/s，等于不开草稿的速度。草稿在温度 1 下到底有没有跑没查。
+- 带温度的请求原来不起草稿：这一档显卡要设 `NCX_SPEC_SAMPLED=1` 引擎才给采样请求起草稿。开了之后写从 68 到 88~95 tok/s（E1397、E1402）。
+- `NCX_OVERLAP=1` 再快 11%（E1414）。现在写一个字约 12.4 ms，其中约 8 ms 仍是读权重。
 
 ## 看图
 
@@ -176,9 +196,10 @@ int8 K/V 上的注意力，毫秒，以及对 FP64 参考的误差：
 
 1. 编译分支（命令在 [patches/strata/README.md](../patches/strata/README.md)）。
 2. 拿 [`mistral-5-nano.json`](../patches/strata/configs/mistral-5-nano.json)，填上路径。
-3. 核对引擎日志：`KV cache type: q8_0` 出现两次，`NCX_MQA_R2`、`NCX_IDX_R2` 和 `NCX_ELASTIC_POOL` 每张卡各一行。
+3. 把 `NCX_ROCBLAS_TUNING` 指向[这张表](../patches/strata/rocblas-tables/nemochonk-gfx1030-rocblas-5.6.0.8d1ae90e.txt)。它只对 gfx1030 + rocBLAS 5.6.0.8d1ae90e 有效；换了版本引擎会打印说明并改用 rocBLAS 自己的选择。
+4. 核对引擎日志：`KV cache type: q8_0` 出现两次，`NCX_MQA_R2`、`NCX_IDX_R2`、`NCX_ROCBLAS_TUNING` 每张卡各一行，`NCX_HIP_IQ_2D=1` 一行，`copy windows: up to 256 drafts` 每张卡一行。`NCX_OVERLAP` 不打印任何行；开了之后每张卡预装的热专家少约 100 个。
 
-单卡时去掉 `--layer-split`、`--split-device` 和 `NCX_TMAX`。
+单卡时去掉 `--layer-split`、`--split-device`、`NCX_TMAX` 和 `NCX_ELASTIC_POOL`，并设 `NCX_SERVE_SUPER=1`。
 
 ## 限制
 
@@ -186,6 +207,7 @@ int8 K/V 上的注意力，毫秒，以及对 FP64 参考的误差：
 - 模型先思考再回答，输出上限不要设小。
 - 开着思考时，它把图里一个大字号的 5 位数多读一位，18 次里有 9 次。关掉思考或让它逐字读就对。正常字号 18 次全对。原因未知（E1370）。
 - 长输出每次跑不完全相同，开不开草稿都一样。做 A/B 用 `--spec 0`，这里它能逐字重复。
+- `NCX_OVERLAP=1` 双卡有用、单卡没用（见标准基准一节）。
 - 没测：两人同时用、真实的小卡（两个内核只在把计算单元屏蔽到 36 组和 30 组的情况下跑过）、4,096 token 以外的准确度（那部分只有找码这一项证据）。
 - 开 `NCX_ELASTIC_POOL` 时显卡必须留出空闲显存（默认 384 MiB），原因还不清楚。
 - 只在 Linux、ROCm 10.0 的 RX 6900 XT 上测过。
@@ -194,7 +216,9 @@ int8 K/V 上的注意力，毫秒，以及对 FP64 参考的误差：
 
 - 双卡按层切：[#10694](https://github.com/Niko1221/Strata/pull/10694)（ShualYearot）。我们把它放开给 HIP 版和 GGUF 文件。
 - RDNA2 的读 prompt 和写字内核：[#11686](https://github.com/Niko1221/Strata/pull/11686)、[#11609](https://github.com/Niko1221/Strata/pull/11609)、[#11685](https://github.com/Niko1221/Strata/pull/11685)、[#11698](https://github.com/Niko1221/Strata/pull/11698)（Alon-W）。
+- 长 prompt 的二维专家核：[#11918](https://github.com/Niko1221/Strata/pull/11918)（Alon-W）；我们把组内 token 顺序改成固定的，并跳过全是补位的 wave。写字内核：[#11923](https://github.com/Niko1221/Strata/pull/11923)、[#11941](https://github.com/Niko1221/Strata/pull/11941)、[#11912](https://github.com/Niko1221/Strata/pull/11912)、[#11932](https://github.com/Niko1221/Strata/pull/11932)（Alon-W）。
+- 照抄类回答的长验证窗：[#11637](https://github.com/Niko1221/Strata/pull/11637)（ShualYearot）；我们放开给 HIP 和按层切。草稿的无损拒绝采样（[#11838](https://github.com/Niko1221/Strata/pull/11838)，abenzerps）在树里，配置没用。
 - 图片缓存：[#11861](https://github.com/Niko1221/Strata/pull/11861)（ibbobud）。编码器上显卡最早由 [#10758](https://github.com/Niko1221/Strata/pull/10758)（pro100andrey）提出。
 - 单 wave 内核的排法沿用 [#10118](https://github.com/Niko1221/Strata/pull/10118)（WhatIsMyOldUserName）。
 - AMD 上越读越慢的问题由 [#11642](https://github.com/Niko1221/Strata/issues/11642)（HermesVC）报告。unixyo 在公开分支上有同样两步的内核（[#11490](https://github.com/Niko1221/Strata/issues/11490)），Alon-W 的 [#11928](https://github.com/Niko1221/Strata/pull/11928) 也有；对比见上文。
-- 我们的：上面两个内核（[#12017](https://github.com/Niko1221/Strata/pull/12017)、[#12018](https://github.com/Niko1221/Strata/pull/12018)）、按层切下的弹性 K/V、K/V 类型的修复、`--vision-mode borrow`、按层切下的对话停放，以及几个计时探针。
+- 我们的：上面两个内核（[#12017](https://github.com/Niko1221/Strata/pull/12017)、[#12018](https://github.com/Niko1221/Strata/pull/12018)）、按层切下的弹性 K/V、FP16 主干乘法的 rocBLAS 选核表、K/V 类型的修复、`--vision-mode borrow`、按层切下的对话停放，以及几个计时探针。

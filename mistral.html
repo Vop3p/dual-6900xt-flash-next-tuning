@@ -115,22 +115,22 @@ code{font-family:var(--f-data);font-size:.92em}
 <main>
 <section id="now-gl">
   <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Mistral 5 NemoChonk Nano 95B-A7B IQ3_S</h2>
-  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:nemochonk-rdna2（补丁 0022）· Strata 标准基准，温度 1，思考 xhigh（E1377）</span><span class="en">Branch Vop3p/Strata:nemochonk-rdna2 (patch 0022) · Strata standard benchmark, temperature 1, reasoning xhigh (E1377)</span></p>
+  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:nemochonk-rdna2（补丁 0022）· Strata 标准基准，温度 1，思考 xhigh（12-28，E1417；上游是 12-27，E1377）</span><span class="en">Branch Vop3p/Strata:nemochonk-rdna2 (patch 0022) · Strata standard benchmark, temperature 1, reasoning xhigh (12-28, E1417; upstream on 12-27, E1377)</span></p>
   <div class="now2">
     <div class="grp"><span class="lbl"><span class="zh">双卡，读 prompt tok/s</span><span class="en">two cards, prompt tok/s</span></span>
-      <div class="row"><div><b>1,594</b><small>4K</small></div><div><b>2,355</b><small>16K</small></div></div></div>
+      <div class="row"><div><b>2,063</b><small>4K</small></div><div><b>2,896</b><small>16K</small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">双卡，解码 tok/s</span><span class="en">two cards, decode tok/s</span></span>
-      <div class="row"><div><b>68</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>64</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>64</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
+      <div class="row"><div><b>106</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>98</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>96</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">单卡，读 prompt tok/s</span><span class="en">one card, prompt tok/s</span></span>
-      <div class="row"><div><b>1,304</b><small>4K</small></div><div><b>1,239</b><small>16K</small></div></div></div>
+      <div class="row"><div><b>1,519</b><small>4K</small></div><div><b>1,591</b><small>16K</small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">单卡，解码 tok/s</span><span class="en">one card, decode tok/s</span></span>
-      <div class="row"><div><b>62</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>59</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>59</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
+      <div class="row"><div><b>78</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>70</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>68</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">上游 main 单卡，读</span><span class="en">upstream main, one card, prompt</span></span>
       <div class="row"><div><b>618</b><small>4K</small></div><div><b>575</b><small>16K</small></div></div></div>
     <div class="grp"><span class="lbl"><span class="zh">上游 main 单卡，解码</span><span class="en">upstream main, one card, decode</span></span>
       <div class="row"><div><b>61</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>59</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>59</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
   </div>
-  <p class="foot now-src"><span class="zh">每格三次请求取中位。双卡跑了两次，相差不到 1%，这里是第一次；上游和我们的单卡各跑一次。四次都完成 21 个请求，检查题 12/12。上游用默认 K/V，我们用 int8 K/V。上游在 AMD 上不支持双卡。温度 1 时草稿没有带来提速，原因没查；贪心测试里双卡读 16K 2,230、写 80 到 100 tok/s，读 48.8 万 token 的资料平均 2,240 tok/s（E1373 到 E1375）。</span><span class="en">Medians of three requests. Two cards ran twice, less than 1% apart; the first run is shown. Upstream and our one-card build ran once each. All four runs finished 21 requests and passed 12 of 12 sanity checks. Upstream used its default K/V, ours int8 K/V. Upstream has no two-card mode on AMD. At temperature 1 the drafts gave no speedup and we have not looked into why; in greedy tests two cards read 16K at 2,230 and write 80 to 100 tok/s, and read a 488K-token document at 2,240 tok/s on average (E1373 to E1375).</span></p>
+  <p class="foot now-src"><span class="zh">每格三次请求取中位。双卡跑了两次，相差不到 2%，这里是第一次；上游和我们的单卡各跑一次。每次都完成 21 个请求，检查题 12/12。上游用默认 K/V，我们用 int8 K/V。上游在 AMD 上不支持双卡。12-27 的版本双卡是读 1,594 / 2,355、写 68 / 64 / 64：那时带温度的请求没有草稿。自己的测试里双卡读 16K 约 2,750、48K 2,970、47.5 万 token 的资料平均 2,553，写 93 到 127 tok/s（E1414、E1416）。</span><span class="en">Medians of three requests. Two cards ran twice, less than 2% apart; the first run is shown. Upstream and our one-card build ran once each. Every run finished 21 requests and passed 12 of 12 sanity checks. Upstream used its default K/V, ours int8 K/V. Upstream has no two-card mode on AMD. The 12-27 build read 1,594 / 2,355 and wrote 68 / 64 / 64 on two cards: sampled requests got no drafts then. In our own tests two cards read 16K at about 2,750, 48K at 2,970 and a 475K-token document at 2,553 on average, and write 93 to 127 tok/s (E1414, E1416).</span></p>
 </section>
 
 <section id="steps-gl">
@@ -148,6 +148,8 @@ code{font-family:var(--f-data);font-size:.92em}
     <li><b>草稿猜得更深：</b>接受率 33% 到 50%，长链很少走完（E1357）。</li>
     <li><b>读块开到 4096：</b>只比 1024 快 8% 到 16%，2048 是 23% 到 26%（E1352）。</li>
     <li><b>长 prompt 两张卡各读一半：</b>两卡利用率已约 89%，上限只有 12%（E1354，推算）。</li>
+    <li><b>双卡的按层优先超级块：</b>慢 2% 到 10%；把专家上传全部跳过也只快 6% 到 7%，每张卡已经按纯计算速度在跑（E1409、E1413）。</li>
+    <li><b>开了并行流之后再并小内核：</b>三种组合都在 1.5% 以内（E1415）。</li>
   </ul>
   <ul class="closed en">
     <li><b>Doubling decode with the second card:</b> a token takes about 14.7 ms, about 8 ms of it reading weights at the memory bandwidth limit; with the layer split the cards take turns and each idles half the time (E1356 to E1361).</li>
@@ -156,6 +158,8 @@ code{font-family:var(--f-data);font-size:.92em}
     <li><b>Deeper drafts:</b> 33 to 50% of drafted tokens are accepted, long chains rarely survive (E1357).</li>
     <li><b>Prompt chunks of 4096:</b> 8 to 16% over 1024, against 23 to 26% for 2048 (E1352).</li>
     <li><b>Each card reading half of a long prompt:</b> the cards are already about 89% busy; the ceiling is 12% (E1354, estimate).</li>
+    <li><b>Layer-major super chunks across two cards:</b> 2 to 10% slower; skipping every expert upload gives only 6 to 7%, so each card already runs at the speed of its arithmetic (E1409, E1413).</li>
+    <li><b>Merging small kernels on top of <code>NCX_OVERLAP</code>:</b> all three combinations within 1.5% (E1415).</li>
   </ul>
 </section>
 
@@ -296,6 +300,13 @@ const SQ=[
  ["12-27", "", "prompt", ["和另外两家的同题内核同机比（E1380）", "against two other kernels for the same steps, one machine (E1380)"], ["同一天上游也有人开了同题 PR（#11928），unixyo 的分支更早", "someone opened a PR for the same steps that day (#11928); unixyo’s branch is older"], [[["索引器快 1.3–2.8 倍，注意力快 2.3–2.8 倍（只比内核）", "indexer 1.3–2.8x, attention 2.3–2.8x faster (kernels only)"], "up"]]],
  ["12-27", "", "engine", ["两个内核各发一个上游 PR（E1381）", "the two kernels as upstream PRs (E1381)"], ["基于上游主干、默认关：#12017、#12018", "against upstream main, off by default: #12017, #12018"], [[["主干单卡：注意力读 +5.9% / +7.8%，索引器 4.7 万 token +3.5%", "main, one card: attention +5.9% / +7.8%, indexer +3.5% at 47K tokens"], "up"]]],
  ["12-27", "", "stable", ["准确度对照（E1381）", "accuracy check (E1381)"], ["36 段 × 4,096 token，对 BF16 K/V 比 KL 和 NLL", "36 pieces × 4,096 tokens, KL and NLL against BF16 K/V"], [[["不量化、只换一个核，KL 就到 0.00166", "no quantization, only another kernel: KL already 0.00166"], "flat"], [["int8 K/V 0.00178，加注意力核 0.00190，NLL 分不出", "int8 K/V 0.00178, with the attention kernel 0.00190; NLL cannot tell them apart"], "flat"]]],
+ ["12-27", "", "prompt", ["长 prompt 的二维专家核（E1382）", "2D expert kernels for long prompts (E1382)"], ["Alon-W 的 #11918；我们把组内顺序改成固定、跳过补位的 wave", "from Alon-W’s #11918; we fixed the order inside a group and skip padding waves"], [[["读 4K +12%，16K +11%，48K +10%", "prompt +12% at 4K, +11% at 16K, +10% at 48K"], "up"], [["NLL 差 +0.00003，分不出", "NLL moved by +0.00003, not distinguishable"], "flat"]]],
+ ["12-27", "", "prompt", ["FP16 主干乘法按表选 rocBLAS 核（E1386）", "a table picks the rocBLAS kernels of the FP16 trunk (E1386)"], ["rocBLAS 自己选的核在一些形状上不是最快的", "rocBLAS’s own choice is not the fastest for some shapes"], [[["读 +5%，NLL 无差", "prompt +5%, NLL unchanged"], "up"]]],
+ ["12-28", "", "decode", ["带温度的请求也起草稿（E1397、E1402）", "drafts for sampled requests (E1397, E1402)"], ["这一档显卡默认只给温度 0 的请求起草稿", "this card class drafts only temperature-0 requests by default"], [[["写 68 → 88–95 tok/s", "written 68 → 88–95 tok/s"], "up"]]],
+ ["12-28", "", "decode", ["照抄类回答的长验证窗（E1406）", "long verify windows for answers that repeat the request (E1406)"], ["ShualYearot 的 #11637；我们放开给 HIP 和按层切", "ShualYearot’s #11637; we opened it to HIP and the layer split"], [[["这类回答整条快 35–55%，文本相同", "such answers 35–55% faster overall, same text"], "up"]]],
+ ["12-28", "", "drop", ["双卡的按层优先超级块（E1409、E1413）", "layer-major super chunks across two cards (E1409, E1413)"], ["单卡上它让读快 13–25%，想让双卡也吃到", "on one card it reads 13–25% faster; we wanted the same on two"], [[["双卡慢 2–10%", "2–10% slower on two cards"], "down"], [["把专家上传全部跳过也只快 6–7%", "skipping every expert upload gives only 6–7%"], "flat"]]],
+ ["12-28", "", "decode", ["混合层和专家同时算（E1414、E1416）", "mixer and experts of a layer at the same time (E1414, E1416)"], ["上游现成的开关 NCX_OVERLAP，RDNA2 默认关，别的 A 卡上是退步", "upstream’s NCX_OVERLAP switch: off by default on RDNA2, a loss on other AMD cards"], [[["双卡写 +11%，读 −1%", "two cards: written +11%, prompt −1%"], "up"], [["NLL 差 +0.00015，分不出", "NLL moved by +0.00015, not distinguishable"], "flat"], [["单卡不赚", "no gain on one card"], "flat"]]],
+ ["12-28", "", "stable", ["Strata 标准基准重测（E1417）", "Strata standard benchmark again (E1417)"], ["同一套题，12-28 的版本", "same suite, the 12-28 build"], [[["双卡读 4K 1,594 → 2,063，16K 2,355 → 2,896", "two cards: 4K 1,594 → 2,063, 16K 2,355 → 2,896"], "up"], [["双卡写 64–68 → 93–106", "two cards: written 64–68 → 93–106"], "up"], [["单卡读 16K 1,239 → 1,591，写 59–62 → 68–78", "one card: 16K 1,239 → 1,591, written 59–62 → 68–78"], "up"]]],
 ];
 const on=new Set(Object.keys(LANES));
 // grouped bars: groups = [[zh,en]...]; series = [[[zh,en] name, colour, prompt[], decode[]]...]; panels = [[title zh/en, 'p'|'d', max, ticks]...]

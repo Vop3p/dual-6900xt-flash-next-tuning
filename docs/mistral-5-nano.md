@@ -2,11 +2,11 @@
 
 [中文](mistral-5-nano.zh-CN.md) · [← README](../README.md)
 
-**Result (2026-12-26):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 16K prompt at about **2,230 tok/s** on two cards and a 488K-token prompt at **2,240 tok/s** on average. It writes at **80 to 100 tok/s** with greedy decoding (64 to 68 when sampling at temperature 1). Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 64 to 68 tok/s written.
+**Result (2026-12-28):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 16K prompt at about **2,750 tok/s** on two cards, a 48K prompt at about **2,970** and a 475K-token document at **2,553 tok/s** on average. It writes at **93 to 127 tok/s** in our own tests and at **93 to 106** in Strata's standard benchmark, which samples at temperature 1. One card of the same build reads 16K at 1,591 tok/s and writes at 68 to 78. Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 59 to 61 tok/s written.
 
 The code is the branch [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2), the same as [patch 0022](../patches/strata/README.md). Much of it is other people's open pull requests, merged and opened to AMD; the list is at the end. Our own switches are off by default, and none of this is in upstream yet.
 
-Unless a section says otherwise, the numbers are our own greedy tests (temperature 0), most of them one run. Strata's standard benchmark, which samples at temperature 1, is in its own section below.
+Unless a section says otherwise, the numbers are our own tests, most of them one run; the sections up to 12-26 are greedy (temperature 0). Strata's standard benchmark, which samples at temperature 1, is in its own section below.
 
 ## Step by step, 16K prompt
 
@@ -23,22 +23,41 @@ Unless a section says otherwise, the numbers are our own greedy tests (temperatu
 
 The first-token garbage reported on a 7900 XTX ([#11590](https://github.com/Niko1221/Strata/issues/11590)) did not appear here in any build.
 
+## Since then (12-27 and 12-28)
+
+Two cards, 512K context configured, int8 K/V, the config in this repository; engine started alone, 4 prompts x 3 temperature settings of 500 tokens each for writing (E1404, E1414, E1416).
+
+| Build | prompt 4K / 16K / 48K, tok/s | written at temperature 0.7 / 1.0 / none given |
+|---|---:|---:|
+| branch on 12-27 (`7adf53c33`) | 1,729 / 2,348 / 2,545 | 67.6 / 67.7 / 67.7 |
+| 2D expert kernels ([#11918](https://github.com/Niko1221/Strata/pull/11918), Alon-W), rocBLAS solution table, drafts for sampled requests (`NCX_SPEC_SAMPLED=1`) | 2,093 / 2,795 / 2,995 | 94.9 / 91.0 / 90.6 |
+| `NCX_OVERLAP=1` (the mixer of a layer on a second stream while its experts run) | not run / 2,777 / 2,969 | **101.9 to 102.8** over the 12 requests (91.6 to 92.9 without) |
+
+- **Prompt:** 128K reads at 2,929 tok/s and a 475K-token document at 2,553. Each card now runs at the speed of its own arithmetic: skipping every expert upload in a probe gave only 6 to 7% more (E1413).
+- **Writing after a long prompt:** 78 to 83 tok/s after 253K tokens and 68 to 74 after 475K.
+- **Answers that repeat the request** (`--copy-window 256`, [#11637](https://github.com/Niko1221/Strata/pull/11637) opened to HIP and the layer split): 35 to 55% faster over the whole answer, the same text as without it (E1406).
+- **Accuracy** (36 or 12 pieces of 4,096 tokens): NLL moved by +0.00003 with the 2D kernels and +0.00015 with `NCX_OVERLAP` (z 0.17 and 0.41, not distinguishable); KL to the run without `NCX_OVERLAP` is 0.00246, which is what swapping any kernel gives here.
+- **`NCX_OVERLAP` is off by default on RDNA2 upstream.** The table in `ncx_arch.hpp` shows it losing on R9700, 7900 XT and Strix Halo. Here it gained 11% in two pairs of runs, so it is worth one test on your card.
+- **Tried and dropped:** layer-major super chunks across both cards (2 to 10% slower, E1413), merging small kernels again on top of `NCX_OVERLAP` (within 1.5%, E1415), larger prompt chunks (only 128K and longer gain).
+
 ## Strata's standard benchmark
 
-`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three (E1377, 2026-12-27). The four runs finished 21 of 21 requests and passed 12 of 12 sanity checks.
+`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three. Every run finished 21 of 21 requests and passed 12 of 12 sanity checks. Upstream was run on 12-27 (E1377) and has not changed since; our columns are the build of 12-28 (`979eb1d14`, E1417), with the 12-27 build (`5a30ac5ac`) in brackets.
 
 | | upstream `464a7bde8`, one card | our branch, one card | our branch, two cards (run 1 / run 2) |
 |---|---:|---:|---:|
-| prompt 4K, tok/s | 618 | 1,304 | 1,594 / 1,595 |
-| prompt 16K, tok/s | 575 | 1,239 | 2,355 / 2,357 |
-| first token after 16K, s | 21.1 | 9.9 | 5.2 / 5.2 |
-| written, short prompt, tok/s | 61.2 | 62.1 | 67.8 / 67.9 |
-| written after 4K / 16K | 58.7 / 58.7 | 58.8 / 58.9 | 64.3 / 63.7 |
-| whole suite | 3 min 52 s | 2 min 42 s | 2 min 6 s |
+| prompt 4K, tok/s | 618 | 1,519 (1,304) | **2,063 / 2,069** (1,594) |
+| prompt 16K, tok/s | 575 | 1,591 (1,239) | **2,896 / 2,897** (2,355) |
+| first token after 16K, s | 21.1 | 7.8 (9.9) | 4.2 / 4.2 (5.2) |
+| written, short prompt, tok/s | 61.2 | 78.4 (62.1) | **105.9 / 104.4** (67.8) |
+| written after 4K / 16K | 58.7 / 58.7 | 70.2 / 68.3 (58.8 / 58.9) | 98.0 / 95.6 and 96.2 / 93.0 (64.3 / 63.7) |
+| whole suite | 3 min 52 s | 2 min 14 s (2 min 42 s) | 1 min 27 s (2 min 6 s) |
 
-Two cards against upstream: 2.6x at 4K, 4.1x at 16K, 8 to 11% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
+Two cards against upstream: 3.3x at 4K, 5.0x at 16K, 63 to 73% more written. One card against upstream: 2.5x and 2.8x, 16 to 28% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
 
-Writing here is 64 to 68 tok/s, not the 80 to 100 of the greedy tests: at temperature 1 the drafts give nothing. We have not looked into why.
+- **What changed between the two builds:** the 2D expert kernels and the rocBLAS table for reading; drafts for sampled requests and `NCX_OVERLAP=1` for writing. On 12-27 the suite wrote at 64 to 68 tok/s because sampled requests got no drafts.
+- **One card:** it uses `NCX_SERVE_SUPER=1` (layer-major super chunks) and no `NCX_OVERLAP`. With `NCX_OVERLAP=1` one card wrote at 70.2 / 68.3 / 68.0 instead of 78.4 / 70.2 / 68.3, one run each, so leave it off there.
+- **One card writes slower than two** because it keeps about 30% of the experts in VRAM, against 74% with two cards.
 
 ## Long prompts
 
@@ -154,7 +173,8 @@ Writing did not double with the second card, and we stopped trying (E1356 to E13
 - With the layer split the two cards take turns, so each is idle half of the time. Giving the idle card the routed experts would save at most 20%, and the handover between cards costs most of that.
 - Deeper drafts did not help: 33 to 50% of drafted tokens are accepted, and longer chains rarely survive.
 - Drafting every round (`NCX_SPEC_MTPGATE=0`) gave 10 to 11%.
-- At temperature 1 the standard benchmark writes at 64 to 68 tok/s, the speed without drafts. Whether drafts run at all there was not checked.
+- Requests with a temperature got no drafts: the engine drafts sampled requests only with `NCX_SPEC_SAMPLED=1` on this card class. With it, writing went from 68 to 88 to 95 tok/s (E1397, E1402).
+- `NCX_OVERLAP=1` gave another 11% (E1414). One token is now about 12.4 ms, about 8 ms of it still reading weights.
 
 ## Pictures
 
@@ -176,9 +196,10 @@ With the layer split a parked conversation now keeps both stages (E1367). Going 
 
 1. Build the branch (commands in [patches/strata/README.md](../patches/strata/README.md)).
 2. Take [`mistral-5-nano.json`](../patches/strata/configs/mistral-5-nano.json) and fill in the paths.
-3. Check the engine log: `KV cache type: q8_0` twice, and one `NCX_MQA_R2`, one `NCX_IDX_R2` and one `NCX_ELASTIC_POOL` line for each card.
+3. Point `NCX_ROCBLAS_TUNING` at [the table](../patches/strata/rocblas-tables/nemochonk-gfx1030-rocblas-5.6.0.8d1ae90e.txt). It is valid for gfx1030 with rocBLAS 5.6.0.8d1ae90e only; on another build the engine says so and uses rocBLAS's own choice.
+4. Check the engine log: `KV cache type: q8_0` twice, one `NCX_MQA_R2`, one `NCX_IDX_R2` and one `NCX_ROCBLAS_TUNING` line for each card, one `NCX_HIP_IQ_2D=1` line, and `copy windows: up to 256 drafts` for each card. `NCX_OVERLAP` prints nothing; with it each card seeds about 100 fewer hot experts.
 
-On one card leave out `--layer-split`, `--split-device` and `NCX_TMAX`.
+On one card leave out `--layer-split`, `--split-device`, `NCX_TMAX` and `NCX_ELASTIC_POOL`, and set `NCX_SERVE_SUPER=1`.
 
 ## Limits
 
@@ -186,6 +207,7 @@ On one card leave out `--layer-split`, `--split-device` and `NCX_TMAX`.
 - The model thinks before it answers; do not set a small output limit.
 - With thinking on, it read a large 5-digit number in a picture with one digit doubled in 9 of 18 tries. Without thinking, or asked to read character by character, it was right. Normal print was right in 18 of 18. The cause is unknown (E1370).
 - Long outputs are not the same from run to run, with or without drafts. For an A/B use `--spec 0`, which repeated exactly here.
+- `NCX_OVERLAP=1` helps with two cards and not with one (see the standard benchmark).
 - Not measured: two users at once, real smaller cards (the kernels were only run with compute units masked off to 36 and 30 groups), accuracy past 4,096 tokens other than the found codes.
 - With `NCX_ELASTIC_POOL` the card must keep free memory (384 MiB by default); the reason is not understood.
 - Tested only on RX 6900 XT under Linux, ROCm 10.0.
@@ -194,7 +216,9 @@ On one card leave out `--layer-split`, `--split-device` and `NCX_TMAX`.
 
 - Layer split across two cards: [#10694](https://github.com/Niko1221/Strata/pull/10694) (ShualYearot). We opened it to the HIP build and GGUF files.
 - RDNA2 prompt and decode kernels: [#11686](https://github.com/Niko1221/Strata/pull/11686), [#11609](https://github.com/Niko1221/Strata/pull/11609), [#11685](https://github.com/Niko1221/Strata/pull/11685), [#11698](https://github.com/Niko1221/Strata/pull/11698) (Alon-W).
+- 2D expert kernels for long prompts: [#11918](https://github.com/Niko1221/Strata/pull/11918) (Alon-W); we made the token order inside a group fixed and skip padding waves. Decode kernels: [#11923](https://github.com/Niko1221/Strata/pull/11923), [#11941](https://github.com/Niko1221/Strata/pull/11941), [#11912](https://github.com/Niko1221/Strata/pull/11912), [#11932](https://github.com/Niko1221/Strata/pull/11932) (Alon-W).
+- Long verify windows for answers that repeat the request: [#11637](https://github.com/Niko1221/Strata/pull/11637) (ShualYearot); we opened it to HIP and the layer split. Lossless rejection sampling for drafts ([#11838](https://github.com/Niko1221/Strata/pull/11838), abenzerps) is in the tree and not used in the config.
 - Picture cache: [#11861](https://github.com/Niko1221/Strata/pull/11861) (ibbobud). The encoder on the GPU was first proposed in [#10758](https://github.com/Niko1221/Strata/pull/10758) (pro100andrey).
 - The one-wave kernel layout follows [#10118](https://github.com/Niko1221/Strata/pull/10118) (WhatIsMyOldUserName).
 - The slowdown with depth on AMD was reported in [#11642](https://github.com/Niko1221/Strata/issues/11642) (HermesVC). unixyo has kernels for the same steps on a public branch ([#11490](https://github.com/Niko1221/Strata/issues/11490)), and so does Alon-W in [#11928](https://github.com/Niko1221/Strata/pull/11928); the comparison is above.
-- Ours: the two kernels above ([#12017](https://github.com/Niko1221/Strata/pull/12017), [#12018](https://github.com/Niko1221/Strata/pull/12018)), elastic K/V with the layer split, the K/V type fix, `--vision-mode borrow`, parking with the layer split, and the timing probes.
+- Ours: the two kernels above ([#12017](https://github.com/Niko1221/Strata/pull/12017), [#12018](https://github.com/Niko1221/Strata/pull/12018)), elastic K/V with the layer split, the rocBLAS solution table for the FP16 trunk products, the K/V type fix, `--vision-mode borrow`, parking with the layer split, and the timing probes.
