@@ -106,6 +106,7 @@ code{font-family:var(--f-data);font-size:.92em}
   <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
   <nav aria-label="Sections">
     <a href="#now-gl"><span class="zh">现在</span><span class="en">Now</span></a>
+    <a href="#speed-gl-sec"><span class="zh">速度一步步</span><span class="en">Speed, step by step</span></a>
     <a href="#std-gl-sec"><span class="zh">标准基准</span><span class="en">Standard benchmark</span></a>
     <a href="#len-gl-sec"><span class="zh">读 prompt 随长度</span><span class="en">Prompt speed by length</span></a>
     <a href="#steps-gl"><span class="zh">每一步</span><span class="en">Every step</span></a>
@@ -137,6 +138,18 @@ code{font-family:var(--f-data);font-size:.92em}
       <div class="row"><div><b>28</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>25</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>25</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
   </div>
   <p class="foot now-src"><span class="zh">每格三次请求取中位；双卡跑了两次，相差不到 1%，这里是第一次。main 两种设置各跑一次；默认每轮猜 15 个在这张卡上偏慢，关草稿更快（E1338）。检查题五次都是 11/12。读 128K 764 tok/s 是另一套贪心测试（E1325）。数据：data/muse-glimmer-standard-e1331.csv</span><span class="en">Medians of three requests. Two cards ran twice, less than 1% apart; the first run is shown. Each main setting ran once; its default 15 drafts a round are slow on this card, no drafts is faster (E1338). Sanity checks 11/12 in all five runs. The 764 tok/s at 128K comes from a separate greedy test (E1325). Data: data/muse-glimmer-standard-e1331.csv</span></p>
+</section>
+
+<section id="speed-gl-sec">
+  <h2><span class="zh">速度怎么一步步上来的</span><span class="en">How the speed got here, step by step</span></h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--l-stable)"></i><span class="zh">读 prompt，4K</span><span class="en">prompt, 4K</span></span>
+    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">读 prompt，16K</span><span class="en">prompt, 16K</span></span>
+    <span><i class="dot" style="background:var(--l-engine)"></i><span class="zh">读 prompt，128K</span><span class="en">prompt, 128K</span></span>
+    <span><i class="dot" style="background:var(--l-decode)"></i><span class="zh">解码（下图）</span><span class="en">decode (lower panel)</span></span>
+  </div>
+  <div class="panel"><div class="chart" id="glspeed"></div><p class="swipe"><span class="zh">← 图可以左右滑动 →</span><span class="en">← the chart scrolls sideways →</span></p>
+  <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。各点来自不同实验，条件不完全相同：前两点是上游主干在标准基准里的数（温度 1，E1331），之后是自己的贪心测试（E1320 到 E1329）。"int8 乘法"那一点是单卡，其余是双卡。写字在"两卡一起写"之前和那一步都不开草稿，最后一点是每轮猜 7 个时写短文的速度。虚线和空点表示那一步没测这一项，不表示不变。</span><span class="en">Hover a step for all of its numbers. The points come from different experiments under different conditions: the first two are upstream main in the standard benchmark (temperature 1, E1331), the rest are our own greedy tests (E1320 to E1329). The "int8 products" point is one card, the others two cards. Decode has no drafts up to and including "both cards decode"; the last point is prose with 7 drafts a round. Dashed lines and missing points mean not measured at that step, not unchanged.</span></p></div>
 </section>
 
 <section id="std-gl-sec">
@@ -364,6 +377,17 @@ function drawStepsOn(id,S){
     tl.append(row);});
 }
 
+const MGL=[
+  {k:['上游 main 默认\n12-25','upstream main\ndefaults 12-25'],p4:129,p16:127,p128:null,d:15.2},
+  {k:['上游 main 关草稿\n12-25','upstream main\nno drafts 12-25'],p4:132,p16:129,p128:null,d:25.1},
+  {k:['int8 乘法（单卡）\n12-25','int8 products\n(one card) 12-25'],p4:412,p16:null,p128:null,d:null},
+  {k:['两卡轮流读\n12-25','cards read in turn\n12-25'],p4:750,p16:577,p128:190,d:27.5},
+  {k:['RDNA2 注意力核\n12-25','RDNA2 attention\n12-25'],p4:1051,p16:1018,p128:764,d:null},
+  {k:['两卡一起写\n12-25','both cards decode\n12-25'],p4:null,p16:null,p128:null,d:45.0},
+  {k:['草稿只读一遍权重\n12-25','drafts read weights once\n12-25'],p4:null,p16:null,p128:null,d:66},
+];
+const GL_SER=[['p4','var(--l-stable)',['4K','4K']],['p16','var(--l-prompt)',['16K','16K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
+function drawGlSpeed(){drawSpeedOn('glspeed',MGL,GL_SER,1200,[0,300,600,900,1200],10,60,[10,25,40,55,70]);}
 function drawGlStd(){const G=[['上游 main\n默认','upstream main\ndefaults'],['上游 main\n关草稿','upstream main\nno drafts'],['我们的分支\n单卡','our branch\none card'],['我们的分支\n双卡','our branch\ntwo cards']],S=[['4K','var(--l-stable)',[129,132,454,748],[15.2,25.1,42.1,56.8]],['16K','var(--l-prompt)',[127,129,447,925],[15.6,24.6,41.2,59.2]]];
   drawBars('glstd',G,S,[[['读 prompt tok/s','prompt tok/s'],'p',1000,[0,250,500,750,1000]]]);
   drawBars('glstd2',G,S,[[['解码 tok/s（采样）','decode tok/s (sampled)'],'d',60,[0,20,40,60]]]);}
@@ -378,7 +402,7 @@ function setLang(l,remember){
   document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
   document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
   if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
-  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawGlStd,'glstd'],[drawGlLen,'gllen'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
+  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawGlSpeed,'glspeed'],[drawGlStd,'glstd'],[drawGlLen,'gllen'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
 }
 (function(){
   let l=window.PAGE_LANG||new URLSearchParams(location.search).get('lang');
