@@ -117,7 +117,15 @@ code{font-family:var(--f-data);font-size:.92em}
 <main>
 <section id="now-gl">
   <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Mistral 5 NemoChonk Nano 95B-A7B IQ3_S</h2>
-  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:nemochonk-rdna2（补丁 0022）· Strata 标准基准，温度 1，思考 xhigh（12-28，E1417；上游是 12-27，E1377）</span><span class="en">Branch Vop3p/Strata:nemochonk-rdna2 (patch 0022) · Strata standard benchmark, temperature 1, reasoning xhigh (12-28, E1417; upstream on 12-27, E1377)</span></p>
+  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:nemochonk-rdna2（补丁 0022）· 生产配置，12-29 实测（E1447）</span><span class="en">Branch Vop3p/Strata:nemochonk-rdna2 (patch 0022) · production configuration, measured 12-29 (E1447)</span></p>
+  <div class="now2">
+    <div class="grp"><span class="lbl"><span class="zh">读 prompt tok/s</span><span class="en">prompt tok/s</span></span>
+      <div class="row"><div><b>2,216</b><small>4K</small></div><div><b>2,950</b><small>16K</small></div><div><b>3,046</b><small>32K</small></div><div><b>3,091</b><small>128K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">解码 tok/s</span><span class="en">decode tok/s</span></span>
+      <div class="row"><div><b>113</b><small>4K</small></div><div><b>112</b><small>16K</small></div><div><b>104</b><small>32K</small></div><div><b>103</b><small>128K</small></div></div></div>
+  </div>
+  <p class="foot"><span class="zh">和另外三页同一个口径（benchmark.py 的合成 prompt、温度 0、不思考、每条生成 256 token、parallel 1），12-29 实测（E1447）：两次冷启动 × 每档两次取中位，0 停转。两次冷启动各自的中位：读 2,213–2,219 / 2,948–2,953 / 3,041–3,052 / 3,091–3,091，解码 110–117 / 112–112 / 104–105 / 103–104。</span><span class="en">Same protocol as the other three pages (the synthetic prompts of benchmark.py, temperature 0, no thinking, 256 generated tokens per request, parallel 1), measured 12-29 (E1447): two cold starts, two requests per size, medians, no stalls. Medians of each cold start: prompt 2,213–2,219 / 2,948–2,953 / 3,041–3,052 / 3,091–3,091, decode 110–117 / 112–112 / 104–105 / 103–104.</span></p>
+  <h3><span class="zh">社区标准基准（温度 1，思考 xhigh；带单卡和上游对照）</span><span class="en">The community standard benchmark (temperature 1, reasoning xhigh; with one card and upstream)</span></h3>
   <div class="now2">
     <div class="grp"><span class="lbl"><span class="zh">双卡，读 prompt tok/s</span><span class="en">two cards, prompt tok/s</span></span>
       <div class="row"><div><b>2,063</b><small>4K</small></div><div><b>2,896</b><small>16K</small></div></div></div>
@@ -394,9 +402,10 @@ const MMI=[
   {k:['弹性 K/V\n12-27','elastic K/V\n12-27'],p4:1729,p16:2348,d:67.7},
   {k:['二维专家核 + 采样草稿\n12-28','2D experts + sampled drafts\n12-28'],p4:2093,p16:2795,d:91.0},
   {k:['混合层并行\n12-28','mixer overlap\n12-28'],p4:null,p16:2777,d:102},
+  {k:['统一口径复测\n12-29','same protocol as\nthe other pages 12-29'],p4:2216,p16:2950,p128:3091,d:113},
 ];
 const MI_SER=[['p4','var(--l-stable)',['4K','4K']],['p16','var(--l-prompt)',['16K','16K']],['d','var(--l-decode)',['解码','decode']]];
-function drawMiSpeed(){drawSpeedOn('mispeed',MMI,MI_SER,3000,[0,500,1000,1500,2000,2500,3000],60,50,[60,70,80,90,100,110]);}
+function drawMiSpeed(){drawSpeedOn('mispeed',MMI,MI_SER,3500,[0,500,1000,1500,2000,2500,3000,3500],60,60,[60,75,90,105,120]);}
 function drawMiStd(){const G=[['上游\n单卡','upstream\none card'],['我们的分支\n单卡','our branch\none card'],['我们的分支\n双卡','our branch\ntwo cards']],S=[['4K','var(--l-stable)',[618,1519,2063],[58.7,70.2,98.0]],['16K','var(--l-prompt)',[575,1591,2896],[58.7,68.3,95.6]]];
   drawBars('mistd',G,S,[[['读 prompt tok/s','prompt tok/s'],'p',3000,[0,1000,2000,3000]]]);
   drawBars('mistd2',G,S,[[['解码 tok/s（采样）','decode tok/s (sampled)'],'d',120,[0,40,80,120]]]);}

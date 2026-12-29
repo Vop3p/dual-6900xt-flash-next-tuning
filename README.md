@@ -9,6 +9,19 @@ Measured tuning of **Qwen3.8-Flash-Next (IQ3_S)**, **Qwen4-35B-A3B**, **Muse-Gli
   <img alt="Production state and speed now" src="docs/now-en-light.png" width="100%">
 </picture>
 
+## Four models, one protocol
+
+Two RX 6900 XT, `bench/benchmark.py` synthetic prompts, temperature 0, no thinking, 256 generated tokens per request, parallel 1, two cold starts with two requests per size, medians. tok/s.
+
+| Model | Prompt 4K | 16K | 32K | 128K | Decode after 4K | 16K | 32K | 128K |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3.8 Flash-Next (Q4_K_S, 12-23) | 1,344 | 2,901 | 3,160 | 3,429 | 89 | 96 | 93 | 81 |
+| Qwen4-35B-A3B (Q4_K_S, 12-23) | 3,850 | 6,173 | 6,290 | 6,265 | 174 | 165 | 161 | 150 |
+| Muse-Glimmer 1.5 30B (dense, IQ3_S, 12-29) | 972 | 982 | 932 | 750 | 66 | 65 | 64 | 63 |
+| Mistral 5 NemoChonk Nano (IQ3_S, 12-29) | 2,216 | 2,950 | 3,046 | 3,091 | 113 | 112 | 104 | 103 |
+
+Data: [data/same-protocol-4k-16k-32k-128k-e1447.csv](data/same-protocol-4k-16k-32k-128k-e1447.csv) for the last two rows; the first two are the E1299 runs on each model's page.
+
 ## Pick your path
 
 | You have | Result | Read |

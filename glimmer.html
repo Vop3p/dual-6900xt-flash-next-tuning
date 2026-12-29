@@ -118,7 +118,15 @@ code{font-family:var(--f-data);font-size:.92em}
 <main>
 <section id="now-gl">
   <h2><span class="zh">现在</span><span class="en">Now</span> · 2× RX 6900 XT · Muse-Glimmer 1.5 30B IQ3_S</h2>
-  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:glimmer-rdna2（补丁 0021）· Strata 标准基准，温度 1，思考 xhigh（E1331）</span><span class="en">Branch Vop3p/Strata:glimmer-rdna2 (patch 0021) · Strata standard benchmark, temperature 1, reasoning xhigh (E1331)</span></p>
+  <p class="now-sub"><span class="zh">分支 Vop3p/Strata:glimmer-rdna2（补丁 0021）· 生产配置，12-29 实测（E1447）</span><span class="en">Branch Vop3p/Strata:glimmer-rdna2 (patch 0021) · production configuration, measured 12-29 (E1447)</span></p>
+  <div class="now2">
+    <div class="grp"><span class="lbl"><span class="zh">读 prompt tok/s</span><span class="en">prompt tok/s</span></span>
+      <div class="row"><div><b>972</b><small>4K</small></div><div><b>982</b><small>16K</small></div><div><b>932</b><small>32K</small></div><div><b>750</b><small>128K</small></div></div></div>
+    <div class="grp"><span class="lbl"><span class="zh">解码 tok/s</span><span class="en">decode tok/s</span></span>
+      <div class="row"><div><b>66</b><small>4K</small></div><div><b>65</b><small>16K</small></div><div><b>64</b><small>32K</small></div><div><b>63</b><small>128K</small></div></div></div>
+  </div>
+  <p class="foot"><span class="zh">和另外三页同一个口径（benchmark.py 的合成 prompt、温度 0、不思考、每条生成 256 token、parallel 1），12-29 实测（E1447）：两次冷启动 × 每档两次取中位，0 停转。两次冷启动各自的中位：读 936–1,008 / 976–988 / 931–933 / 749–751，解码 64–68 / 64–65 / 59–68 / 61–66。</span><span class="en">Same protocol as the other three pages (the synthetic prompts of benchmark.py, temperature 0, no thinking, 256 generated tokens per request, parallel 1), measured 12-29 (E1447): two cold starts, two requests per size, medians, no stalls. Medians of each cold start: prompt 936–1,008 / 976–988 / 931–933 / 749–751, decode 64–68 / 64–65 / 59–68 / 61–66.</span></p>
+  <h3><span class="zh">社区标准基准（温度 1，思考 xhigh；带单卡和上游对照）</span><span class="en">The community standard benchmark (temperature 1, reasoning xhigh; with one card and upstream)</span></h3>
   <div class="now2">
     <div class="grp"><span class="lbl"><span class="zh">双卡，读 prompt tok/s</span><span class="en">two cards, prompt tok/s</span></span>
       <div class="row"><div><b>748</b><small>4K</small></div><div><b>925</b><small>16K</small></div></div></div>
@@ -385,6 +393,7 @@ const MGL=[
   {k:['RDNA2 注意力核\n12-25','RDNA2 attention\n12-25'],p4:1051,p16:1018,p128:764,d:null},
   {k:['两卡一起写\n12-25','both cards decode\n12-25'],p4:null,p16:null,p128:null,d:45.0},
   {k:['草稿只读一遍权重\n12-25','drafts read weights once\n12-25'],p4:null,p16:null,p128:null,d:66},
+  {k:['统一口径复测\n12-29','same protocol as\nthe other pages 12-29'],p4:972,p16:982,p128:750,d:66},
 ];
 const GL_SER=[['p4','var(--l-stable)',['4K','4K']],['p16','var(--l-prompt)',['16K','16K']],['p128','var(--l-engine)',['128K','128K']],['d','var(--l-decode)',['解码','decode']]];
 function drawGlSpeed(){drawSpeedOn('glspeed',MGL,GL_SER,1200,[0,300,600,900,1200],10,60,[10,25,40,55,70]);}
