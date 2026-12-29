@@ -106,6 +106,8 @@ code{font-family:var(--f-data);font-size:.92em}
   <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
   <nav aria-label="Sections">
     <a href="#now-gl"><span class="zh">现在</span><span class="en">Now</span></a>
+    <a href="#speed-mi-sec"><span class="zh">速度一步步</span><span class="en">Speed, step by step</span></a>
+    <a href="#std-mi-sec"><span class="zh">标准基准</span><span class="en">Standard benchmark</span></a>
     <a href="#steps-gl"><span class="zh">每一步</span><span class="en">Every step</span></a>
     <a href="#closed"><span class="zh">已经到底的方向</span><span class="en">Closed directions</span></a>
     <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning">GitHub ↗</a>
@@ -131,6 +133,27 @@ code{font-family:var(--f-data);font-size:.92em}
       <div class="row"><div><b>61</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>59</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>59</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
   </div>
   <p class="foot now-src"><span class="zh">每格三次请求取中位。双卡跑了两次，相差不到 2%，这里是第一次；上游和我们的单卡各跑一次。每次都完成 21 个请求，检查题 12/12。上游用默认 K/V，我们用 int8 K/V。上游在 AMD 上不支持双卡。12-27 的版本双卡是读 1,594 / 2,355、写 68 / 64 / 64：那时带温度的请求没有草稿。自己的测试里双卡读 16K 约 2,750、48K 2,970、47.5 万 token 的资料平均 2,553，写 93 到 127 tok/s（E1414、E1416）。</span><span class="en">Medians of three requests. Two cards ran twice, less than 2% apart; the first run is shown. Upstream and our one-card build ran once each. Every run finished 21 requests and passed 12 of 12 sanity checks. Upstream used its default K/V, ours int8 K/V. Upstream has no two-card mode on AMD. The 12-27 build read 1,594 / 2,355 and wrote 68 / 64 / 64 on two cards: sampled requests got no drafts then. In our own tests two cards read 16K at about 2,750, 48K at 2,970 and a 475K-token document at 2,553 on average, and write 93 to 127 tok/s (E1414, E1416).</span></p>
+</section>
+
+<section id="speed-mi-sec">
+  <h2><span class="zh">速度怎么一步步上来的</span><span class="en">How the speed got here, step by step</span></h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--l-stable)"></i><span class="zh">读 prompt，4K</span><span class="en">prompt, 4K</span></span>
+    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">读 prompt，16K</span><span class="en">prompt, 16K</span></span>
+    <span><i class="dot" style="background:var(--l-decode)"></i><span class="zh">解码（下图）</span><span class="en">decode (lower panel)</span></span>
+  </div>
+  <div class="panel"><div class="chart" id="mispeed"></div><p class="swipe"><span class="zh">← 图可以左右滑动 →</span><span class="en">← the chart scrolls sideways →</span></p>
+  <p class="foot"><span class="zh">把鼠标放在某一步上看那一步的全部数字。都是自己的测试，不是标准基准。前两点是单卡，之后是双卡。12-26 的点是贪心请求（E1350 到 E1374）；12-27 起按带温度的请求测，12-27 那一版带温度时不起草稿，所以写字回到 68，12-28 修好。虚线和空点表示那一步没测这一项，不表示不变。数据：data/mistral-5-nano-e1350-e1375.csv 和 docs/mistral-5-nano.zh-CN.md</span><span class="en">Hover a step for all of its numbers. These are our own tests, not the standard benchmark. The first two points are one card, the rest two cards. The 12-26 points are greedy requests (E1350 to E1374); from 12-27 on decode is measured on sampled requests, which got no drafts in the 12-27 build, so decode falls back to 68 until the 12-28 fix. Dashed lines and missing points mean not measured at that step, not unchanged. Data: data/mistral-5-nano-e1350-e1375.csv and docs/mistral-5-nano.md</span></p></div>
+</section>
+
+<section id="std-mi-sec">
+  <h2><span class="zh">Strata 标准基准（12-28，E1417）：上游单卡对我们的分支</span><span class="en">Strata standard benchmark (12-28, E1417): upstream on one card against our branch</span></h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--l-stable)"></i><span class="zh">4K prompt</span><span class="en">4K prompt</span></span>
+    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">16K prompt</span><span class="en">16K prompt</span></span>
+  </div>
+  <div class="panel"><div class="chart" id="mistd"></div><div class="chart" id="mistd2"></div>
+  <p class="foot"><span class="zh">温度 1，思考 xhigh，每格三次请求取中位。上游是 12-27 测的（E1377），在 AMD 上只支持单卡。写字取 4K / 16K 之后的值。</span><span class="en">Temperature 1, reasoning xhigh, medians of three requests. Upstream was measured on 12-27 (E1377) and is one card only on AMD. Decode is the value after a 4K / 16K prompt.</span></p></div>
 </section>
 
 <section id="steps-gl">
@@ -361,6 +384,22 @@ function drawStepsOn(id,S){
     tl.append(row);});
 }
 
+const MMI=[
+  {k:['上游 0.2.44\n单卡 12-26','upstream 0.2.44\none card 12-26'],p4:624,p16:575,d:67.6},
+  {k:['+ #11686\n单卡 12-26','+ #11686\none card 12-26'],p4:1167,p16:1090,d:67.7},
+  {k:['按层切 20+20\n双卡 12-26','layer split 20+20\ntwo cards 12-26'],p4:1531,p16:1727,d:68.8},
+  {k:['读块 2048\n12-26','chunks of 2048\n12-26'],p4:1701,p16:2158,d:null},
+  {k:['每轮起草稿\n12-26','draft every round\n12-26'],p4:null,p16:null,d:80.1},
+  {k:['int8 K/V + 两个核\n12-26','int8 K/V + 2 kernels\n12-26'],p4:null,p16:2309,d:90},
+  {k:['弹性 K/V\n12-27','elastic K/V\n12-27'],p4:1729,p16:2348,d:67.7},
+  {k:['二维专家核 + 采样草稿\n12-28','2D experts + sampled drafts\n12-28'],p4:2093,p16:2795,d:91.0},
+  {k:['混合层并行\n12-28','mixer overlap\n12-28'],p4:null,p16:2777,d:102},
+];
+const MI_SER=[['p4','var(--l-stable)',['4K','4K']],['p16','var(--l-prompt)',['16K','16K']],['d','var(--l-decode)',['解码','decode']]];
+function drawMiSpeed(){drawSpeedOn('mispeed',MMI,MI_SER,3000,[0,500,1000,1500,2000,2500,3000],60,50,[60,70,80,90,100,110]);}
+function drawMiStd(){const G=[['上游\n单卡','upstream\none card'],['我们的分支\n单卡','our branch\none card'],['我们的分支\n双卡','our branch\ntwo cards']],S=[['4K','var(--l-stable)',[618,1519,2063],[58.7,70.2,98.0]],['16K','var(--l-prompt)',[575,1591,2896],[58.7,68.3,95.6]]];
+  drawBars('mistd',G,S,[[['读 prompt tok/s','prompt tok/s'],'p',3000,[0,1000,2000,3000]]]);
+  drawBars('mistd2',G,S,[[['解码 tok/s（采样）','decode tok/s (sampled)'],'d',120,[0,40,80,120]]]);}
 function setLang(l,remember){
   LANG=l==='en'?'en':'zh';
   document.documentElement.setAttribute('data-lang',LANG);
@@ -369,7 +408,7 @@ function setLang(l,remember){
   document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
   document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
   if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
-  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
+  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawMiSpeed,'mispeed'],[drawMiStd,'mistd'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
 }
 (function(){
   let l=window.PAGE_LANG||new URLSearchParams(location.search).get('lang');

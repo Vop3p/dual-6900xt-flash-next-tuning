@@ -106,6 +106,8 @@ code{font-family:var(--f-data);font-size:.92em}
   <div class="toggle" role="group" aria-label="Language / 语言"><button type="button" id="lang-zh" lang="zh-CN">中文</button><button type="button" id="lang-en" lang="en">English</button></div>
   <nav aria-label="Sections">
     <a href="#now-gl"><span class="zh">现在</span><span class="en">Now</span></a>
+    <a href="#std-gl-sec"><span class="zh">标准基准</span><span class="en">Standard benchmark</span></a>
+    <a href="#len-gl-sec"><span class="zh">读 prompt 随长度</span><span class="en">Prompt speed by length</span></a>
     <a href="#steps-gl"><span class="zh">每一步</span><span class="en">Every step</span></a>
     <a href="#closed"><span class="zh">已经到底的方向</span><span class="en">Closed directions</span></a>
     <a href="https://github.com/Vop3p/dual-6900xt-flash-next-tuning">GitHub ↗</a>
@@ -135,6 +137,26 @@ code{font-family:var(--f-data);font-size:.92em}
       <div class="row"><div><b>28</b><small><span class="zh">短</span><span class="en">short</span></small></div><div><b>25</b><small><span class="zh">4K 之后</span><span class="en">after 4K</span></small></div><div><b>25</b><small><span class="zh">16K 之后</span><span class="en">after 16K</span></small></div></div></div>
   </div>
   <p class="foot now-src"><span class="zh">每格三次请求取中位；双卡跑了两次，相差不到 1%，这里是第一次。main 两种设置各跑一次；默认每轮猜 15 个在这张卡上偏慢，关草稿更快（E1338）。检查题五次都是 11/12。读 128K 764 tok/s 是另一套贪心测试（E1325）。数据：data/muse-glimmer-standard-e1331.csv</span><span class="en">Medians of three requests. Two cards ran twice, less than 1% apart; the first run is shown. Each main setting ran once; its default 15 drafts a round are slow on this card, no drafts is faster (E1338). Sanity checks 11/12 in all five runs. The 764 tok/s at 128K comes from a separate greedy test (E1325). Data: data/muse-glimmer-standard-e1331.csv</span></p>
+</section>
+
+<section id="std-gl-sec">
+  <h2><span class="zh">Strata 标准基准（12-25，E1331）：上游主干对我们的分支</span><span class="en">Strata standard benchmark (12-25, E1331): upstream main against our branch</span></h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--l-stable)"></i><span class="zh">4K prompt</span><span class="en">4K prompt</span></span>
+    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">16K prompt</span><span class="en">16K prompt</span></span>
+  </div>
+  <div class="panel"><div class="chart" id="glstd"></div><div class="chart" id="glstd2"></div>
+  <p class="foot"><span class="zh">同一天、同一套题，温度 1，思考 xhigh，每格三次请求取中位。上游默认每轮猜 15 个，在这张卡上比关草稿还慢。写字取 4K / 16K 之后的值。数据：data/muse-glimmer-standard-e1331.csv</span><span class="en">Same day, same suite, temperature 1, reasoning xhigh, medians of three requests. Upstream drafts 15 tokens a round by default, which is slower than no drafts on this card. Decode is the value after a 4K / 16K prompt. Data: data/muse-glimmer-standard-e1331.csv</span></p></div>
+</section>
+
+<section id="len-gl-sec">
+  <h2><span class="zh">读 prompt 随长度：换 RDNA2 注意力核前后（双卡，E1325）</span><span class="en">Prompt speed by length: before and after the RDNA2 attention kernel (two cards, E1325)</span></h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--l-drop)"></i><span class="zh">换之前</span><span class="en">before</span></span>
+    <span><i class="dot" style="background:var(--l-prompt)"></i><span class="zh">换之后</span><span class="en">after</span></span>
+  </div>
+  <div class="panel"><div class="chart" id="gllen"></div>
+  <p class="foot"><span class="zh">自己的贪心测试，和上面的标准基准口径不同，不能直接比。原来 prompt 越长越慢，128K 只剩 190 tok/s；换核之后 4K 到 128K 只差 27%。</span><span class="en">Our own greedy test, a different protocol from the standard benchmark above: do not compare the two. Reading used to slow with length, down to 190 tok/s at 128K; with the kernel 4K and 128K are 27% apart.</span></p></div>
 </section>
 
 <section id="steps-gl">
@@ -342,6 +364,12 @@ function drawStepsOn(id,S){
     tl.append(row);});
 }
 
+function drawGlStd(){const G=[['上游 main\n默认','upstream main\ndefaults'],['上游 main\n关草稿','upstream main\nno drafts'],['我们的分支\n单卡','our branch\none card'],['我们的分支\n双卡','our branch\ntwo cards']],S=[['4K','var(--l-stable)',[129,132,454,748],[15.2,25.1,42.1,56.8]],['16K','var(--l-prompt)',[127,129,447,925],[15.6,24.6,41.2,59.2]]];
+  drawBars('glstd',G,S,[[['读 prompt tok/s','prompt tok/s'],'p',1000,[0,250,500,750,1000]]]);
+  drawBars('glstd2',G,S,[[['解码 tok/s（采样）','decode tok/s (sampled)'],'d',60,[0,20,40,60]]]);}
+function drawGlLen(){drawBars('gllen',['4K','16K','48K','128K'],
+  [[['换之前','before'],'var(--l-drop)',[750,577,367,190],[]],[['换之后','after'],'var(--l-prompt)',[1051,1018,930,764],[]]],
+  [[['读 prompt tok/s（双卡）','prompt tok/s (two cards)'],'p',1200,[0,300,600,900,1200]]]);}
 function setLang(l,remember){
   LANG=l==='en'?'en':'zh';
   document.documentElement.setAttribute('data-lang',LANG);
@@ -350,7 +378,7 @@ function setLang(l,remember){
   document.getElementById('lang-zh').setAttribute('aria-pressed',LANG==='zh');
   document.getElementById('lang-en').setAttribute('aria-pressed',LANG==='en');
   if(remember){try{localStorage.setItem('lang',LANG);}catch(e){}}
-  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
+  [[drawSpeed,'speed'],[drawQ4Speed,'q4speed'],[drawModes,'modes'],[drawWin,'win1x'],[drawPipe,'pipe'],[drawOne,'one'],[drawStd,'std'],[drawGlStd,'glstd'],[drawGlLen,'gllen'],[drawFilters,'filters'],[drawSteps,null]].forEach(([f,id])=>{if(!id||document.getElementById(id))f();});
 }
 (function(){
   let l=window.PAGE_LANG||new URLSearchParams(location.search).get('lang');
