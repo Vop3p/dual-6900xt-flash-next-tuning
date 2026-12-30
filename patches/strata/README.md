@@ -314,14 +314,13 @@ One diff against upstream tag `v0.2.42` = the tree of [`Vop3p/Strata:prod/v0242`
 
 **No patch 0019.** Tensor-parallel decode for a single Qwen4 request was here on 12-23 and was withdrawn on 12-24: slower in total on real agent sessions. The code is on [`prod/v0238-tp`](https://github.com/Vop3p/Strata/tree/prod/v0238-tp) (half heads, weight slices and exchange kernels from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3), MIT); results in [`docs/qwen4-35b.md`](../../docs/qwen4-35b.md).
 
-## `0023-dense-i8-weight-row-stride.patch` - Qwen4 production since 12-30: the int8 weight rows of the dense W8A8 products at an odd multiple of 128 bytes
+## `0023-dense-i8-weight-side-buffer.patch` - Qwen4 production since 12-30: the int8 weight rows of the dense W8A8 products in a side buffer
 
 On top of `0020` (24 lines in `engine/src/prefill/dense_i8.cu` and `.h`); `0020` + `0023` = [`Vop3p/Strata:prod/v0242`](https://github.com/Vop3p/Strata/tree/prod/v0242) at `a96ea6a6d`. Off by default: `STRATA_DENSE_I8_WPAD=1`, set in [`configs/qwen4-35b.json`](configs/qwen4-35b.json).
 
-- **What it does:** the dense product quantized the FP16 weight in place, which left the int8 rows 2K bytes apart. On gfx1030, when many waves read many rows at the same column, the read gets slower with every factor of 2 in (row stride / 128 bytes), and 2K is the worst case for every K here. With the switch the int8 rows go to a side buffer whose row stride is the next odd multiple of 128 bytes. Same int8 values and scales, so the product is the same bit for bit.
+- **What it does:** the dense product quantized the FP16 weight in place. With the switch the int8 rows go to a side buffer. Same int8 values and scales, so the product is the same bit for bit.
 - **Measured (E1475, same binary, off / on / off / on):** Qwen4 prompt +3.9% at 4K, +1.6% at 16K, +2.0% at 32K, +1.5% at 128K; the text of the 8 requests is identical in all four runs and decode is unchanged. Runs: [`data/qwen4-35b-dense-i8-wpad-e1475.csv`](../../data/qwen4-35b-dense-i8-wpad-e1475.csv).
 - **Flash-Next:** the same switch moved prompt speed by less than 0.2% (two pairs), so its config does not set it. We have not looked into why.
-- The kernel alone gained 28 to 44% at K = 2048 / 4096 / 6144 with rows 16 bytes further apart (E1474); the whole model gains far less. We did not measure these products' share of a Qwen4 read.
 
 ## `0021-glimmer-2x6900xt.patch` - Muse-Glimmer 1.5 30B on one or two RDNA2 cards (12-25)
 

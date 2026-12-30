@@ -1037,12 +1037,12 @@ index 000000000..a50f1367e
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_dense_i8.cu b/engine/src/nemochonk/ncx/ncx_dense_i8.cu
 new file mode 100644
-index 000000000..b7d7f9d95
+index 000000000..436c7def0
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_dense_i8.cu
 @@ -0,0 +1,1112 @@
 +// ncx/ncx_dense_i8.cu - the Qwen4 engine's src/prefill/dense_i8.cu (fork prod/v0242, 633d3b46) brought over for the Nano trunk products (E1484).
-+// One change: the weight's int8 rows may go to a side buffer whose row stride is an odd multiple of 128 bytes (STRATA_DENSE_I8_WPAD, E1474 / E1477).
++// One change: the weight's int8 rows may go to a side buffer (STRATA_DENSE_I8_WPAD).
 +// src/prefill/dense_i8.cu - E947 (opt-in STRATA_DENSE_I8=1): the dense prompt GEMM as W8A8 int8 on RDNA2.
 +//
 +// The product kernel is rdna2_sdot4_128x128_prod from unixyo/rdna2-diffusion-sage-hip (MIT, Copyright (c) unixyo;
@@ -1897,10 +1897,10 @@ index 000000000..b7d7f9d95
 +    if (tim.on && tim.dev < 0) tim.on = false;
 +    hipEvent_t t_wq0 = tim.mark();
 +    const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
-+    // E1474 / E1477: many waves reading many rows at the same column are slow when the row stride / 128 B holds factors of 2 (2K = the in-place
-+    // stride is the worst case for every K here). STRATA_DENSE_I8_WPAD=1: the int8 rows go to a side buffer with the next odd multiple of 128 B.
++    // STRATA_DENSE_I8_WPAD=1 (opt-in): the int8 weight rows go to a side buffer instead of over the FP16 weight. The int8 values and the scales are
++    // the same bytes, so the product is bit-identical.
 +    static const bool wpad = [] { const char* e = std::getenv("STRATA_DENSE_I8_WPAD"); const bool v = e != nullptr && std::atoi(e) != 0;
-+                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer, row stride an odd multiple of 128 bytes\n");
++                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer\n");
 +                                  return v; }();
 +    int64_t ldw = 2 * K;                      // bytes between int8 weight rows
 +    int8_t* Wq = (int8_t*) W;
@@ -2155,7 +2155,7 @@ index 000000000..b7d7f9d95
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_dense_i8.h b/engine/src/nemochonk/ncx/ncx_dense_i8.h
 new file mode 100644
-index 000000000..66c34f209
+index 000000000..7ec6de22c
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_dense_i8.h
 @@ -0,0 +1,75 @@
@@ -2177,7 +2177,7 @@ index 000000000..66c34f209
 +    int64_t acc_bytes = 0;
 +    void* chk = nullptr;      // STRATA_DENSE_I8_SPLITK_CHECK: the unsplit product's output, for the comparison
 +    int64_t chk_bytes = 0;
-+    int8_t* wq = nullptr;     // STRATA_DENSE_I8_WPAD: the weight's int8 rows (row stride an odd multiple of 128 bytes)
++    int8_t* wq = nullptr;     // STRATA_DENSE_I8_WPAD: the weight's int8 rows (side buffer)
 +    int64_t wq_bytes = 0;
 +    int dev = -1;
 +};
@@ -5097,7 +5097,7 @@ index 6f68fa419..87b9fe558 100644
      if (!hipiq::g_act_buf.w2_zstat) return;
      uint64_t h[2] = {0, 0};
 diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
-index 9ba33a290..ccdd790cf 100644
+index 9ba33a290..10aa7f9b4 100644
 --- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
 +++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
 @@ -3,6 +3,7 @@
@@ -5117,16 +5117,14 @@ index 9ba33a290..ccdd790cf 100644
  void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
  void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
  void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
-@@ -129,9 +132,28 @@ void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, co
+@@ -129,9 +132,26 @@ void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, co
  void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);
  void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                             int N, int K, bool fwht, __half* out, cudaStream_t st);
 +#endif
  void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
 +#if defined(STRATA_USE_HIP)
-+// E1479: row strides of the two int8 activation buffers the grouped R2 expert kernels read many rows of at once. Measured on gfx1030
-+// (E1478d): concurrent vector loads from many rows at one column offset slow down with every factor of 2 in (stride / 128 bytes) - a stride
-+// of 4096 B reads 3.6x slower than 4224 B. Defaults keep the old layout; an odd multiple of 128 is the fast choice (4224, 896).
++// Row strides of the two int8 activation buffers the grouped R2 expert kernels read (build options; the defaults keep the original layout).
 +#ifndef NCX_AQ_STRIDE
 +#define NCX_AQ_STRIDE 4096u   // intermediate activations, one row of 4096 int8 per (token, expert) pair
 +#endif
@@ -5146,7 +5144,7 @@ index 9ba33a290..ccdd790cf 100644
  #endif
  void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
  void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
-@@ -141,6 +163,12 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
+@@ -141,6 +161,12 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
  bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
                       uint32_t* scratch, size_t scratch_words, cudaStream_t st);
  void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
@@ -5159,7 +5157,7 @@ index 9ba33a290..ccdd790cf 100644
  bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                    const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                    int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
-@@ -193,6 +221,19 @@ struct MtpProxyResult {
+@@ -193,6 +219,19 @@ struct MtpProxyResult {
      float logit;      // exact logit of best token
      int32_t row;      // proxy row index
  };
@@ -5179,7 +5177,7 @@ index 9ba33a290..ccdd790cf 100644
  struct MtpLmHeadView {
      int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)
      const int8_t* q = nullptr;   // S8_K
-@@ -229,7 +270,7 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
+@@ -229,7 +268,7 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
                             const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
                             int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
                             float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
@@ -5188,7 +5186,7 @@ index 9ba33a290..ccdd790cf 100644
  
  struct LogitCand { int32_t id; float val; };
  void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
-@@ -245,13 +286,15 @@ void set_iq_dedup(bool on);
+@@ -245,13 +284,15 @@ void set_iq_dedup(bool on);
  #if defined(STRATA_USE_HIP)
  void set_gguf_iq_layer_codes(int c1, int c2);
  void hip_iq_init_act_buf();

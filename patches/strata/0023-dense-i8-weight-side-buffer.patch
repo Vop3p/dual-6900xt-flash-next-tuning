@@ -1,17 +1,16 @@
 diff --git a/engine/src/prefill/dense_i8.cu b/engine/src/prefill/dense_i8.cu
-index 2fd31ae78..c7f1e7add 100644
+index 2fd31ae78..494e6cadb 100644
 --- a/engine/src/prefill/dense_i8.cu
 +++ b/engine/src/prefill/dense_i8.cu
-@@ -852,11 +852,24 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+@@ -852,11 +852,23 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
      if (tim.on && tim.dev < 0) tim.on = false;
      hipEvent_t t_wq0 = tim.mark();
      const bool w_side = side_run((const __half*) W, N);   // before v1 overwrites W in place
 -    quant((const __half*) W, K, (int8_t*) W, 2 * K, buf.sw, N, v2);
-+    // E1475 (E1474 / E1477): many waves reading many rows at the same column are slow when the row stride / 128 B holds factors of 2, and the in-place
-+    // stride 2K is the worst case for every K here. STRATA_DENSE_I8_WPAD=1 (opt-in): the int8 rows go to a side buffer whose row stride is the next odd
-+    // multiple of 128 B. The int8 values and the scales are the same bytes, so the product is bit-identical.
++    // STRATA_DENSE_I8_WPAD=1 (opt-in): the int8 weight rows go to a side buffer instead of over the FP16 weight. The int8 values and the scales are
++    // the same bytes, so the product is bit-identical.
 +    static const bool wpad = [] { const char* e = std::getenv("STRATA_DENSE_I8_WPAD"); const bool v = e != nullptr && std::atoi(e) != 0;
-+                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer, row stride an odd multiple of 128 bytes\n");
++                                  if (v) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer\n");
 +                                  return v; }();
 +    int64_t ldw = 2 * K;                      // bytes between int8 weight rows
 +    int8_t* Wq = (int8_t*) W;
@@ -29,7 +28,7 @@ index 2fd31ae78..c7f1e7add 100644
      for (int64_t t0 = 0; t0 < T; t0 += R) {
          const int64_t m = std::min(R, T - t0);
          hipEvent_t t_top = tim.mark();
-@@ -947,8 +960,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+@@ -947,8 +959,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
              const auto ksplit = K % 64 == 0 ? (mode == 1 ? i8_gemm_f16o<64, 1, true> : i8_gemm_f16o<64, 0, true>)
                                              : (mode == 1 ? i8_gemm_f16o<32, 1, true> : i8_gemm_f16o<32, 0, true>);
              (void) hipMemsetAsync(buf.acc, 0, (size_t) (m * N * 4), st);
@@ -40,7 +39,7 @@ index 2fd31ae78..c7f1e7add 100644
              const unsigned eg = (unsigned) ((m * N + 255) / 256);
              if (mode == 1) hipLaunchKernelGGL(i8_splitk_epi<1>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, sa, buf.sw, (int) m, (int) N);
              else hipLaunchKernelGGL(i8_splitk_epi<0>, dim3(eg), dim3(256), 0, st, buf.acc, C, ldc, sa, buf.sw, (int) m, (int) N);
-@@ -956,8 +969,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+@@ -956,8 +968,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
              static std::atomic<int> split_checks{[] { const char* e = std::getenv("STRATA_DENSE_I8_SPLITK_CHECK"); return e ? std::atoi(e) : 0; }()};
              const int64_t esz = mode == 1 ? 4 : 2;
              if (split_checks.fetch_sub(1) > 0 && grow(&buf.chk, buf.chk_bytes, m * N * esz, st)) {
@@ -51,7 +50,7 @@ index 2fd31ae78..c7f1e7add 100644
                  // compared on the card (C may be a strided slice of a VMM-mapped buffer that a 2D host copy refuses);
                  // only the count comes back.  A failure is reported and cleared so it cannot fail a later launch check.
                  unsigned long long* cnt = reinterpret_cast<unsigned long long*>(buf.acc);   // acc is spent by now
-@@ -976,8 +989,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
+@@ -976,8 +988,8 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
              }
              continue;
          }
@@ -62,7 +61,7 @@ index 2fd31ae78..c7f1e7add 100644
      }
      if (tim.on) {
          hipEvent_t t_end = tim.mark();
-@@ -1069,6 +1082,7 @@ void strata_dense_i8_free(StrataDenseI8Buf& buf) {
+@@ -1069,6 +1081,7 @@ void strata_dense_i8_free(StrataDenseI8Buf& buf) {
      if (buf.sx) (void) hipFree(buf.sx);
      if (buf.sw) (void) hipFree(buf.sw);
      if (buf.ref) (void) hipFree(buf.ref);
@@ -71,14 +70,14 @@ index 2fd31ae78..c7f1e7add 100644
  }
  
 diff --git a/engine/src/prefill/dense_i8.h b/engine/src/prefill/dense_i8.h
-index 1dc932f80..66c34f209 100644
+index 1dc932f80..7ec6de22c 100644
 --- a/engine/src/prefill/dense_i8.h
 +++ b/engine/src/prefill/dense_i8.h
 @@ -16,6 +16,8 @@ struct StrataDenseI8Buf {
      int64_t acc_bytes = 0;
      void* chk = nullptr;      // STRATA_DENSE_I8_SPLITK_CHECK: the unsplit product's output, for the comparison
      int64_t chk_bytes = 0;
-+    int8_t* wq = nullptr;     // STRATA_DENSE_I8_WPAD: the weight's int8 rows (row stride an odd multiple of 128 bytes)
++    int8_t* wq = nullptr;     // STRATA_DENSE_I8_WPAD: the weight's int8 rows (side buffer)
 +    int64_t wq_bytes = 0;
      int dev = -1;
  };

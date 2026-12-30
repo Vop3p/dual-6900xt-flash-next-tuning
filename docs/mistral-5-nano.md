@@ -69,7 +69,7 @@ Same binary, switches on and off, 128K prompt, baseline 3,073 tok/s:
 | **int8 trunk without the three K, and `NCX_PF_CPU=4` (production)** | **+18.7%** (4K +13.5%) |
 
 - **How much of the card the int8 kernel uses:** the product alone runs at 73% of the card's int8 dot-product peak (92 TOPS). Counting the quantization of weights and activations on every call it is 60%.
-- **Row stride (`STRATA_DENSE_I8_WPAD=1`):** on gfx1030, when many waves read many rows at the same column, the read gets slower with every factor of 2 in (row stride / 128 bytes). The int8 weight rows therefore go to a buffer whose row stride is an odd multiple of 128 bytes; same values, 1.2 to 2.8% more prompt speed here (E1474 to E1478, E1484).
+- **`STRATA_DENSE_I8_WPAD=1`:** the int8 weight rows go to a side buffer; same values, 1.2 to 2.8% more prompt speed here (E1484).
 - **Accuracy** is in its own section below.
 
 ## Strata's standard benchmark
