@@ -15,6 +15,24 @@
 
 llama.cpp here: build 59b716523 with Qwen4 support, `-sm layer`, q8_0 KV, MTP with 2 draft tokens, the n-gram table lazily read from disk. Data: [`data/qwen4-35b-vs-llamacpp-e1009.csv`](../data/qwen4-35b-vs-llamacpp-e1009.csv), step by step: [`data/qwen4-35b-steps.csv`](../data/qwen4-35b-steps.csv).
 
+## Update (2026-12-30): the dense int8 weight rows at an odd multiple of 128 bytes
+
+**Result:** one switch, `STRATA_DENSE_I8_WPAD=1` (patch [`0023`](../patches/strata/README.md), 24 lines), reads prompts 1.5 to 3.9% faster with the same output byte for byte. In production since 12-30.
+
+| Prompt, tok/s (two requests per size) | 4K | 16K | 32K | 128K |
+|---|---:|---:|---:|---:|
+| off, run 1 | 3,995 / 3,768 | 6,183 / 6,252 | 6,235 / 6,272 | 6,283 / 6,264 |
+| on, run 1 | 4,150 / 3,919 | 6,252 / 6,341 | 6,406 / 6,409 | 6,382 / 6,363 |
+| off, run 2 | 3,977 / 3,761 | 6,159 / 6,194 | 6,281 / 6,301 | 6,283 / 6,266 |
+| on, run 2 | 4,130 / 3,899 | 6,266 / 6,324 | 6,388 / 6,396 | 6,376 / 6,361 |
+| on against off | +3.9% | +1.6% | +2.0% | +1.5% |
+
+Same binary, the production config, parallel 1, each run a cold start (E1475). The text of all 8 requests is identical in the four runs; decode is 145 to 178 tok/s in all of them.
+
+- **Why:** the dense W8A8 product quantized the weight in place, so its int8 rows sat 2K bytes apart. On gfx1030, when many waves read many rows at the same column, the read gets slower with every factor of 2 in (row stride / 128 bytes). The rows now go to a buffer with a row stride that is an odd multiple of 128 bytes. We measured the rule (E1474 to E1478) and do not know which cache level causes it.
+- **Flash-Next:** the same switch changed its prompt speed by less than 0.2%, so it is off there. We have not looked into why.
+- **Also tried on 12-30:** `STRATA_PCIE_SIDE=1`, which upstream 0.2.46 turned on again for RDNA2. Here Flash-Next wrote 4 to 8% slower with it and Qwen4 did not change (E1482), so both stay without it.
+
 ## Several requests at once (2026-12-25)
 
 **Result:** with production's two slots, two requests together write **205 tok/s** against 130 for one. Two agent chats of 33K to 50K tokens each get their first token after a median of 1.7 s. Four slots are not recommended here: they gain only on short texts, and two agent chats were slower with them.

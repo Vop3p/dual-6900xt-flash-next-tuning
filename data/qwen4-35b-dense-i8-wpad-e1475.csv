@@ -1,0 +1,5 @@
+model,build,STRATA_DENSE_I8_WPAD,pair,prompt_4k_run1,prompt_4k_run2,prompt_16k_run1,prompt_16k_run2,prompt_32k_run1,prompt_32k_run2,prompt_128k_run1,prompt_128k_run2,text_of_the_8_requests
+Qwen4-35B-A3B Q4_K_S,prod/v0242 a96ea6a6d (same binary),off,1,3995,3768,6183,6252,6235,6272,6283,6264,identical in all four arms
+Qwen4-35B-A3B Q4_K_S,prod/v0242 a96ea6a6d (same binary),on,1,4150,3919,6252,6341,6406,6409,6382,6363,identical in all four arms
+Qwen4-35B-A3B Q4_K_S,prod/v0242 a96ea6a6d (same binary),off,2,3977,3761,6159,6194,6281,6301,6283,6266,identical in all four arms
+Qwen4-35B-A3B Q4_K_S,prod/v0242 a96ea6a6d (same binary),on,2,4130,3899,6266,6324,6388,6396,6376,6361,identical in all four arms

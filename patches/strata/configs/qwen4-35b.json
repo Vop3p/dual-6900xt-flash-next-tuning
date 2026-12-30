@@ -164,7 +164,8 @@
   "STRATA_HIP_DYNAMIC_QUEUES": "1",
   "STRATA_HCP_CSGPR": "1",
   "STRATA_GFX103_DEFAULTS": "0",
-  "STRATA_HIP_VMM": "1"
+  "STRATA_HIP_VMM": "1",
+  "STRATA_DENSE_I8_WPAD": "1"
  },
  "gpu_order": "as_given",
  "parallel": 2,

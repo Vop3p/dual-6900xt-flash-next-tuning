@@ -2,7 +2,7 @@
 
 [中文](mistral-5-nano.zh-CN.md) · [← README](../README.md)
 
-**Result (2026-12-28):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 16K prompt at about **2,750 tok/s** on two cards, a 48K prompt at about **2,970** and a 475K-token document at **2,553 tok/s** on average. It writes at **93 to 127 tok/s** in our own tests and at **93 to 106** in Strata's standard benchmark, which samples at temperature 1. One card of the same build reads 16K at 1,591 tok/s and writes at 68 to 78. Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 59 to 61 tok/s written.
+**Result (2026-12-30):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 4K prompt at about **2,725 tok/s** on two cards, 16K at **3,450**, 32K at **3,600** and 128K at **3,670**, and writes at **97 to 119 tok/s** after those prompts (temperature 0, E1485). In Strata's standard benchmark, which samples at temperature 1, it reads 4K / 16K at **2,727 / 3,288** and writes at **91 to 105** (E1487). One card of the same build reads 4K / 16K at 1,963 / 1,817 tok/s and writes at 67 to 74. Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 59 to 61 tok/s written. **Since 12-30 part of the prompt path is int8 and lossy** (`NCX_TRUNK_I8=1`); whole-model NLL does not tell it apart from the FP16 path. The 12-28 build read 16K at about 2,750 tok/s and a 475K-token document at 2,553 on average.
 
 The code is the branch [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2), the same as [patch 0022](../patches/strata/README.md). Much of it is other people's open pull requests, merged and opened to AMD; the list is at the end. Our own switches are off by default, and none of this is in upstream yet.
 
@@ -40,23 +40,56 @@ Two cards, 512K context configured, int8 K/V, the config in this repository; eng
 - **`NCX_OVERLAP` is off by default on RDNA2 upstream.** The table in `ncx_arch.hpp` shows it losing on R9700, 7900 XT and Strix Halo. Here it gained 11% in two pairs of runs, so it is worth one test on your card.
 - **Tried and dropped:** layer-major super chunks across both cards (2 to 10% slower, E1413), merging small kernels again on top of `NCX_OVERLAP` (within 1.5%, E1415), larger prompt chunks (only 128K and longer gain).
 
+## Since then (12-29 and 12-30)
+
+Two cards, the config in this repository (branch at `4721ee8c2`). Same protocol as the other pages: synthetic prompt, temperature 0, 256 tokens written, one request at a time, two cold starts.
+
+| Build | prompt 4K / 16K / 32K / 128K, tok/s | written after each, tok/s |
+|---|---:|---:|
+| 12-29 (`979eb1d14`, E1447) | 2,216 / 2,950 / 3,046 / 3,091 | 113 / 112 / 104 / 103 |
+| 12-30 (`4721ee8c2`, E1485), start 1 | 2,721 / 3,453 / 3,604 / 3,671 | 111.2 / 106.3 / 110.4 / 96.8 |
+| 12-30, start 2 | 2,729 / 3,451 / 3,598 / 3,667 | 119.2 / 110.5 / 108.8 / 99.2 |
+
+The 12-30 rows are the production config plus `NCX_PP_STATS=1`, which only prints counters.
+
+What was added, in order:
+
+- **12-29, fixes** (`NCX_EKV_DRM=1`, `NCX_EKV_REMAP=1`): with a nearly full card the driver moved K/V buffers to system memory and the engine went on reading the old addresses, which gave garbled text. The elastic K/V now follows the driver's memory counters and maps its chunks again after such a move (E1446, E1449, E1450). `NCX_IDX_R2_MIN_T=1`, `NCX_CW_PIPE=1` and `NCX_CW_GEMM=1` come with [#12193](https://github.com/Niko1221/Strata/pull/12193).
+- **12-30, `NCX_PP_AUTO=1`:** with the layer split the prompt chunk follows the number of new tokens (512, 1,024 or 2,048 rows). Two pairs of runs: 1K +9.6 / +11.7%, 2K +20.6 / +19.8%, 4K +9.8 / +9.0%, 8K +1.4 / +1.6% (E1468, E1471).
+- **12-30, `NCX_PF_CPU=4`:** while a prompt is read, an expert that is not in VRAM and that at most 4 (token, expert) pairs of the chunk use is computed by the CPU pool and not uploaded. Alone: 128K +4.6 to +4.9% (E1483).
+- **12-30, `NCX_TRUNK_I8=1`, lossy:** the FP16 trunk products of prompt chunks run as row-scaled W8A8 int8 (`v_dot4`), both operands rotated by 256-wide Hadamard blocks first (`STRATA_DENSE_I8_ROT=1 STRATA_DENSE_I8_ROT_BLOCK=256 STRATA_DENSE_I8_QV2=1`). It is the dense kernel of our Qwen4 build moved into this engine. Products with K = 1536, 4096 or 12288 stay on FP16 (`STRATA_DENSE_I8_SKIP_K`), because they carried the largest error. `NCX_TRUNK_I8_REUSE=1` quantizes activations that several products share once; the output is the same byte for byte (E1484, E1485).
+
+Same binary, switches on and off, 128K prompt, baseline 3,073 tok/s:
+
+| Switches | prompt 128K |
+|---|---:|
+| `NCX_PF_CPU=4` | +4.6 to +4.9% |
+| int8 trunk, every shape | +17.0 / +16.6% |
+| int8 trunk, every shape, and `NCX_PF_CPU=4` (not in production: KL 0.0034, just over our gate) | +23.3% |
+| **int8 trunk without the three K, and `NCX_PF_CPU=4` (production)** | **+18.7%** (4K +13.5%) |
+
+- **How much of the card the int8 kernel uses:** the product alone runs at 73% of the card's int8 dot-product peak (92 TOPS). Counting the quantization of weights and activations on every call it is 60%.
+- **Row stride (`STRATA_DENSE_I8_WPAD=1`):** on gfx1030, when many waves read many rows at the same column, the read gets slower with every factor of 2 in (row stride / 128 bytes). The int8 weight rows therefore go to a buffer whose row stride is an odd multiple of 128 bytes; same values, 1.2 to 2.8% more prompt speed here (E1474 to E1478, E1484).
+- **Accuracy** is in its own section below.
+
 ## Strata's standard benchmark
 
-`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three. Every run finished 21 of 21 requests and passed 12 of 12 sanity checks. Upstream was run on 12-27 (E1377) and has not changed since; our columns are the build of 12-28 (`979eb1d14`, E1417), with the 12-27 build (`5a30ac5ac`) in brackets.
+`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three. Every run finished 21 of 21 requests and passed 12 of 12 sanity checks. Upstream was run on 12-27 on `464a7bde8` (E1377), the commit our branch is based on; it has moved on since (0.2.47) and was not run again. Our columns are the build of 12-30 (`4721ee8c2`, E1487), with the 12-28 build (`979eb1d14`, E1417) in brackets. The same numbers are in [#11962](https://github.com/Niko1221/Strata/pull/11962).
 
 | | upstream `464a7bde8`, one card | our branch, one card | our branch, two cards (run 1 / run 2) |
 |---|---:|---:|---:|
-| prompt 4K, tok/s | 618 | 1,519 (1,304) | **2,063 / 2,069** (1,594) |
-| prompt 16K, tok/s | 575 | 1,591 (1,239) | **2,896 / 2,897** (2,355) |
-| first token after 16K, s | 21.1 | 7.8 (9.9) | 4.2 / 4.2 (5.2) |
-| written, short prompt, tok/s | 61.2 | 78.4 (62.1) | **105.9 / 104.4** (67.8) |
-| written after 4K / 16K | 58.7 / 58.7 | 70.2 / 68.3 (58.8 / 58.9) | 98.0 / 95.6 and 96.2 / 93.0 (64.3 / 63.7) |
-| whole suite | 3 min 52 s | 2 min 14 s (2 min 42 s) | 1 min 27 s (2 min 6 s) |
+| prompt 4K, tok/s | 618 | 1,963 (1,519) | **2,727 / 2,722** (2,063) |
+| prompt 16K, tok/s | 575 | 1,817 (1,591) | **3,288 / 3,282** (2,896) |
+| first token after 16K, s | 21.1 | 6.9 (7.8) | 3.7 / 3.7 (4.2) |
+| written, short prompt, tok/s | 61.2 | 73.8 (78.4) | **104.4 / 105.2** (105.9) |
+| written after 4K / 16K | 58.7 / 58.7 | 71.2 / 67.2 (70.2 / 68.3) | 96.7 / 92.0 and 98.3 / 91.4 (98.0 / 95.6) |
+| whole suite | 3 min 52 s | 2 min 5 s (2 min 14 s) | 1 min 23 s (1 min 27 s) |
 
-Two cards against upstream: 3.3x at 4K, 5.0x at 16K, 63 to 73% more written. One card against upstream: 2.5x and 2.8x, 16 to 28% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
+Two cards against upstream: 4.4x at 4K, 5.7x at 16K, 56 to 72% more written. One card against upstream: 3.2x, 14 to 21% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
 
-- **What changed between the two builds:** the 2D expert kernels and the rocBLAS table for reading; drafts for sampled requests and `NCX_OVERLAP=1` for writing. On 12-27 the suite wrote at 64 to 68 tok/s because sampled requests got no drafts.
-- **One card:** it uses `NCX_SERVE_SUPER=1` (layer-major super chunks) and no `NCX_OVERLAP`. With `NCX_OVERLAP=1` one card wrote at 70.2 / 68.3 / 68.0 instead of 78.4 / 70.2 / 68.3, one run each, so leave it off there.
+- **What changed since 12-28:** only reading. Two cards read 4K 32% and 16K 13.5% faster, most of the 4K gain from `NCX_PP_AUTO`; writing is the same.
+- **The first version (12-27, `5a30ac5ac`):** one card 1,304 / 1,239 and 62.1 / 58.8 / 58.9 written; two cards 1,594 / 2,355 and 67.8 / 64.3 / 63.7. Sampled requests got no drafts then.
+- **One card:** it uses `NCX_SERVE_SUPER=1` (layer-major super chunks) and no `NCX_OVERLAP`. On the 12-28 build, with `NCX_OVERLAP=1` one card wrote at 70.2 / 68.3 / 68.0 instead of 78.4 / 70.2 / 68.3, one run each, so leave it off there. The one-card short-prompt writing of 73.8 against 78.4 on 12-28 is one run each; we have not looked into it.
 - **One card writes slower than two** because it keeps about 30% of the experts in VRAM, against 74% with two cards.
 
 ## Long prompts
@@ -165,6 +198,22 @@ The gains are much smaller than the kernel numbers because on one card of upstre
 - NLL does not tell any of the four runs apart.
 - Our first reading of this was wrong: we called the 0.00012 a loss before measuring the first row.
 
+### The int8 trunk and the CPU experts (12-30)
+
+36 pieces of 4,096 tokens (147,456 positions), one card, teacher-forced, int8 K/V; the reference is the same binary with `NCX_TRUNK_I8` and `NCX_PF_CPU` off (E1484).
+
+| Run | KL against the reference | NLL minus the reference (z) |
+|---|---:|---:|
+| `NCX_PF_CPU=4` | 0.00191 | +0.00029 (1.51) |
+| int8 trunk, every shape | 0.00341 | +0.00034 (1.29) |
+| int8 trunk without K = 1536 / 4096 / 12288 | 0.00246 | +0.00018 (0.81) |
+| **the same with `NCX_PF_CPU=4` (production)** | **0.00245**, same first choice 97.32% | **+0.00006 (0.30)** |
+
+- **This is a lossy change.** Against an FP64 reference one FP16 product is off by 2.07e-4 (relative), one int8 product by 3.2e-3 to 1.9e-2, which is 16 to 93 times as much.
+- The whole model does not show it: NLL moves inside the noise in every row, and the KL of the production row is what swapping any one kernel gives on this build.
+- Our gate was |z| < 2 and KL at most 0.0031. Every shape on int8 failed the KL part, which is why three shapes stay on FP16.
+- With `NCX_TRUNK_I8_REUSE=1` the 36 output files are byte-identical to the run without it (E1485).
+
 ## Writing
 
 Writing did not double with the second card, and we stopped trying (E1356 to E1366).
@@ -197,13 +246,17 @@ With the layer split a parked conversation now keeps both stages (E1367). Going 
 1. Build the branch (commands in [patches/strata/README.md](../patches/strata/README.md)).
 2. Take [`mistral-5-nano.json`](../patches/strata/configs/mistral-5-nano.json) and fill in the paths.
 3. Point `NCX_ROCBLAS_TUNING` at [the table](../patches/strata/rocblas-tables/nemochonk-gfx1030-rocblas-5.6.0.8d1ae90e.txt). It is valid for gfx1030 with rocBLAS 5.6.0.8d1ae90e only; on another build the engine says so and uses rocBLAS's own choice.
-4. Check the engine log: `KV cache type: q8_0` twice, one `NCX_MQA_R2`, one `NCX_IDX_R2` and one `NCX_ROCBLAS_TUNING` line for each card, one `NCX_HIP_IQ_2D=1` line, and `copy windows: up to 256 drafts` for each card. `NCX_OVERLAP` prints nothing; with it each card seeds about 100 fewer hot experts.
+4. Check the engine log: `KV cache type: q8_0` twice, one `NCX_MQA_R2`, one `NCX_IDX_R2`, one `NCX_ROCBLAS_TUNING` and one `NCX_PF_CPU=4` line for each card, one line each for `NCX_HIP_IQ_2D=1`, `NCX_TRUNK_I8=1`, `NCX_TRUNK_I8_REUSE=1`, `NCX_PP_AUTO=1` and `STRATA_DENSE_I8_SKIP_K`, and `copy windows: up to 256 drafts` for each card. `NCX_OVERLAP` prints nothing; with it each card seeds about 100 fewer hot experts.
+5. For the exact FP16 prompt path, leave out `NCX_TRUNK_I8`, `NCX_TRUNK_I8_REUSE` and the `STRATA_DENSE_I8_*` lines. `NCX_PF_CPU=4` alone still gives about 5% at 128K.
 
 On one card leave out `--layer-split`, `--split-device`, `NCX_TMAX` and `NCX_ELASTIC_POOL`, and set `NCX_SERVE_SUPER=1`.
 
 ## Limits
 
 - One request at a time.
+- The int8 trunk is lossy (see Accuracy). It only runs while a prompt is read; writing uses the same arithmetic as before.
+- One reading we cannot explain: in the go-live check of 12-30 the first 16K prompt after the first cold start read at 1,861 tok/s (the next one 3,529; the second cold start 3,426 and 3,494). It did not happen again and we have not looked for the cause (E1486).
+- `NCX_PF_CPU=4` was balanced on this machine only (two cards sharing a 6-core CPU); 8 was slightly lower and 16 clearly slower.
 - The model thinks before it answers; do not set a small output limit.
 - With thinking on, it read a large 5-digit number in a picture with one digit doubled in 9 of 18 tries. Without thinking, or asked to read character by character, it was right. Normal print was right in 18 of 18. The cause is unknown (E1370).
 - Long outputs are not the same from run to run, with or without drafts. For an A/B use `--spec 0`, which repeated exactly here.

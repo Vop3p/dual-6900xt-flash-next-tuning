@@ -112,7 +112,7 @@ card's weights per card).
 Since 12-19 production is `Vop3p/Strata:prod/q4dec-parkidle` (= `prod/q4dec-batch` + `patches/strata/0014`), adding
 `STRATA_DP_HEAD_WIN=1 STRATA_DP_LOAN_STEP=1 STRATA_CKPT_AT_RESTORE=1 STRATA_PARK_IDLE_MS=300` and `--prompt-cache-spread`. Benchmark
 protocol (E1216): prompt 3,634 / 5,907 / 6,135 / 6,280 at 4K / 16K / 32K / 128K, decode 168 / 162 / 152 / 145. Current production is
-0.2.42 (`prod/v0242`, patch 0020, since 12-25), level with 0.2.38 (E1316), where these were measured (E1299): Qwen4 prompt 3,850 / 6,173 / 6,290 / 6,265, decode 174 / 165 / 161 / 150; Flash-Next prompt 1,344 / 2,901 / 3,160 / 3,429, decode 89 / 96 / 93 / 81, edits ~190. When benchmarking with
+0.2.42 (`prod/v0242`, patch 0020, since 12-25), level with 0.2.38 (E1316), where these were measured (E1299): Qwen4 prompt 3,850 / 6,173 / 6,290 / 6,265, decode 174 / 165 / 161 / 150; Flash-Next prompt 1,344 / 2,901 / 3,160 / 3,429, decode 89 / 96 / 93 / 81, edits ~190. Since 12-30 Qwen4 also sets `STRATA_DENSE_I8_WPAD=1` (`patches/strata/0023`, E1475): prompt 4,025 / 6,296 / 6,400 / 6,371, the same text byte for byte; on Flash-Next the switch changed nothing (within 0.2%) and is off, cause not looked into. `STRATA_PCIE_SIDE=1` (an upstream 0.2.46 RDNA2 default) wrote 4 to 8% slower on Flash-Next and changed nothing on Qwen4 here (E1482): leave it off. When benchmarking with
 `--conversation-spill-persist`, give every cold start an empty spill directory: benchmark.py repeats its prompts by label, and a second
 start adopts the first start's conversations from the SSD (4K "10,375 tok/s"). Do not retry: a layer split of 21/19 or 20/20 (4K -2%,
 8K/16K 1-4% slower, E1212); `STRATA_DP_MIN_LAST` (non-finite logits).
@@ -127,7 +127,7 @@ int8 queries in the prompt attention (7% faster on the kernel, 13 times the erro
 Mistral 5 NemoChonk Nano 95B-A7B uses the `strata-nemochonk` engine: `Vop3p/Strata:nemochonk-rdna2` = `patches/strata/0022` on upstream `464a7bde8`,
 config `patches/strata/configs/mistral-5-nano.json`, numbers in `docs/mistral-5-nano.md`. Check the engine log: `KV cache type: q8_0` twice (once per card)
 and one `NCX_MQA_R2` and one `NCX_IDX_R2` line per card; without `--kv q8` both kernels stay off. Do not retry: deeper drafts (acceptance 33 to 50%, E1357),
-`NCX_TMAX=4096` (slower than 2048, E1352), experts on the idle card for decode (handover costs what it saves, E1366). `NCX_COPY_MERGE` / `NCX_RQ_FUSE` give +2% together (E1362).
+`NCX_TMAX=4096` (slower than 2048, E1352), experts on the idle card for decode (handover costs what it saves, E1366). `NCX_COPY_MERGE` / `NCX_RQ_FUSE` give +2% together (E1362). Since 12-30 (`4721ee8c2`) the prompt path sets `NCX_PP_AUTO=1`, `NCX_PF_CPU=4` and the lossy int8 trunk (`NCX_TRUNK_I8=1`, `STRATA_DENSE_I8_SKIP_K=1536,4096,12288`): prompt 2,725 / 3,452 / 3,601 / 3,669 at 4K / 16K / 32K / 128K (E1485), NLL +0.00006 (z 0.30) on 36 pieces. Do not move the three skipped K to int8 (KL 0.0034, over the 0.0031 gate) and do not raise `NCX_PF_CPU` to 16 (slower, E1483). Row strides read by many waves at once: use an odd multiple of 128 bytes on gfx1030 (E1474 to E1478).
 
 Several Qwen4 requests at once: keep `"parallel": 2`. With 4, agent chats were not faster (E1342). First-token probabilities depend on the
 prompt chunk length, also in unpatched upstream (E1344 to E1347): compare answers only between runs with the same settings. `STRATA_SLOT_READ`, `_WIDE`, `_AHEAD` make the first token two to three times later (E1340).
