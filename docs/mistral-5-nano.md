@@ -2,7 +2,7 @@
 
 [中文](mistral-5-nano.zh-CN.md) · [← README](../README.md)
 
-**Result (2026-12-30):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 4K prompt at about **2,725 tok/s** on two cards, 16K at **3,450**, 32K at **3,600** and 128K at **3,670**, and writes at **97 to 119 tok/s** after those prompts (temperature 0, E1485). In Strata's standard benchmark, which samples at temperature 1, it reads 4K / 16K at **2,727 / 3,288** and writes at **91 to 105** (E1487). One card of the same build reads 4K / 16K at 1,963 / 1,817 tok/s and writes at 67 to 74. Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 59 to 61 tok/s written. **Since 12-30 part of the prompt path is int8 and lossy** (`NCX_TRUNK_I8=1`); whole-model NLL does not tell it apart from the FP16 path. The 12-28 build read 16K at about 2,750 tok/s and a 475K-token document at 2,553 on average.
+**Result (2026-12-30):** the 95B mixture-of-experts model (GSQ-RCO IQ3_S, 512K-token context configured) reads a 4K prompt at about **2,750 tok/s** on two cards, 16K at **3,545**, 32K at **3,695** and 128K at **3,755**, and writes at **103 to 116 tok/s** after those prompts (temperature 0, E1492). In Strata's standard benchmark, which samples at temperature 1, it reads 4K / 16K at **2,792 / 3,367** and writes at **96 to 106** (E1494). One card of the same build reads 4K / 16K at 2,011 / 1,853 tok/s and writes at 69 to 74. Upstream 0.2.44 runs this model on one AMD card only: 575 tok/s at 16K and 59 to 61 tok/s written. **Since 12-30 part of the prompt path is int8 and lossy** (`NCX_TRUNK_I8=1`); whole-model NLL does not tell it apart from the FP16 path. The 12-28 build read 16K at about 2,750 tok/s and a 475K-token document at 2,553 on average.
 
 The code is the branch [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2), the same as [patch 0022](../patches/strata/README.md). Much of it is other people's open pull requests, merged and opened to AMD; the list is at the end. Our own switches are off by default, and none of this is in upstream yet.
 
@@ -42,21 +42,24 @@ Two cards, 512K context configured, int8 K/V, the config in this repository; eng
 
 ## Since then (12-29 and 12-30)
 
-Two cards, the config in this repository (branch at `4721ee8c2`). Same protocol as the other pages: synthetic prompt, temperature 0, 256 tokens written, one request at a time, two cold starts.
+Two cards, the config in this repository (branch at `ee8ae2138`; the last two rows are built with `-DCMAKE_HIP_FLAGS="-DNCX_AQ_STRIDE=4224u -DNCX_ZQ_STRIDE=896u"`). Same protocol as the other pages: synthetic prompt, temperature 0, 256 tokens written, one request at a time, two cold starts.
 
 | Build | prompt 4K / 16K / 32K / 128K, tok/s | written after each, tok/s |
 |---|---:|---:|
 | 12-29 (`979eb1d14`, E1447) | 2,216 / 2,950 / 3,046 / 3,091 | 113 / 112 / 104 / 103 |
 | 12-30 (`4721ee8c2`, E1485), start 1 | 2,721 / 3,453 / 3,604 / 3,671 | 111.2 / 106.3 / 110.4 / 96.8 |
 | 12-30, start 2 | 2,729 / 3,451 / 3,598 / 3,667 | 119.2 / 110.5 / 108.8 / 99.2 |
+| 12-30 evening (`ee8ae2138` with the two build options, E1492), start 1 | 2,755 / 3,550 / 3,699 / 3,756 | 110.1 / 114.2 / 107.5 / 102.8 |
+| 12-30 evening, start 2 | 2,750 / 3,540 / 3,689 / 3,751 | 111.5 / 115.9 / 113.3 / 106.2 |
 
-The 12-30 rows are the production config plus `NCX_PP_STATS=1`, which only prints counters.
+The two `4721ee8c2` rows are the production config plus `NCX_PP_STATS=1`, which only prints counters; the evening rows are the production config as it is.
 
 What was added, in order:
 
 - **12-29, fixes** (`NCX_EKV_DRM=1`, `NCX_EKV_REMAP=1`): with a nearly full card the driver moved K/V buffers to system memory and the engine went on reading the old addresses, which gave garbled text. The elastic K/V now follows the driver's memory counters and maps its chunks again after such a move (E1446, E1449, E1450). `NCX_IDX_R2_MIN_T=1`, `NCX_CW_PIPE=1` and `NCX_CW_GEMM=1` come with [#12193](https://github.com/Niko1221/Strata/pull/12193).
 - **12-30, `NCX_PP_AUTO=1`:** with the layer split the prompt chunk follows the number of new tokens (512, 1,024 or 2,048 rows). Two pairs of runs: 1K +9.6 / +11.7%, 2K +20.6 / +19.8%, 4K +9.8 / +9.0%, 8K +1.4 / +1.6% (E1468, E1471).
 - **12-30, `NCX_PF_CPU=4`:** while a prompt is read, an expert that is not in VRAM and that at most 4 (token, expert) pairs of the chunk use is computed by the CPU pool and not uploaded. Alone: 128K +4.6 to +4.9% (E1483).
+- **12-30 evening, two build options** (`-DCMAKE_HIP_FLAGS="-DNCX_AQ_STRIDE=4224u -DNCX_ZQ_STRIDE=896u"`; the defaults are 4096 and 768): the row strides of the 2D expert kernels' activations. The output is the same byte for byte (4 test texts against the default build), and prompts read about 2% faster: against the same tree built with the defaults, same evening, 4K +1.9%, 16K +2.1%, 32K +2.1%, 128K +2.0% (E1492). `ee8ae2138` is `4721ee8c2` plus one comment-only commit.
 - **12-30, `NCX_TRUNK_I8=1`, lossy:** the FP16 trunk products of prompt chunks run as row-scaled W8A8 int8 (`v_dot4`), both operands rotated by 256-wide Hadamard blocks first (`STRATA_DENSE_I8_ROT=1 STRATA_DENSE_I8_ROT_BLOCK=256 STRATA_DENSE_I8_QV2=1`). It is the dense kernel of our Qwen4 build moved into this engine. Products with K = 1536, 4096 or 12288 stay on FP16 (`STRATA_DENSE_I8_SKIP_K`), because they carried the largest error. `NCX_TRUNK_I8_REUSE=1` quantizes activations that several products share once; the output is the same byte for byte (E1484, E1485).
 
 Same binary, switches on and off, 128K prompt, baseline 3,073 tok/s:
@@ -74,20 +77,22 @@ Same binary, switches on and off, 128K prompt, baseline 3,073 tok/s:
 
 ## Strata's standard benchmark
 
-`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three. Every run finished 21 of 21 requests and passed 12 of 12 sanity checks. Upstream was run on 12-27 on `464a7bde8` (E1377), the commit our branch is based on; it has moved on since (0.2.47) and was not run again. Our columns are the build of 12-30 (`4721ee8c2`, E1487), with the 12-28 build (`979eb1d14`, E1417) in brackets. The same numbers are in [#11962](https://github.com/Niko1221/Strata/pull/11962).
+`strata bench run` standard-v1, 131,072-token context, temperature 1.0, reasoning `xhigh`, 512-token cap, medians of three. Every run finished 21 of 21 requests and passed 12 of 12 sanity checks. Upstream was run on 12-27 on `464a7bde8` (E1377), the commit our branch is based on; it has moved on since (0.2.47) and was not run again. Our columns are the build of the evening of 12-30 (`ee8ae2138` with the two build options, E1494), with the 12-28 build (`979eb1d14`, E1417) in brackets; the morning's build (`4721ee8c2`, E1487) is in the line under the table. The same numbers are in [#11962](https://github.com/Niko1221/Strata/pull/11962).
 
 | | upstream `464a7bde8`, one card | our branch, one card | our branch, two cards (run 1 / run 2) |
 |---|---:|---:|---:|
-| prompt 4K, tok/s | 618 | 1,963 (1,519) | **2,727 / 2,722** (2,063) |
-| prompt 16K, tok/s | 575 | 1,817 (1,591) | **3,288 / 3,282** (2,896) |
-| first token after 16K, s | 21.1 | 6.9 (7.8) | 3.7 / 3.7 (4.2) |
-| written, short prompt, tok/s | 61.2 | 73.8 (78.4) | **104.4 / 105.2** (105.9) |
-| written after 4K / 16K | 58.7 / 58.7 | 71.2 / 67.2 (70.2 / 68.3) | 96.7 / 92.0 and 98.3 / 91.4 (98.0 / 95.6) |
-| whole suite | 3 min 52 s | 2 min 5 s (2 min 14 s) | 1 min 23 s (1 min 27 s) |
+| prompt 4K, tok/s | 618 | 2,011 (1,519) | **2,792 / 2,794** (2,063) |
+| prompt 16K, tok/s | 575 | 1,853 (1,591) | **3,367 / 3,367** (2,896) |
+| first token after 16K, s | 21.1 | 6.7 (7.8) | 3.6 / 3.6 (4.2) |
+| written, short prompt, tok/s | 61.2 | 74.4 (78.4) | **101.4 / 106.4** (105.9) |
+| written after 4K / 16K | 58.7 / 58.7 | 69.8 / 68.8 (70.2 / 68.3) | 95.7 / 95.9 and 95.6 / 97.0 (98.0 / 95.6) |
+| whole suite | 3 min 52 s | 2 min 2 s (2 min 14 s) | 1 min 23 s (1 min 27 s) |
 
-Two cards against upstream: 4.4x at 4K, 5.7x at 16K, 56 to 72% more written. One card against upstream: 3.2x, 14 to 21% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
+The morning's build (`4721ee8c2`, default build options, E1487): two cards 2,727 / 2,722 at 4K, 3,288 / 3,282 at 16K, written 104.4 / 96.7 / 92.0; one card 1,963 / 1,817, written 73.8 / 71.2 / 67.2.
 
-- **What changed since 12-28:** only reading. Two cards read 4K 32% and 16K 13.5% faster, most of the 4K gain from `NCX_PP_AUTO`; writing is the same.
+Two cards against upstream: 4.5x at 4K, 5.9x at 16K, 63 to 74% more written. One card against upstream: 3.2 to 3.3x, 17 to 22% more written. Upstream ran with its default K/V, ours with `--kv q8`; upstream and our one-card build were run once.
+
+- **What changed since 12-28:** only reading. Two cards read 4K 35% and 16K 16% faster, most of the 4K gain from `NCX_PP_AUTO`; writing is the same. The two build options are 2.4% of it (against the morning's runs).
 - **The first version (12-27, `5a30ac5ac`):** one card 1,304 / 1,239 and 62.1 / 58.8 / 58.9 written; two cards 1,594 / 2,355 and 67.8 / 64.3 / 63.7. Sampled requests got no drafts then.
 - **One card:** it uses `NCX_SERVE_SUPER=1` (layer-major super chunks) and no `NCX_OVERLAP`. On the 12-28 build, with `NCX_OVERLAP=1` one card wrote at 70.2 / 68.3 / 68.0 instead of 78.4 / 70.2 / 68.3, one run each, so leave it off there. The one-card short-prompt writing of 73.8 against 78.4 on 12-28 is one run each; we have not looked into it.
 - **One card writes slower than two** because it keeps about 30% of the experts in VRAM, against 74% with two cards.
@@ -171,7 +176,7 @@ Attention on int8 K/V, ms, and error against an FP64 reference:
 
 The two that turn the query into int8 have 5 to 6 times the error of the general kernel in this test. What that does to the model's output was not measured.
 
-Both of ours are now upstream pull requests, each against `main` and off by default: [#12017](https://github.com/Niko1221/Strata/pull/12017) (indexer) and [#12018](https://github.com/Niko1221/Strata/pull/12018) (attention). On upstream `main` with one card, switch off against on, 10 pairs (E1381):
+Both of ours are now upstream pull requests, each against `main` and off by default: [#12017](https://github.com/Niko1221/Strata/pull/12017) (indexer) and [#12018](https://github.com/Niko1221/Strata/pull/12018) (attention). Since 12-30 `NCX_PF_CPU` is one too, [#12658](https://github.com/Niko1221/Strata/pull/12658): on `main` v0.2.47 with one card, 10 pairs, prompts read +7.2% at 4K and +7.5% at 32K with `NCX_PF_CPU=8`. The int8 trunk is over upstream's size limit for one pull request, so it starts as a scope question, [#12630](https://github.com/Niko1221/Strata/issues/12630). For the two kernels, on upstream `main` with one card, switch off against on, 10 pairs (E1381):
 
 | Switch | Prompt | Prompt speed, tok/s | |
 |---|---:|---:|---:|

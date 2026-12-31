@@ -339,11 +339,12 @@ From others: the attention follows [#10118](https://github.com/Niko1221/Strata/p
 
 ## `0022-nemochonk-2x6900xt.patch` - Mistral 5 NemoChonk Nano 95B-A7B on two RDNA2 cards (12-26)
 
-One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2) at `ee8ae2138` (= `4721ee8c2`, the build that was measured, plus one comment-only commit; 12-30: `NCX_PP_AUTO`, `NCX_PF_CPU`, the int8 trunk `NCX_TRUNK_I8` with our Qwen4 dense kernel as `ncx_dense_i8.cu`, and the measurement switches of that work, all off by default; 12-29: the elastic K/V fixes `NCX_EKV_DRM` / `NCX_EKV_REMAP` and #12193; 12-28: adds the 2D expert kernels of #11918, a rocBLAS solution table for the FP16 trunk products, four decode PRs of Alon-W, `--copy-window` on HIP and with the layer split; 12-27: elastic K/V with the layer split, `NCX_ELASTIC_POOL=1`). `git apply` on a clean `464a7bde8` gives exactly that tree. It changes only the `strata-nemochonk` engine. Numbers, switches and limits: [docs/mistral-5-nano.md](../../docs/mistral-5-nano.md); config: [`configs/mistral-5-nano.json`](configs/mistral-5-nano.json).
+One diff against upstream `main` at `464a7bde8` = the tree of [`Vop3p/Strata:nemochonk-rdna2`](https://github.com/Vop3p/Strata/tree/nemochonk-rdna2) at `ee8ae2138` (= `4721ee8c2` plus one comment-only commit; since the evening of 12-30 the production build adds the two build options in the command below, which give the same output byte for byte and read prompts about 2% faster; 12-30: `NCX_PP_AUTO`, `NCX_PF_CPU`, the int8 trunk `NCX_TRUNK_I8` with our Qwen4 dense kernel as `ncx_dense_i8.cu`, and the measurement switches of that work, all off by default; 12-29: the elastic K/V fixes `NCX_EKV_DRM` / `NCX_EKV_REMAP` and #12193; 12-28: adds the 2D expert kernels of #11918, a rocBLAS solution table for the FP16 trunk products, four decode PRs of Alon-W, `--copy-window` on HIP and with the layer split; 12-27: elastic K/V with the layer split, `NCX_ELASTIC_POOL=1`). `git apply` on a clean `464a7bde8` gives exactly that tree. It changes only the `strata-nemochonk` engine. Numbers, switches and limits: [docs/mistral-5-nano.md](../../docs/mistral-5-nano.md); config: [`configs/mistral-5-nano.json`](configs/mistral-5-nano.json).
 
 ```sh
 cmake -S engine/src/nemochonk/hip -B build-ncx -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DNC_HIP_ARCH=gfx1030
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DNC_HIP_ARCH=gfx1030 \
+  "-DCMAKE_HIP_FLAGS=-DNCX_AQ_STRIDE=4224u -DNCX_ZQ_STRIDE=896u"   # optional: the production build's two options (defaults 4096 / 768)
 cmake --build build-ncx
 ./build-ncx/strata-nemochonk mqatest     # the attention kernel against the general one and an FP64 reference, no model
 ./build-ncx/strata-nemochonk idxtest     # the indexer kernel, no model
